@@ -121,6 +121,8 @@ services:
         condition: service_started
       target-server:
         condition: service_started
+      websocket-server:
+        condition: service_started
       http-proxy:
         condition: service_started
       quic-proxy:
