@@ -17,7 +17,6 @@ use crate::{
         TargetAddress, make_buffered_stream,
     },
 };
-use russh::keys::ssh_key;
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server};
 use russh::{Channel, ChannelOpenFailure};
 
@@ -333,8 +332,9 @@ impl russh::server::Handler for SshServer {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &ssh_key::PublicKey,
+        key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        let public_key = key.public_key;
         debug!("SSH auth_publickey called for user: {}", user);
 
         if let Some(ref keys) = self.authorized_keys {
