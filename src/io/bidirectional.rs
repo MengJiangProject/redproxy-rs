@@ -263,13 +263,13 @@ impl BidirectionalCopy {
             .map_err(|e| IoError::other(format!("Failed to clone fd B for B->A: {}", e)))?;
 
         // Create AsyncFd wrappers and pipes for both directions (following copy.rs pattern)
-        let src_a_fd = AsyncFd::new(fd_a_clone_for_a_to_b)?;
-        let dst_b_fd = AsyncFd::new(fd_b_clone_for_a_to_b)?;
+        let src_a_fd = unsafe { AsyncFd::register(fd_a_clone_for_a_to_b)? };
+        let dst_b_fd = unsafe { AsyncFd::register(fd_b_clone_for_a_to_b)? };
         let pipe_a_to_b =
             pipe().map_err(|e| IoError::other(format!("Failed to create pipe A->B: {}", e)))?;
 
-        let src_b_fd = AsyncFd::new(fd_b_clone_for_b_to_a)?;
-        let dst_a_fd = AsyncFd::new(fd_a_clone_for_b_to_a)?;
+        let src_b_fd = unsafe { AsyncFd::register(fd_b_clone_for_b_to_a)? };
+        let dst_a_fd = unsafe { AsyncFd::register(fd_a_clone_for_b_to_a)? };
         let pipe_b_to_a =
             pipe().map_err(|e| IoError::other(format!("Failed to create pipe B->A: {}", e)))?;
 

@@ -12,7 +12,7 @@ use tokio::io::unix::AsyncFd;
 pub fn pipe() -> IoResult<(AsyncFd<OwnedFd>, AsyncFd<OwnedFd>)> {
     let pipe = c_pipe()?;
     // let pipe = unsafe { (OwnedFd::from_raw_fd(pipe.0), OwnedFd::from_raw_fd(pipe.1)) };
-    let pipe = (AsyncFd::new(pipe.0)?, AsyncFd::new(pipe.1)?);
+    let pipe = unsafe { (AsyncFd::register(pipe.0)?, AsyncFd::register(pipe.1)?) };
     Ok(pipe)
 }
 
