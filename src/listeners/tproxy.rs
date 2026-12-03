@@ -20,7 +20,7 @@ use std::{
     io::IoSliceMut,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
-    os::unix::prelude::{AsRawFd, RawFd},
+    os::unix::prelude::{AsRawFd, OwnedFd},
     sync::Arc,
 };
 use std::{io::Result as IoResult, os::fd::AsFd};
@@ -322,7 +322,7 @@ pub fn set_nonblocking<T: AsFd>(fd: T) -> std::io::Result<()> {
 }
 
 struct TproxyUdpSocket {
-    inner: AsyncFd<RawFd>,
+    inner: AsyncFd<OwnedFd>,
 }
 
 impl TproxyUdpSocket {
@@ -347,7 +347,7 @@ impl TproxyUdpSocket {
         bind(fd.as_raw_fd(), &ss)?;
 
         Ok(Self {
-            inner: AsyncFd::new(fd.as_raw_fd())?,
+            inner: unsafe { AsyncFd::register(fd)? },
         })
     }
 
@@ -361,7 +361,7 @@ impl TproxyUdpSocket {
             let mut cmsg_buffer = cmsg_space!(libc::sockaddr);
             let flags = MsgFlags::empty();
             match guard.try_io(|inner| {
-                let fd = *inner.get_ref();
+                let fd = inner.get_ref().as_raw_fd();
                 recvmsg(fd, &mut iov, Some(&mut cmsg_buffer), flags)
                     .map_err(|errno| std::io::Error::from_raw_os_error(errno as i32))
             }) {

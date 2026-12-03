@@ -283,17 +283,21 @@ impl CopyOperation {
         use tokio::io::unix::AsyncFd;
 
         // Setup async FDs and pipe
-        let mut src_async_fd = AsyncFd::new(
-            src_fd
-                .try_clone()
-                .map_err(|e| IoError::other(format!("Failed to clone src fd: {}", e)))?,
-        )
+        let mut src_async_fd = unsafe {
+            AsyncFd::register(
+                src_fd
+                    .try_clone()
+                    .map_err(|e| IoError::other(format!("Failed to clone src fd: {}", e)))?,
+            )
+        }
         .map_err(|e| IoError::other(format!("Failed to create async src fd: {}", e)))?;
-        let dst_async_fd = AsyncFd::new(
-            dst_fd
-                .try_clone()
-                .map_err(|e| IoError::other(format!("Failed to clone dst fd: {}", e)))?,
-        )
+        let dst_async_fd = unsafe {
+            AsyncFd::register(
+                dst_fd
+                    .try_clone()
+                    .map_err(|e| IoError::other(format!("Failed to clone dst fd: {}", e)))?,
+            )
+        }
         .map_err(|e| IoError::other(format!("Failed to create async dst fd: {}", e)))?;
         let (mut pipe_read, pipe_write) =
             pipe().map_err(|e| IoError::other(format!("Failed to create pipe: {}", e)))?;
