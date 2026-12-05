@@ -299,7 +299,7 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
     async fn listen(
         self: Arc<Self>,
         contexts: Arc<ContextManager>,
-        _timeouts: Timeouts,
+        timeouts: Timeouts,
         queue: Sender<ContextRef>,
     ) -> Result<()> {
         let protocols = if self.tls.is_some() {
@@ -314,7 +314,9 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
         let tcp_listener = self.socket_ops.tcp_listen(self.bind).await?;
         let this_tcp = self.clone();
         let tcp_queue = queue.clone();
-        tokio::spawn(this_tcp.accept(tcp_listener, contexts.clone(), tcp_queue));
+        // Bound how long a client may take to send a request, like the idle timeout elsewhere
+        let request_timeout = std::time::Duration::from_secs(timeouts.idle);
+        tokio::spawn(this_tcp.accept(tcp_listener, contexts.clone(), tcp_queue, request_timeout));
 
         // Start UDP listener for HTTP/3 if enabled
         if self.protocols.http3.enable
@@ -340,6 +342,7 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
         listener: Box<dyn TcpListener>,
         contexts: Arc<ContextManager>,
         queue: Sender<ContextRef>,
+        request_timeout: std::time::Duration,
     ) {
         loop {
             match listener.accept().await.with_context(|| "accept") {
@@ -353,7 +356,7 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
                     tokio::spawn(async move {
                         let this_clone = this.clone();
                         if let Err(e) = this
-                            .handle_connection(stream, source, contexts, queue)
+                            .handle_connection(stream, source, contexts, queue, request_timeout)
                             .await
                         {
                             error!("{}: connection handling failed: {}", this_clone.name, e);
@@ -378,6 +381,7 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
         source: SocketAddr,
         contexts: Arc<ContextManager>,
         queue: Sender<ContextRef>,
+        request_timeout: std::time::Duration,
     ) -> Result<()> {
         debug!("{}: handling connection from {}", self.name, source);
 
@@ -420,6 +424,7 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
                     self.name.clone(),
                     source,
                     Some(self.auth.clone()),
+                    request_timeout,
                 )
                 .await?;
             }
@@ -803,7 +808,7 @@ mod e2e_tests {
 
         // Test request parsing - this should create a context and queue it
         tokio::select! {
-            _result = listener.handle_connection(mock_stream, source, contexts.clone(), queue_tx) => {
+            _result = listener.handle_connection(mock_stream, source, contexts.clone(), queue_tx, std::time::Duration::ZERO) => {
                 // The connection handling will time out waiting for callback completion
                 // but that's expected since we don't have a full rules engine running
                 // We just want to verify the request was parsed and queued
@@ -867,7 +872,7 @@ mod e2e_tests {
 
         // Test CONNECT request parsing
         tokio::select! {
-            _ = listener.handle_connection(mock_stream, source, contexts.clone(), queue_tx) => {
+            _ = listener.handle_connection(mock_stream, source, contexts.clone(), queue_tx, std::time::Duration::ZERO) => {
                 // Will timeout waiting for callback, but we already got what we need
             }
             queued_ctx = queue_rx.recv() => {
@@ -926,7 +931,7 @@ mod e2e_tests {
 
         // Test POST with body parsing
         tokio::select! {
-            _ = listener.handle_connection(mock_stream, source, contexts.clone(), queue_tx) => {}
+            _ = listener.handle_connection(mock_stream, source, contexts.clone(), queue_tx, std::time::Duration::ZERO) => {}
             queued_ctx = queue_rx.recv() => {
                 let ctx = queued_ctx.expect("Should receive POST context");
                 let ctx_read = ctx.read().await;
@@ -1011,7 +1016,13 @@ mod e2e_tests {
         // Test malformed request error handling
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(200),
-            listener.handle_connection(mock_stream, source, contexts.clone(), queue_tx),
+            listener.handle_connection(
+                mock_stream,
+                source,
+                contexts.clone(),
+                queue_tx,
+                std::time::Duration::ZERO,
+            ),
         )
         .await;
 
@@ -1069,7 +1080,7 @@ mod e2e_tests {
 
         // Test complete context setup
         tokio::select! {
-            _ = listener.handle_connection(mock_stream, source, contexts.clone(), queue_tx) => {}
+            _ = listener.handle_connection(mock_stream, source, contexts.clone(), queue_tx, std::time::Duration::ZERO) => {}
             queued_ctx = queue_rx.recv() => {
                 let ctx = queued_ctx.expect("Should receive context");
 

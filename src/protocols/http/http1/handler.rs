@@ -135,6 +135,7 @@ pub async fn handle_listener_connection(
     listener_name: String,
     source: std::net::SocketAddr,
     auth: Option<crate::common::auth::AuthData>,
+    request_timeout: std::time::Duration,
 ) -> Result<()> {
     // Convert raw stream to IOBufStream immediately and use throughout
     let mut current_stream = crate::context::make_buffered_stream(stream);
@@ -142,7 +143,21 @@ pub async fn handle_listener_connection(
     // HTTP/1.1 keep-alive loop: handle multiple requests on same connection
     loop {
         // Read request with error handling - current_stream is already buffered
-        let request = match read_request(&mut current_stream).await {
+        // Bound the wait for the next request (first request or keep-alive) so idle and
+        // slow clients cannot hold the connection forever. Zero disables the limit.
+        let read = read_request(&mut current_stream);
+        let read = if request_timeout.is_zero() {
+            read.await
+        } else {
+            match tokio::time::timeout(request_timeout, read).await {
+                Ok(result) => result,
+                Err(_) => {
+                    debug!("HTTP/1.1: Timed out waiting for a request from {}", source);
+                    break;
+                }
+            }
+        };
+        let request = match read {
             Ok(Some(req)) => req,
             Ok(None) => {
                 debug!("HTTP/1.1: Client closed connection gracefully");
@@ -1139,6 +1154,7 @@ mod tests {
             "t".to_string(),
             "127.0.0.1:1".parse().unwrap(),
             auth,
+            std::time::Duration::ZERO,
         ));
         client.write_all(raw).await.unwrap();
         let queued = tokio::select! {
@@ -1224,5 +1240,38 @@ mod tests {
         )
         .await;
         assert!(queued.is_some());
+    }
+
+    #[test(tokio::test)]
+    async fn idle_client_is_disconnected_after_request_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let contexts = Arc::new(crate::context::ContextManager::default());
+        let (queue_tx, _queue_rx) = tokio::sync::mpsc::channel(1);
+        let (proxy_side, mut client) = tokio::io::duplex(1024);
+        let task = tokio::spawn(handle_listener_connection(
+            Box::new(proxy_side),
+            contexts,
+            queue_tx,
+            "t".to_string(),
+            "127.0.0.1:1".parse().unwrap(),
+            None,
+            std::time::Duration::from_millis(200),
+        ));
+        // An incomplete request line, then nothing
+        client.write_all(b"GET http://exa").await.unwrap();
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_to_end(&mut buf),
+        )
+        .await
+        .expect("connection was not closed after the request timeout")
+        .unwrap();
+        assert_eq!(n, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }
