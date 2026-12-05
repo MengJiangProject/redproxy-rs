@@ -1538,6 +1538,32 @@ mod response_handling {
             .unwrap();
     }
 
+    #[test(tokio::test)]
+    async fn oversized_chunk_line_is_rejected() {
+        let h = harness(get(HttpMethod::Get), 30).await;
+        let Harness {
+            ctx,
+            client,
+            mut origin,
+        } = h;
+        let io = tokio::spawn(async move { http_io_loop(ctx, &IoParams::default()).await });
+        origin
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;")
+            .await
+            .unwrap();
+        // A complete but 64 KiB long chunk-size line (huge chunk extension), followed by a
+        // valid body; the line must be rejected even though it ends normally.
+        let mut rest = vec![b'a'; 64 * 1024];
+        rest.extend_from_slice(b"\r\nhello\r\n0\r\n\r\n");
+        let _ = origin.write_all(&rest).await;
+        let res = tokio::time::timeout(Duration::from_secs(3), io)
+            .await
+            .expect("over-long chunk line was not rejected")
+            .unwrap();
+        assert!(res.unwrap_err().to_string().contains("longer than"));
+        drop(client);
+    }
+
     #[test]
     fn framing_rules() {
         let resp = |status: u16, headers: &[(&str, &str)]| {

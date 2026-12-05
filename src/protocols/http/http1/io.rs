@@ -172,14 +172,20 @@ async fn read_line_bounded(
 ) -> Result<String> {
     let mut line = Vec::new();
     loop {
+        // Read at most one byte past the limit, so an over-long line is detected as it
+        // arrives instead of after it has been buffered in full.
+        let mut limited = (&mut *src).take((MAX_CHUNK_LINE + 1 - line.len()) as u64);
         tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => {
                 bail!("Operation cancelled during chunked transfer");
             }
-            result = src.read_until(b'\n', &mut line) => {
+            result = limited.read_until(b'\n', &mut line) => {
                 if result? == 0 {
                     bail!("Unexpected end of stream in chunked body");
+                }
+                if line.len() > MAX_CHUNK_LINE {
+                    bail!("Chunk line longer than {} bytes", MAX_CHUNK_LINE);
                 }
                 if line.ends_with(b"\n") {
                     break;
@@ -190,9 +196,6 @@ async fn read_line_bounded(
                     bail!("Idle timeout during chunked transfer");
                 }
             }
-        }
-        if line.len() > MAX_CHUNK_LINE {
-            bail!("Chunk line longer than {} bytes", MAX_CHUNK_LINE);
         }
     }
     String::from_utf8(line).map_err(|_| anyhow!("Chunk line is not valid UTF-8"))
