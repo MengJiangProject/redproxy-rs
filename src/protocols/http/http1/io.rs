@@ -6,7 +6,7 @@ use crate::copy::io_metrics;
 use crate::{
     config::IoParams,
     context::{ContextRef, ContextState, ContextStatistics, IOBufStream},
-    protocols::http::{HttpMessage, HttpRequest, HttpResponse},
+    protocols::http::{HttpMessage, HttpMethod, HttpRequest, HttpResponse, HttpVersion},
 };
 use anyhow::{Result, anyhow, bail};
 use bytes::BytesMut;
@@ -253,6 +253,10 @@ async fn forward_chunked_body(
             // Update statistics in real-time
             stats.record_bytes(bytes_read);
         }
+
+        // Deliver each chunk as soon as it is complete. Without this, small chunks
+        // (e.g. server-sent events) sit in the write buffer until the body ends.
+        dst_stream.flush().await?;
     }
 
     dst_stream.flush().await?;
@@ -262,46 +266,214 @@ async fn forward_chunked_body(
     Ok((src_stream, dst_stream))
 }
 
-/// Handle 100 Continue protocol flow with request body forwarding
-async fn handle_100_continue_cycle(
+/// How the body of a response is delimited (RFC 9112 section 6.3)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseBodyFraming {
+    /// The response has no body (HEAD, 1xx, 204, 304, or Content-Length: 0)
+    None,
+    /// The body is exactly this many bytes
+    Length(usize),
+    /// The body uses chunked transfer coding
+    Chunked,
+    /// The body ends when the server closes the connection
+    UntilClose,
+}
+
+/// Decide how the response body is delimited, based on the request method and
+/// the response status and headers.
+pub fn response_body_framing(
+    request: &HttpRequest,
+    response: &HttpResponse,
+) -> Result<ResponseBodyFraming> {
+    let status = response.status_code;
+    if request.method == HttpMethod::Head
+        || (100..200).contains(&status)
+        || status == 204
+        || status == 304
+    {
+        return Ok(ResponseBodyFraming::None);
+    }
+
+    // Transfer-Encoding overrides Content-Length
+    if let Some(te) = response.get_header("Transfer-Encoding") {
+        let last = te.rsplit(',').next().unwrap_or("").trim();
+        return Ok(if last.eq_ignore_ascii_case("chunked") {
+            ResponseBodyFraming::Chunked
+        } else {
+            ResponseBodyFraming::UntilClose
+        });
+    }
+
+    if let Some(cl) = response.get_header("Content-Length") {
+        let len: usize = cl
+            .trim()
+            .parse()
+            .map_err(|e| anyhow!("Invalid Content-Length '{}': {}", cl, e))?;
+        return Ok(if len == 0 {
+            ResponseBodyFraming::None
+        } else {
+            ResponseBodyFraming::Length(len)
+        });
+    }
+
+    Ok(ResponseBodyFraming::UntilClose)
+}
+
+/// Whether the request declares a body
+fn request_has_body(request: &HttpRequest) -> bool {
+    request.get_header("Transfer-Encoding").is_some()
+        || request
+            .get_header("Content-Length")
+            .is_some_and(|cl| cl.trim() != "0")
+}
+
+/// Forward a response body according to its framing
+async fn forward_response_body(
+    streams: StreamPair,
+    framing: ResponseBodyFraming,
+    params: &IoParams,
+    stats: &StatsContext,
+    idle_timeout: Duration,
+    cancellation_token: &CancellationToken,
+) -> Result<StreamPair> {
+    match framing {
+        ResponseBodyFraming::None => Ok(streams),
+        ResponseBodyFraming::Length(len) => {
+            forward_content_length_body(
+                streams,
+                len,
+                params,
+                stats,
+                idle_timeout,
+                cancellation_token,
+            )
+            .await
+        }
+        ResponseBodyFraming::Chunked => {
+            forward_chunked_body(streams, params, stats, idle_timeout, cancellation_token).await
+        }
+        ResponseBodyFraming::UntilClose => {
+            debug!("HTTP/1.1: Forwarding close-delimited response body until EOF");
+            let stats = stats.clone();
+            let (src, dst) = streams;
+            let (bytes, src, mut dst) = src
+                .copy_to(dst)
+                .with_io_params(params)
+                .idle_timeout(idle_timeout)
+                .cancellation_token(cancellation_token.clone())
+                .with_stats(move |bytes| stats.record_bytes(bytes))
+                .execute()
+                .await?;
+            dst.flush().await?;
+            debug!(
+                "HTTP/1.1: Forwarded {} bytes of close-delimited body",
+                bytes
+            );
+            Ok((src, dst))
+        }
+    }
+}
+
+/// Error raised while waiting for response headers from the server
+enum ResponseReadError {
+    TimedOut,
+    Cancelled,
+    Failed(anyhow::Error),
+}
+
+/// Read response headers, bounded by the idle timeout and the context's cancellation token
+async fn read_response_bounded(
+    server_stream: &mut IOBufStream,
+    idle_timeout: Duration,
+    cancellation_token: &CancellationToken,
+) -> std::result::Result<HttpResponse, ResponseReadError> {
+    let read = async {
+        if idle_timeout.is_zero() {
+            read_response(server_stream)
+                .await
+                .map_err(ResponseReadError::Failed)
+        } else {
+            match tokio::time::timeout(idle_timeout, read_response(server_stream)).await {
+                Ok(result) => result.map_err(ResponseReadError::Failed),
+                Err(_) => Err(ResponseReadError::TimedOut),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancellation_token.cancelled() => Err(ResponseReadError::Cancelled),
+        result = read => result,
+    }
+}
+
+/// Read responses from the server until a final (non-1xx) response or a 101 arrives.
+///
+/// Informational responses are forwarded to the client (except to HTTP/1.0 clients,
+/// which cannot handle them). When the client sent `Expect: 100-continue`, the
+/// request body is forwarded after the server's 100 Continue.
+///
+/// The returned flag is true when the client was told to wait for 100 Continue but the
+/// server answered with a final response first, so the request body was never read.
+async fn read_final_response(
     request: &HttpRequest,
     streams: StreamPair,
     params: &IoParams,
     client_stats: &StatsContext,
     idle_timeout: Duration,
     cancellation_token: &CancellationToken,
-) -> Result<(HttpResponse, StreamPair)> {
+) -> Result<(HttpResponse, StreamPair, bool)> {
     let (mut client_stream, mut server_stream) = streams;
+    let mut body_pending = expects_100_continue(request);
 
     loop {
-        let response = match read_response(&mut server_stream).await {
-            Ok(resp) => resp,
-            Err(e) => {
-                // Send error response to client when server response reading fails
-                let _ = send_error_response_and_close(
-                    &mut client_stream,
-                    502,
-                    "Bad Gateway",
-                    &format!("Failed to read server response: {}", e),
-                )
-                .await;
-                return Err(anyhow!(
-                    "Failed to read response during 100 Continue cycle: {}",
-                    e
-                ));
-            }
-        };
+        let response =
+            match read_response_bounded(&mut server_stream, idle_timeout, cancellation_token).await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let (code, reason, detail) = match err {
+                        ResponseReadError::TimedOut => (
+                            504,
+                            "Gateway Timeout",
+                            "timed out waiting for server response".to_string(),
+                        ),
+                        ResponseReadError::Cancelled => {
+                            (503, "Service Unavailable", "request cancelled".to_string())
+                        }
+                        ResponseReadError::Failed(e) => (
+                            502,
+                            "Bad Gateway",
+                            format!("failed to read server response: {}", e),
+                        ),
+                    };
+                    let _ =
+                        send_error_response_and_close(&mut client_stream, code, reason, &detail)
+                            .await;
+                    bail!("HTTP/1.1: {}", detail);
+                }
+            };
 
-        if response.status_code == 100 {
-            // Forward 100 Continue interim response to client
-            debug!("HTTP/1.1: Received 100 Continue, forwarding to client");
-            if let Err(e) = send_response(&mut client_stream, &response).await {
-                return Err(anyhow!("Failed to forward 100 Continue response: {}", e));
-            }
+        let status = response.status_code;
+        if status == 101 || !(100..200).contains(&status) {
+            debug!(
+                "HTTP/1.1: Received final response: {} {}",
+                status, response.reason_phrase
+            );
+            return Ok((response, (client_stream, server_stream), body_pending));
+        }
 
-            // Forward request body after 100 Continue confirmation
+        // Informational response
+        if request.version != HttpVersion::Http1_0 {
+            debug!("HTTP/1.1: Forwarding informational response {}", status);
+            send_response(&mut client_stream, &response)
+                .await
+                .map_err(|e| anyhow!("Failed to forward {} response: {}", status, e))?;
+        }
+
+        if status == 100 && body_pending {
             debug!("HTTP/1.1: Forwarding request body after 100 Continue");
-            let new_streams = match forward_http_body(
+            body_pending = false;
+            (client_stream, server_stream) = forward_http_body(
                 (client_stream, server_stream),
                 request,
                 params,
@@ -310,28 +482,7 @@ async fn handle_100_continue_cycle(
                 cancellation_token,
             )
             .await
-            {
-                Ok(streams) => streams,
-                Err(e) => {
-                    // For body forwarding errors, the connection is in a bad state
-                    // We can't reliably send an error response here
-                    return Err(anyhow!(
-                        "Request body forwarding failed after 100 Continue: {}",
-                        e
-                    ));
-                }
-            };
-
-            client_stream = new_streams.0;
-            server_stream = new_streams.1;
-            continue; // Read the actual response
-        } else {
-            // Final response received
-            debug!(
-                "HTTP/1.1: Received final response: {} {}",
-                response.status_code, response.reason_phrase
-            );
-            return Ok((response, (client_stream, server_stream)));
+            .map_err(|e| anyhow!("Request body forwarding failed after 100 Continue: {}", e))?;
         }
     }
 }
@@ -345,7 +496,7 @@ pub fn http_io_loop(
     let params = params.clone();
 
     Box::pin(async move {
-        use crate::protocols::http::http1::handler::{read_response, send_response};
+        use crate::protocols::http::http1::handler::send_response;
 
         // Setup (same pattern as copy_bidi)
         let mut ctx_lock = ctx.write().await;
@@ -400,40 +551,24 @@ pub fn http_io_loop(
             .await?
         };
 
-        // Read server response (handle potential 100 Continue interim responses)
-        let mut response = if expects_100_continue(&request) {
-            debug!("HTTP/1.1: Client expects 100 Continue, handling interim responses");
-            let (resp, streams) = handle_100_continue_cycle(
-                request.as_ref(),
-                (client_stream, server_stream),
-                &params,
-                &client_stats,
-                idle_timeout,
-                &cancellation_token,
-            )
-            .await?;
+        // Read the final server response, forwarding any 1xx responses
+        let (mut response, streams, request_body_unread) = read_final_response(
+            request.as_ref(),
+            (client_stream, server_stream),
+            &params,
+            &client_stats,
+            idle_timeout,
+            &cancellation_token,
+        )
+        .await?;
+        (client_stream, server_stream) = streams;
 
-            (client_stream, server_stream) = streams;
-            resp
-        } else {
-            // Normal case - read single response
-            match read_response(&mut server_stream).await {
-                Ok(resp) => resp,
-                Err(e) => {
-                    // Send error response to client when server response reading fails
-                    let _ = send_error_response_and_close(
-                        &mut client_stream,
-                        502,
-                        "Bad Gateway",
-                        &format!("Failed to read server response: {}", e),
-                    )
-                    .await;
-                    return Err(anyhow!("Failed to read response: {}", e));
-                }
-            }
-        };
-
-        let keep_alive = should_keep_alive(&request, &response);
+        let framing = response_body_framing(request.as_ref(), &response)?;
+        // Close the client connection when the response body is close-delimited, or when
+        // the client may still be sending a request body that was never read.
+        let keep_alive = should_keep_alive(&request, &response)
+            && framing != ResponseBodyFraming::UntilClose
+            && !(request_body_unread && request_has_body(request.as_ref()));
         prepare_client_response(&mut response, keep_alive);
 
         // Send response to client
@@ -466,9 +601,9 @@ pub fn http_io_loop(
                 .server_bytes
                 .with_label_values(&[server_label.as_str()]),
         );
-        (server_stream, client_stream) = forward_http_body(
+        (server_stream, client_stream) = forward_response_body(
             (server_stream, client_stream),
-            &response,
+            framing,
             &params,
             &server_stats,
             idle_timeout,

@@ -1279,3 +1279,283 @@ async fn test_malformed_chunked_encoding_handling() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Response framing, informational responses, streaming and timeouts.
+// These use in-memory duplex pipes so the test can play client and origin
+// while http_io_loop runs between them.
+// ---------------------------------------------------------------------------
+
+mod response_handling {
+    use crate::config::IoParams;
+    use crate::context::{ContextManager, make_buffered_stream};
+    use crate::protocols::http::http1::io::*;
+    use crate::protocols::http::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use test_log::test;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+
+    struct Harness {
+        ctx: crate::context::ContextRef,
+        /// Test side of the client connection
+        client: DuplexStream,
+        /// Test side of the origin connection
+        origin: DuplexStream,
+    }
+
+    async fn harness(request: HttpRequest, idle_timeout_secs: u64) -> Harness {
+        let contexts = Arc::new(ContextManager::default());
+        let ctx = contexts
+            .create_context("test".to_string(), "127.0.0.1:1".parse().unwrap())
+            .await;
+        let (proxy_client, client) = duplex(64 * 1024);
+        let (proxy_server, origin) = duplex(64 * 1024);
+        {
+            let mut c = ctx.write().await;
+            c.set_connector("test".to_string())
+                .set_idle_timeout(idle_timeout_secs)
+                .set_http_request(request)
+                .set_client_stream(make_buffered_stream(proxy_client))
+                .set_server_stream(make_buffered_stream(proxy_server));
+        }
+        Harness {
+            ctx,
+            client,
+            origin,
+        }
+    }
+
+    fn get(method: HttpMethod) -> HttpRequest {
+        let mut r = HttpRequest::new(method, "/x".to_string(), HttpVersion::Http1_1);
+        r.add_header("Host".to_string(), "example.com".to_string());
+        r
+    }
+
+    async fn read_until_contains(
+        stream: &mut DuplexStream,
+        needle: &str,
+        within: Duration,
+    ) -> String {
+        let mut buf = Vec::new();
+        let deadline = tokio::time::Instant::now() + within;
+        let mut chunk = [0u8; 4096];
+        while !String::from_utf8_lossy(&buf).contains(needle) {
+            let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for {:?}, got {:?}",
+                        needle,
+                        String::from_utf8_lossy(&buf)
+                    )
+                })
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn run(h: &Harness) -> Result<(), anyhow::Error> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            http_io_loop(h.ctx.clone(), &IoParams::default()),
+        )
+        .await
+        .expect("http_io_loop did not finish")
+    }
+
+    #[test(tokio::test)]
+    async fn head_response_with_content_length_has_no_body() {
+        let mut h = harness(get(HttpMethod::Head), 30).await;
+        h.origin
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+            .await
+            .unwrap();
+        run(&h).await.unwrap();
+        let out = read_until_contains(&mut h.client, "\r\n\r\n", Duration::from_secs(1)).await;
+        assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+        // Connection stays reusable: client stream is handed back for keep-alive
+        assert!(h.ctx.write().await.take_client_stream().is_some());
+    }
+
+    #[test(tokio::test)]
+    async fn not_modified_with_content_length_has_no_body() {
+        let mut h = harness(get(HttpMethod::Get), 30).await;
+        h.origin
+            .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n")
+            .await
+            .unwrap();
+        run(&h).await.unwrap();
+        let out = read_until_contains(&mut h.client, "\r\n\r\n", Duration::from_secs(1)).await;
+        assert!(out.starts_with("HTTP/1.1 304"), "{out}");
+        assert!(h.ctx.write().await.take_client_stream().is_some());
+    }
+
+    #[test(tokio::test)]
+    async fn close_delimited_body_is_forwarded_and_connection_closed() {
+        let h = harness(get(HttpMethod::Get), 30).await;
+        let Harness {
+            ctx,
+            mut client,
+            mut origin,
+        } = h;
+        origin
+            .write_all(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nhello-until-close")
+            .await
+            .unwrap();
+        drop(origin); // origin closes the connection to end the body
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            http_io_loop(ctx.clone(), &IoParams::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut out = String::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_string(&mut out))
+            .await
+            .expect("client connection was not closed")
+            .unwrap();
+        assert!(out.ends_with("hello-until-close"), "{out}");
+        assert!(out.to_lowercase().contains("connection: close"), "{out}");
+        assert!(ctx.write().await.take_client_stream().is_none());
+    }
+
+    #[test(tokio::test)]
+    async fn chunks_are_delivered_before_the_body_ends() {
+        let h = harness(get(HttpMethod::Get), 30).await;
+        let Harness {
+            ctx,
+            mut client,
+            mut origin,
+        } = h;
+        let io = tokio::spawn(async move { http_io_loop(ctx, &IoParams::default()).await });
+        origin
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n")
+            .await
+            .unwrap();
+        // The first chunk must reach the client while the origin is still sending
+        let out = read_until_contains(&mut client, "first", Duration::from_secs(2)).await;
+        assert!(out.contains("5\r\nfirst\r\n"), "{out}");
+        origin.write_all(b"0\r\n\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), io)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test(tokio::test)]
+    async fn early_hints_are_forwarded_and_final_response_follows() {
+        let mut h = harness(get(HttpMethod::Get), 30).await;
+        h.origin
+            .write_all(
+                b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n\
+                  HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            )
+            .await
+            .unwrap();
+        run(&h).await.unwrap();
+        let out = read_until_contains(&mut h.client, "\r\n\r\nok", Duration::from_secs(1)).await;
+        let hints = out.find("103 Early Hints").expect("103 forwarded");
+        let ok = out.find("200 OK").expect("final response forwarded");
+        assert!(hints < ok, "{out}");
+    }
+
+    #[test(tokio::test)]
+    async fn missing_response_headers_time_out_with_504() {
+        let mut h = harness(get(HttpMethod::Get), 1).await;
+        let err = run(&h).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        let out = read_until_contains(&mut h.client, "\r\n\r\n", Duration::from_secs(1)).await;
+        assert!(out.starts_with("HTTP/1.1 504"), "{out}");
+        drop(h.origin);
+    }
+
+    #[test(tokio::test)]
+    async fn waiting_for_response_headers_honors_cancellation() {
+        let h = harness(get(HttpMethod::Get), 0).await;
+        let token = h.ctx.read().await.cancellation_token().clone();
+        let ctx = h.ctx.clone();
+        let io = tokio::spawn(async move { http_io_loop(ctx, &IoParams::default()).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        token.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(2), io)
+            .await
+            .expect("cancellation was not observed")
+            .unwrap();
+        assert!(res.unwrap_err().to_string().contains("cancelled"));
+        drop(h.origin);
+    }
+
+    #[test(tokio::test)]
+    async fn final_response_without_100_continue_closes_client_connection() {
+        let mut req = HttpRequest::new(HttpMethod::Post, "/x".to_string(), HttpVersion::Http1_1);
+        req.add_header("Host".to_string(), "example.com".to_string());
+        req.add_header("Content-Length".to_string(), "5".to_string());
+        req.add_header("Expect".to_string(), "100-continue".to_string());
+        let mut h = harness(req, 30).await;
+        h.origin
+            .write_all(b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        run(&h).await.unwrap();
+        let out = read_until_contains(&mut h.client, "\r\n\r\n", Duration::from_secs(1)).await;
+        assert!(out.starts_with("HTTP/1.1 417"), "{out}");
+        assert!(out.to_lowercase().contains("connection: close"), "{out}");
+        assert!(h.ctx.write().await.take_client_stream().is_none());
+    }
+
+    #[test]
+    fn framing_rules() {
+        let resp = |status: u16, headers: &[(&str, &str)]| {
+            let mut r = HttpResponse::new(HttpVersion::Http1_1, status, "X".to_string());
+            for (k, v) in headers {
+                r.add_header(k.to_string(), v.to_string());
+            }
+            r
+        };
+        let g = get(HttpMethod::Get);
+        use ResponseBodyFraming::*;
+        assert_eq!(
+            response_body_framing(&g, &resp(204, &[("Content-Length", "9")])).unwrap(),
+            None
+        );
+        assert_eq!(
+            response_body_framing(&g, &resp(200, &[("Content-Length", "9")])).unwrap(),
+            Length(9)
+        );
+        assert_eq!(
+            response_body_framing(&g, &resp(200, &[("Content-Length", "0")])).unwrap(),
+            None
+        );
+        assert_eq!(
+            response_body_framing(&g, &resp(200, &[])).unwrap(),
+            UntilClose
+        );
+        // Transfer-Encoding wins over Content-Length
+        assert_eq!(
+            response_body_framing(
+                &g,
+                &resp(
+                    200,
+                    &[
+                        ("Transfer-Encoding", "gzip, chunked"),
+                        ("Content-Length", "9")
+                    ]
+                )
+            )
+            .unwrap(),
+            Chunked
+        );
+        assert_eq!(
+            response_body_framing(&g, &resp(200, &[("Transfer-Encoding", "gzip")])).unwrap(),
+            UntilClose
+        );
+        assert!(response_body_framing(&g, &resp(200, &[("Content-Length", "abc")])).is_err());
+    }
+}
