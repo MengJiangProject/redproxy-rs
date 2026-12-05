@@ -302,8 +302,10 @@ impl<S: SocketOps> HttpxConnector<S> {
                 .map(|req| {
                     // Use CONNECT tunneling for:
                     // 1. Explicit CONNECT requests
-                    // 2. WebSocket upgrade requests (if interception is enabled)
+                    // 2. Any request when forward proxying is disabled (CONNECT-only upstream)
+                    // 3. WebSocket upgrade requests (if interception is enabled)
                     req.is_connect()
+                        || !self.config.enable_forward_proxy
                         || (self.config.intercept_websocket_upgrades && req.is_websocket_upgrade())
                 })
                 .unwrap_or(true) // Default to CONNECT for non-HTTP traffic (e.g., reverse proxy)
@@ -334,11 +336,12 @@ impl<S: SocketOps> HttpxConnector<S> {
                     .set_http_forward_proxy(self.config.enable_forward_proxy)
                     .set_http_keep_alive(self.config.protocol.supports_keep_alive());
 
-                // Set auth in context if available
+                // Upstream proxy credentials, added to each forwarded request
                 if let Some(auth_data) = &self.config.auth {
-                    ctx_write
-                        .set_extra("proxy_auth_username", &auth_data.username)
-                        .set_extra("proxy_auth_password", &auth_data.password);
+                    ctx_write.set_http_proxy_auth(&format!(
+                        "{}:{}",
+                        auth_data.username, auth_data.password
+                    ));
                 }
 
                 // Set connection pool key for reuse
@@ -471,11 +474,12 @@ impl<S: SocketOps> HttpxConnector<S> {
                     .set_http_forward_proxy(self.config.enable_forward_proxy)
                     .set_http_keep_alive(self.config.protocol.supports_keep_alive());
 
-                // Set auth in context if available
+                // Upstream proxy credentials, added to each forwarded request
                 if let Some(auth_data) = &self.config.auth {
-                    ctx_write
-                        .set_extra("proxy_auth_username", &auth_data.username)
-                        .set_extra("proxy_auth_password", &auth_data.password);
+                    ctx_write.set_http_proxy_auth(&format!(
+                        "{}:{}",
+                        auth_data.username, auth_data.password
+                    ));
                 }
 
                 // Set connection pool key for reuse (based on proxy, not target)
@@ -594,6 +598,15 @@ impl<S: SocketOps> HttpxConnector<S> {
 impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
     fn name(&self) -> &str {
         &self.config.name
+    }
+
+    async fn init(&mut self) -> Result<()> {
+        if let Some(tls) = self.config.tls.as_mut() {
+            tls.init()?;
+            // The connection pools were built with a copy of the uninitialized config
+            *self = Self::new(self.config.clone(), self.socket_ops.clone());
+        }
+        Ok(())
     }
 
     async fn connect(self: Arc<Self>, ctx: ContextRef) -> Result<()> {
@@ -865,5 +878,87 @@ mod tests {
             // Must fail with an error, never reach a todo!() at connect time.
             assert!(from_value(&value).is_err(), "{proto} should be rejected");
         }
+    }
+
+    fn connector_from_yaml<S: SocketOps>(yaml: &str, ops: Arc<S>) -> HttpxConnector<S> {
+        let config: HttpxConnectorConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        HttpxConnector::new(config, ops)
+    }
+
+    async fn forward_ctx(request: crate::protocols::http::HttpRequest) -> ContextRef {
+        let manager = Arc::new(crate::context::ContextManager::default());
+        let ctx = manager
+            .create_context("test".to_string(), "127.0.0.1:1234".parse().unwrap())
+            .await;
+        ctx.write()
+            .await
+            .set_target(TargetAddress::DomainPort("example.com".to_string(), 80))
+            .set_http_request(request);
+        ctx
+    }
+
+    fn plain_get() -> crate::protocols::http::HttpRequest {
+        crate::protocols::http::HttpRequest::new(
+            crate::protocols::http::HttpMethod::Get,
+            "http://example.com/".to_string(),
+            crate::protocols::http::HttpVersion::Http1_1,
+        )
+    }
+
+    #[tokio::test]
+    async fn init_initializes_tls_client_config() {
+        // main() installs the process-wide provider; tests have to do it themselves
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let yaml = "name: t\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: http/1.1\ntls:\n  insecure: true\n";
+        let mut connector =
+            connector_from_yaml(yaml, Arc::new(crate::common::socket_ops::RealSocketOps));
+        assert!(connector.config.tls.as_ref().unwrap().connector().is_err());
+        connector.init().await.unwrap();
+        assert!(connector.config.tls.as_ref().unwrap().connector().is_ok());
+        assert!(
+            connector.h1_pool.is_some(),
+            "pool is rebuilt with the initialized config"
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_proxy_disabled_tunnels_plain_requests_with_connect() {
+        use crate::common::socket_ops::test_utils::{MockSocketOps, StreamScript};
+        use crate::protocols::http::context_ext::HttpContextExt;
+        // The upstream must receive a CONNECT, never the GET itself
+        let ops = Arc::new(MockSocketOps::new_with_builder(|| {
+            StreamScript::new()
+                .write(b"CONNECT example.com:80 HTTP/1.1\r\nHost: example.com:80\r\n\r\n")
+                .read(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .build()
+        }));
+        let yaml = "name: t\nserver: 192.0.2.1\nport: 3128\nprotocol:\n  type: http/1.1\n";
+        let connector = Arc::new(connector_from_yaml(yaml, ops));
+        let ctx = forward_ctx(plain_get()).await;
+        connector.connect(ctx.clone()).await.unwrap();
+        let mut c = ctx.write().await;
+        assert!(
+            !c.http_forward_proxy(),
+            "next hop is the origin through the tunnel"
+        );
+        // Dropping the mock checks that the scripted CONNECT exchange happened
+        drop(c.take_server_stream());
+    }
+
+    #[tokio::test]
+    async fn forward_proxy_enabled_sends_requests_to_upstream_with_credentials() {
+        use crate::common::socket_ops::test_utils::{MockSocketOps, StreamScript};
+        use crate::protocols::http::context_ext::HttpContextExt;
+        // No CONNECT: the request itself is forwarded later by the listener callback
+        let ops = Arc::new(MockSocketOps::new_with_builder(|| {
+            StreamScript::new().build()
+        }));
+        let yaml = "name: t\nserver: 192.0.2.1\nport: 3128\nenable_forward_proxy: true\npool:\n  enable: false\nauth:\n  username: u\n  password: p:w\nprotocol:\n  type: http/1.1\n";
+        let connector = Arc::new(connector_from_yaml(yaml, ops));
+        let ctx = forward_ctx(plain_get()).await;
+        connector.connect(ctx.clone()).await.unwrap();
+        let c = ctx.read().await;
+        assert!(c.http_forward_proxy());
+        assert_eq!(c.http_proxy_auth(), Some("u:p:w"));
     }
 }

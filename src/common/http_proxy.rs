@@ -203,11 +203,16 @@ where
             let has_http_request = ctx.read().await.http_request().is_some();
 
             if has_http_request && !force_connect {
-                // HTTP forwarding - no CONNECT handshake needed
-                // The server stream is already connected to the target origin server
-                // HttpForwardCallback will handle writing the request and reading the response
-                ctx.write()
-                    .await
+                // HTTP forwarding - no CONNECT handshake needed.
+                // The server stream is connected to the upstream proxy, which receives the
+                // request with its absolute URI; the listener's callback writes the request
+                // and reads the response.
+                let mut ctx_write = ctx.write().await;
+                crate::protocols::http::context_ext::HttpContextExt::set_http_forward_proxy(
+                    &mut *ctx_write,
+                    true,
+                );
+                ctx_write
                     .set_server_stream(server)
                     .set_local_addr(local)
                     .set_server_addr(remote);

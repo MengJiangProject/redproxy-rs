@@ -563,11 +563,47 @@ pub fn prepare_server_request(
     // Connection and Keep-Alive will be set by set_connection_headers()
     // Keep "Upgrade" for WebSocket support - set_connection_headers handles this
 
+    if crate::protocols::http::context_ext::HttpContextExt::http_forward_proxy(ctx) {
+        // Next hop is an HTTP proxy: keep the absolute-form URI and send our credentials
+        if let Err(e) = crate::protocols::http::common::add_proxy_auth(request, ctx) {
+            warn!("HTTP/1.1: Not sending upstream proxy credentials: {}", e);
+        }
+    } else {
+        // Next hop is the origin server (directly or through a tunnel)
+        to_origin_form(request);
+    }
+
     // Add proxy identification and forwarding headers using common functions
     add_proxy_headers(request, ctx, client_addr.ip());
 
     // Set connection management headers based on protocol and context
     set_connection_headers(request, ctx);
+}
+
+/// Rewrite an absolute-form request target (`http://host/path`) to origin-form (`/path`).
+///
+/// A request sent directly to an origin server must use origin-form (RFC 9112 section 3.2.1),
+/// and the Host header must match the authority of the original URI (section 3.2.2).
+fn to_origin_form(request: &mut HttpRequest) {
+    if !(request.uri.starts_with("http://") || request.uri.starts_with("https://")) {
+        return;
+    }
+    let Ok(url) = url::Url::parse(&request.uri) else {
+        return;
+    };
+    if let Some(host) = url.host_str() {
+        let authority = match url.port() {
+            Some(port) => format!("{}:{}", host, port),
+            None => host.to_string(),
+        };
+        request.set_header("Host".to_string(), authority);
+    }
+    let mut origin_form = url.path().to_string();
+    if let Some(query) = url.query() {
+        origin_form.push('?');
+        origin_form.push_str(query);
+    }
+    request.uri = origin_form;
 }
 
 #[cfg(test)]
@@ -961,5 +997,62 @@ mod tests {
             "websocket",
             "WebSocket Upgrade header should be preserved"
         );
+    }
+
+    async fn prepared(uri: &str, host: &str, to_proxy: Option<&str>) -> HttpRequest {
+        let contexts = Arc::new(crate::context::ContextManager::default());
+        let ctx = contexts
+            .create_context("t".to_string(), "127.0.0.1:1".parse().unwrap())
+            .await;
+        let mut c = ctx.write().await;
+        if let Some(creds) = to_proxy {
+            c.set_http_forward_proxy(true);
+            if !creds.is_empty() {
+                c.set_http_proxy_auth(creds);
+            }
+        }
+        let mut req = HttpRequest::new(HttpMethod::Get, uri.to_string(), HttpVersion::Http1_1);
+        req.add_header("Host".to_string(), host.to_string());
+        req.add_header(
+            "Proxy-Authorization".to_string(),
+            "Basic Y2xpZW50".to_string(),
+        );
+        prepare_server_request(&mut req, &c, "127.0.0.1:1".parse().unwrap());
+        req
+    }
+
+    #[test(tokio::test)]
+    async fn request_to_origin_uses_origin_form() {
+        let req = prepared("http://example.com:8080/a/b?q=1", "wrong.example", None).await;
+        assert_eq!(req.uri, "/a/b?q=1");
+        assert_eq!(
+            req.get_header("Host").map(String::as_str),
+            Some("example.com:8080")
+        );
+        assert!(req.get_header("Proxy-Authorization").is_none());
+
+        let req = prepared("http://example.com", "example.com", None).await;
+        assert_eq!(req.uri, "/");
+        assert_eq!(
+            req.get_header("Host").map(String::as_str),
+            Some("example.com")
+        );
+
+        let req = prepared("/already/origin", "example.com", None).await;
+        assert_eq!(req.uri, "/already/origin");
+    }
+
+    #[test(tokio::test)]
+    async fn request_to_upstream_proxy_keeps_absolute_uri_and_uses_our_credentials() {
+        let req = prepared("http://example.com/x", "example.com", Some("u:p")).await;
+        assert_eq!(req.uri, "http://example.com/x");
+        // The client's credentials (meant for us) are replaced by the configured ones
+        assert_eq!(
+            req.get_header("Proxy-Authorization").map(String::as_str),
+            Some("Basic dTpw")
+        );
+
+        let req = prepared("http://example.com/x", "example.com", Some("")).await;
+        assert!(req.get_header("Proxy-Authorization").is_none());
     }
 }

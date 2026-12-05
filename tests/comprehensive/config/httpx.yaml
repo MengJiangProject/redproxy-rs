@@ -28,6 +28,16 @@ listeners:
       http3:
         enable: false
 
+  # Upstream auth: HttpX Listener + HttpX Connector forwarding to squid with credentials
+  - name: httpx-listener-upstream-auth
+    type: httpx
+    bind: "0.0.0.0:8803"
+
+  # CONNECT-only upstream: HttpX Connector with enable_forward_proxy: false
+  - name: httpx-listener-connect-only
+    type: httpx
+    bind: "0.0.0.0:8804"
+
   # Tier 3: Reverse Listener + HttpX Connector
   - name: reverse-listener-tier3
     type: reverse
@@ -83,6 +93,21 @@ connectors:
     connect_timeout_secs: 10
     resolve_timeout_secs: 5
 
+  # Forward proxying disabled: every request is tunneled with CONNECT (with credentials)
+  - name: httpx-connect-only
+    type: httpx
+    server: "http-proxy"
+    port: 3129
+    enable_forward_proxy: false
+    auth:
+      username: "testuser"
+      password: "testpass"
+    protocol:
+      type: "http/1.1"
+      keep_alive: true
+    connect_timeout_secs: 10
+    resolve_timeout_secs: 5
+
   # Invalid auth credentials - should get 407 responses
   - name: httpx-invalid-auth
     type: httpx
@@ -107,6 +132,12 @@ rules:
   - filter: 'request.listener == "httpx-listener-tier2"'
     target: httpx
     
+  - filter: 'request.listener == "httpx-listener-upstream-auth"'
+    target: httpx-valid-auth
+
+  - filter: 'request.listener == "httpx-listener-connect-only"'
+    target: httpx-connect-only
+
   # Tier 3 routing: Reverse listener → HttpX connector  
   - filter: 'request.listener == "reverse-listener-tier3"'
     target: httpx

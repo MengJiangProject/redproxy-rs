@@ -1590,3 +1590,47 @@ if __name__ == "__main__":
     print("  WebSocket upgrades:   pytest -m websocket")
     print("  Destructive tests:    pytest -m destructive")
     print("  Chunked encoding:     pytest -m chunked")
+
+class TestHttpXUpstreamProxy:
+    """HttpX connector behaviour towards the upstream proxy (squid).
+
+    Squid adds a `Via: ... (squid/...)` header when it forwards a request itself.
+    Through a CONNECT tunnel it only relays bytes, so the origin sees no squid Via.
+    """
+
+    @staticmethod
+    def _squid_via(echo_json: dict) -> bool:
+        via = echo_json.get("headers", {}).get("via", "")
+        return "squid" in via.lower()
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(15)
+    @pytest.mark.httpx_integration
+    @pytest.mark.httpx
+    @pytest.mark.auth
+    async def test_forwarded_request_carries_upstream_credentials(self):
+        """GET is forwarded to an auth-required upstream with the configured credentials"""
+        async with httpx.AsyncClient(proxy="http://redproxy:8803", timeout=10.0) as client:
+            response = await client.get("http://http-echo:8080/upstream-auth")
+        assert response.status_code == 200, f"upstream rejected credentials: {response.status_code}"
+        body = response.json()
+        assert body["path"] == "/upstream-auth"
+        assert self._squid_via(body), "request should be forwarded by squid, not tunneled"
+        # Our credentials are for squid only and must not reach the origin
+        assert "proxy-authorization" not in body["headers"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(15)
+    @pytest.mark.httpx_integration
+    @pytest.mark.httpx
+    @pytest.mark.auth
+    async def test_forward_proxy_disabled_tunnels_requests_with_connect(self):
+        """With enable_forward_proxy: false, plain HTTP goes through a CONNECT tunnel"""
+        async with httpx.AsyncClient(proxy="http://redproxy:8804", timeout=10.0) as client:
+            first = await client.get("http://http-echo:8080/via-tunnel?x=1")
+            second = await client.get("http://http-echo:8080/again")
+        assert first.status_code == 200
+        body = first.json()
+        assert not self._squid_via(body), "request should be tunneled, not forwarded by squid"
+        assert body["path"] == "/via-tunnel" and body["query"] == {"x": "1"}
+        assert second.status_code == 200 and second.json()["path"] == "/again"
