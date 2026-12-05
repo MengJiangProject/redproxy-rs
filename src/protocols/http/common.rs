@@ -270,7 +270,7 @@ fn get_proxy_identifier() -> &'static str {
     static PROXY_ID: OnceLock<String> = OnceLock::new();
 
     PROXY_ID.get_or_init(|| {
-        use rand::Rng;
+        use rand::RngExt;
         format!("redproxy-{:08x}", rand::rng().random::<u32>())
     })
 }

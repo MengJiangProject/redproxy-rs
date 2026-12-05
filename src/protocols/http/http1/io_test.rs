@@ -2,7 +2,6 @@ use crate::config::IoParams;
 use crate::context::{ContextManager, make_buffered_stream};
 use crate::protocols::http::http1::io::*;
 use crate::protocols::http::*;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use test_log::test;
