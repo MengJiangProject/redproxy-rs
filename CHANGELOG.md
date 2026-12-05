@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Updated all locked dependencies; adapted to rand 0.10.
+- **Breaking**: `http` and `httpx` listeners only accept proxy credentials in `Proxy-Authorization`. The fallback to `Authorization` is removed, because that header was also forwarded to the origin server and leaked the proxy credentials. 407 responses now include `Proxy-Authenticate: Basic realm="redproxy"`.
+
+### Fixed
+- `http` connector: CONNECT requests from an `httpx` listener are sent upstream as CONNECT instead of taking the forward-proxy path (HTTPS through this combination failed).
 
 ## [0.10.0] - 2025-09-07
 

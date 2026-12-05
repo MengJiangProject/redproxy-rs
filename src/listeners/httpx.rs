@@ -973,12 +973,13 @@ mod e2e_tests {
     /// Test malformed request handling data flow
     #[test(tokio::test)]
     async fn test_e2e_http1_malformed_request_error_handling() {
-        let mock_ops = Arc::new(MockSocketOps::new_with_builder(|| {
-            StreamScript::new()
+        let mock_ops =
+            Arc::new(MockSocketOps::new_with_builder(|| {
+                StreamScript::new()
                 .read(b"INVALID REQUEST WITHOUT PROPER FORMAT\r\n\r\n")
-                .write(b"HTTP/1.1 400 Bad Request\r\n\r\n") // Error response expected
+                .write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") // Error response expected
                 .build()
-        }));
+            }));
 
         let config = HttpxListenerConfig {
             name: "test-error".to_string(),

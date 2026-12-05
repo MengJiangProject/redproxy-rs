@@ -162,10 +162,10 @@ pub async fn handle_listener_connection(
 
         // Check authentication if required
         if let Some(ref auth_data) = auth {
-            // Look for Proxy-Authorization or Authorization header
+            // Only Proxy-Authorization carries credentials for this proxy. Authorization is
+            // meant for the origin server and is forwarded untouched.
             let auth_header = request
                 .get_header("Proxy-Authorization")
-                .or_else(|| request.get_header("Authorization"))
                 .map(|s| s.as_str())
                 .unwrap_or("");
 
@@ -177,14 +177,17 @@ pub async fn handle_listener_connection(
 
             if !auth_data.check(&user_credentials).await {
                 warn!("HTTP/1.1: Client authentication failed from {}", source);
-                send_error_response_and_close(
-                    &mut current_stream,
-                    407,
-                    "Proxy Authentication Required",
-                )
-                .await;
+                send_proxy_auth_required(&mut current_stream).await;
                 break;
             }
+        }
+
+        // Reject ambiguous body framing (RFC 9112 section 6.1). Forwarding both headers lets
+        // the proxy and the next hop disagree on where the body ends (request smuggling).
+        if let Err(e) = validate_request_framing(&request) {
+            warn!("HTTP/1.1: Rejecting request from {}: {}", source, e);
+            send_error_response_and_close(&mut current_stream, 400, "Bad Request").await;
+            break;
         }
 
         // Determine proxy mode
@@ -424,17 +427,79 @@ pub async fn handle_connector(stream: &mut IOBufStream, ctx: ContextRef) -> Resu
 }
 
 /// Send error response and close connection
+/// Reject requests whose body framing is ambiguous or unsupported
+fn validate_request_framing(request: &HttpRequest) -> Result<()> {
+    let content_length: Vec<&String> = request
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .map(|(_, v)| v)
+        .collect();
+    let transfer_encoding = request
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"));
+
+    if transfer_encoding {
+        if !content_length.is_empty() {
+            bail!("both Transfer-Encoding and Content-Length are present");
+        }
+        let te = request
+            .get_header("Transfer-Encoding")
+            .map(|v| v.as_str())
+            .unwrap_or("");
+        let last = te.rsplit(',').next().unwrap_or("").trim();
+        if !last.eq_ignore_ascii_case("chunked") {
+            bail!("unsupported request Transfer-Encoding '{}'", te);
+        }
+    }
+    if content_length.len() > 1 {
+        let first = content_length[0].trim();
+        if content_length.iter().any(|v| v.trim() != first) {
+            bail!("conflicting Content-Length headers");
+        }
+    }
+    if let Some(cl) = content_length.first()
+        && cl.trim().parse::<u64>().is_err()
+    {
+        bail!("invalid Content-Length '{}'", cl);
+    }
+    Ok(())
+}
+
+/// Ask the client for proxy credentials
+async fn send_proxy_auth_required(stream: &mut IOBufStream) {
+    let mut response = HttpResponse::new(
+        HttpVersion::Http1_1,
+        407,
+        "Proxy Authentication Required".to_string(),
+    );
+    response.add_header(
+        "Proxy-Authenticate".to_string(),
+        "Basic realm=\"redproxy\"".to_string(),
+    );
+    write_error_response(stream, response).await;
+}
+
 async fn send_error_response_and_close(
     stream: &mut IOBufStream,
     status_code: u16,
     status_text: &str,
 ) {
+    let response = HttpResponse::new(HttpVersion::Http1_1, status_code, status_text.to_string());
+    write_error_response(stream, response).await;
+}
+
+/// Send an error response that ends the connection
+async fn write_error_response(stream: &mut IOBufStream, mut error_response: HttpResponse) {
+    let status_code = error_response.status_code;
+    let status_text = error_response.reason_phrase.clone();
     debug!(
         "HTTP/1.1: Sending {} {} error response",
         status_code, status_text
     );
-    let error_response =
-        HttpResponse::new(HttpVersion::Http1_1, status_code, status_text.to_string());
+    error_response.set_header("Content-Length".to_string(), "0".to_string());
+    error_response.set_header("Connection".to_string(), "close".to_string());
 
     if let Err(e) = send_response(stream, &error_response).await {
         warn!("HTTP/1.1: Failed to send error response: {}", e);
@@ -1054,5 +1119,110 @@ mod tests {
 
         let req = prepared("http://example.com/x", "example.com", Some("")).await;
         assert!(req.get_header("Proxy-Authorization").is_none());
+    }
+
+    /// Send raw bytes to handle_listener_connection and return what it answers.
+    /// Requests that get past validation are queued; the test reads the queued request.
+    async fn listener_exchange(
+        raw: &[u8],
+        auth_yaml: Option<&str>,
+    ) -> (String, Option<Arc<HttpRequest>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let contexts = Arc::new(crate::context::ContextManager::default());
+        let (queue_tx, mut queue_rx) = tokio::sync::mpsc::channel(4);
+        let (proxy_side, mut client) = tokio::io::duplex(16 * 1024);
+        let auth = auth_yaml.map(|y| serde_yaml_ng::from_str(y).unwrap());
+        let task = tokio::spawn(handle_listener_connection(
+            Box::new(proxy_side),
+            contexts,
+            queue_tx,
+            "t".to_string(),
+            "127.0.0.1:1".parse().unwrap(),
+            auth,
+        ));
+        client.write_all(raw).await.unwrap();
+        let queued = tokio::select! {
+            ctx = queue_rx.recv() => ctx,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => None,
+        };
+        let request = match &queued {
+            Some(ctx) => ctx.read().await.http_request(),
+            None => None,
+        };
+        drop(queued); // drops the completion callback, which ends the connection loop
+        drop(queue_rx);
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_to_end(&mut out),
+        )
+        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+        (String::from_utf8_lossy(&out).into_owned(), request)
+    }
+
+    const AUTH: &str =
+        "required: true\nusers:\n  - username: u\n    password: p\ncache:\n  timeout: 0\n";
+
+    #[test(tokio::test)]
+    async fn proxy_auth_required_includes_basic_challenge() {
+        let (out, queued) = listener_exchange(
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            Some(AUTH),
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 407"), "{out}");
+        assert!(
+            out.contains("Proxy-Authenticate: Basic realm=\"redproxy\""),
+            "{out}"
+        );
+        assert!(queued.is_none());
+    }
+
+    #[test(tokio::test)]
+    async fn authorization_header_is_not_accepted_as_proxy_credentials() {
+        // "dTpw" is base64("u:p"), valid credentials, but sent in the origin's header
+        let (out, queued) = listener_exchange(
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nAuthorization: Basic dTpw\r\n\r\n",
+            Some(AUTH),
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 407"), "{out}");
+        assert!(queued.is_none());
+    }
+
+    #[test(tokio::test)]
+    async fn proxy_authorization_is_accepted_and_origin_authorization_kept() {
+        let (_, queued) = listener_exchange(
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic dTpw\r\nAuthorization: Bearer origin-token\r\n\r\n",
+            Some(AUTH),
+        )
+        .await;
+        let req = queued.expect("authenticated request is queued");
+        assert_eq!(
+            req.get_header("Authorization").map(String::as_str),
+            Some("Bearer origin-token")
+        );
+    }
+
+    #[test(tokio::test)]
+    async fn ambiguous_request_framing_is_rejected() {
+        for raw in [
+            &b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"[..],
+            &b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab"[..],
+            &b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+            &b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: -1\r\n\r\n"[..],
+        ] {
+            let (out, queued) = listener_exchange(raw, None).await;
+            assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+            assert!(queued.is_none(), "{}", String::from_utf8_lossy(raw));
+        }
+        // Repeated identical Content-Length values are allowed
+        let (_, queued) = listener_exchange(
+            b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nab",
+            None,
+        )
+        .await;
+        assert!(queued.is_some());
     }
 }
