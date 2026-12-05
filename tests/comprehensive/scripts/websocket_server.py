@@ -305,7 +305,7 @@ class WebSocketTestServer:
         runner = web.AppRunner(self.app)
         await runner.setup()
         
-        site = web.TCPSite(runner, '0.0.0.0', self.port)
+        site = web.TCPSite(runner, None, self.port)  # all interfaces, IPv4 and IPv6
         await site.start()
         
         logger.info(f"WebSocket test server started on port {self.port}")

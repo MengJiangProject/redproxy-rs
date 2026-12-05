@@ -41,6 +41,7 @@ services:
     networks: [test-net]
     volumes:
       - ./config/squid.conf:/etc/squid/squid.conf:ro
+      - ./config/squid.passwd:/etc/squid/passwd:ro
     healthcheck:
       test: ["NONE"]
 
@@ -120,6 +121,8 @@ services:
       http-echo:
         condition: service_started
       target-server:
+        condition: service_started
+      websocket-server:
         condition: service_started
       http-proxy:
         condition: service_started
