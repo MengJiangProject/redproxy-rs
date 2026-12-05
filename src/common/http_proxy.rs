@@ -218,6 +218,13 @@ where
                     &mut *ctx_write,
                     true,
                 );
+                // The httpx listener adds upstream credentials from the HTTP context
+                if let Some((username, password)) = &auth {
+                    crate::protocols::http::context_ext::HttpContextExt::set_http_proxy_auth(
+                        &mut *ctx_write,
+                        &format!("{}:{}", username, password),
+                    );
+                }
                 ctx_write
                     .set_server_stream(server)
                     .set_local_addr(local)

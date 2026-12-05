@@ -330,6 +330,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forward_path_exposes_credentials_to_the_httpx_callback() {
+        use crate::protocols::http::context_ext::HttpContextExt;
+        // Forward path: no CONNECT, the listener callback writes the request itself
+        let mock_ops = Arc::new(MockSocketOps::new_with_builder(|| {
+            StreamScript::new().build()
+        }));
+        let mut connector =
+            create_test_connector("192.0.2.10".to_string(), 8080, None, false, mock_ops);
+        connector.auth = Some(HttpAuthData {
+            username: "u".to_string(),
+            password: "p".to_string(),
+        });
+        let target = TargetAddress::DomainPort("example.com".to_string(), 80);
+        let ctx = create_test_context(target, Feature::TcpForward).await;
+        ctx.write()
+            .await
+            .set_http_request(crate::protocols::http::HttpRequest::new(
+                crate::protocols::http::HttpMethod::Get,
+                "http://example.com/".to_string(),
+                crate::protocols::http::HttpVersion::Http1_1,
+            ));
+        Arc::new(connector).connect(ctx.clone()).await.unwrap();
+        let c = ctx.read().await;
+        assert!(c.http_forward_proxy());
+        assert_eq!(c.http_proxy_auth(), Some("u:p"));
+    }
+
+    #[tokio::test]
     async fn test_http_connector_connection_success() {
         let mock_ops = Arc::new(MockSocketOps::new_with_builder(|| {
             http_connect_stream("httpbin.org", 80)

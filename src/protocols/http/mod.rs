@@ -83,7 +83,11 @@ impl From<crate::common::http::HttpRequestV1> for HttpRequest {
             other => HttpMethod::Other(other.to_string()),
         };
 
-        let version = if request.version.starts_with("HTTP/1.") {
+        let version = if request.version == "HTTP/1.0" {
+            // Keep 1.0: the legacy forward path sends this version upstream and relays the
+            // response verbatim, so upgrading it could hand a 1.0 client a chunked response.
+            HttpVersion::Http1_0
+        } else if request.version.starts_with("HTTP/1.") {
             HttpVersion::Http1_1
         } else if request.version == "HTTP/2" {
             HttpVersion::Http2
@@ -211,5 +215,21 @@ impl HttpMessage for HttpResponse {
     }
     fn get_headers(&self) -> &Vec<(String, String)> {
         &self.headers
+    }
+}
+
+#[cfg(test)]
+mod version_conversion_tests {
+    use super::*;
+    use crate::common::http::HttpRequestV1;
+
+    #[test]
+    fn legacy_request_version_survives_round_trip() {
+        for version in ["HTTP/1.0", "HTTP/1.1"] {
+            let mut legacy = HttpRequestV1::new("GET", "http://example.com/");
+            legacy.version = version.to_string();
+            let back: HttpRequestV1 = HttpRequest::from(legacy).into();
+            assert_eq!(back.version, version);
+        }
     }
 }
