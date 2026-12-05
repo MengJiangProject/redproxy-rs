@@ -269,6 +269,13 @@ impl<S: SocketOps> HttpxConnector<S> {
 
     /// Validate configuration
     pub fn validate(&self) -> Result<()> {
+        if !matches!(self.config.protocol, HttpProtocolConfig::Http1 { .. }) {
+            bail!(
+                "{}: protocol '{}' is not implemented yet; only HTTP/1.1 is supported",
+                self.config.name,
+                self.config.protocol.protocol_id()
+            );
+        }
         // Check if TLS is required but not configured
         if self.config.protocol.requires_tls() && self.config.tls.is_none() {
             bail!(
@@ -398,7 +405,7 @@ impl<S: SocketOps> HttpxConnector<S> {
 
             // Send CONNECT request to proxy
             let connect_request = if let Some(auth_data) = &self.config.auth {
-                use base64::{engine::general_purpose::STANDARD, Engine};
+                use base64::{Engine, engine::general_purpose::STANDARD};
                 let credentials = format!("{}:{}", auth_data.username, auth_data.password);
                 let encoded = STANDARD.encode(credentials.as_bytes());
                 format!(
@@ -848,5 +855,15 @@ mod tests {
         assert_eq!(config.max_connections, 100);
         assert_eq!(config.idle_timeout(), Duration::from_secs(60));
         assert!(config.enable);
+    }
+
+    #[test]
+    fn test_unimplemented_protocols_rejected_at_config_load() {
+        for proto in ["h2", "h3", "http1-over-quic"] {
+            let yaml = format!("name: t\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: {proto}\n");
+            let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
+            // Must fail with an error, never reach a todo!() at connect time.
+            assert!(from_value(&value).is_err(), "{proto} should be rejected");
+        }
     }
 }

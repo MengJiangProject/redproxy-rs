@@ -176,6 +176,13 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
     }
 
     async fn init(&mut self) -> Result<()> {
+        if self.protocols.http2.enable || self.protocols.http3.enable {
+            bail!(
+                "httpx listener {}: HTTP/2 and HTTP/3 are not implemented yet; only protocols.http1 can be enabled",
+                self.name
+            );
+        }
+
         // Initialize TLS if configured
         if self.tls.is_some() {
             // Extract protocol configuration before mutable borrow
@@ -277,6 +284,13 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
             && streams == 0
         {
             bail!("HTTP/2 max_concurrent_streams must be greater than 0");
+        }
+
+        if self.protocols.http2.enable || self.protocols.http3.enable {
+            bail!(
+                "httpx listener {}: HTTP/2 and HTTP/3 are not implemented yet; only protocols.http1 can be enabled",
+                self.name
+            );
         }
 
         Ok(())
@@ -384,16 +398,10 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
             (stream, None)
         };
 
-        // Create context
-        let ctx = contexts.create_context(self.name.clone(), source).await;
-
         self.socket_ops
             .set_keepalive(stream.as_ref(), true)
             .await
             .unwrap_or_else(|e| warn!("set_keepalive failed: {}", e));
-
-        // Set the listener's bind address as local address for loop detection
-        ctx.write().await.set_local_addr(self.bind);
 
         // Protocol negotiation based on ALPN
         debug!(
@@ -405,8 +413,15 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
         // Delegate entire connection lifecycle to the appropriate protocol handler
         match protocol_choice {
             HttpVersion::Http1_1 | HttpVersion::Http1_0 => {
-                handle_listener_connection(stream, contexts, queue, self.name.clone(), source, Some(self.auth.clone()))
-                    .await?;
+                handle_listener_connection(
+                    stream,
+                    contexts,
+                    queue,
+                    self.name.clone(),
+                    source,
+                    Some(self.auth.clone()),
+                )
+                .await?;
             }
             HttpVersion::Http2 => {
                 bail!("HTTP/2 is not supported yet");
