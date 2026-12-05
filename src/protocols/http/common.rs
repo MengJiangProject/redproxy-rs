@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 
 use super::context_ext::HttpContextExt;
 use crate::context::{Context, TargetAddress};
@@ -203,21 +203,24 @@ fn is_websocket_upgrade_request(request: &HttpRequest) -> bool {
     has_upgrade_connection && upgrade == "websocket"
 }
 
-/// Parse CONNECT target in "host:port" format
+/// Parse CONNECT target in authority form: `host:port` or `[ipv6]:port`
 fn parse_connect_target(uri: &str) -> Result<TargetAddress> {
-    if let Some(colon_pos) = uri.find(':') {
-        let host = &uri[..colon_pos];
-        let port_str = &uri[colon_pos + 1..];
-        let port: u16 = port_str
-            .parse()
-            .map_err(|e| anyhow!("Failed to parse CONNECT port '{}': {}", port_str, e))?;
-        Ok(TargetAddress::DomainPort(host.to_string(), port))
-    } else {
-        Err(anyhow!(
-            "Invalid CONNECT target format '{}', expected 'host:port'",
+    // A bare IPv6 address without brackets is ambiguous, so require brackets.
+    if uri.matches(':').count() > 1 && !uri.starts_with('[') {
+        bail!(
+            "Invalid CONNECT target '{}': IPv6 addresses must be bracketed",
             uri
-        ))
+        );
     }
+    let target: TargetAddress = uri
+        .parse()
+        .map_err(|_| anyhow!("Invalid CONNECT target '{}', expected 'host:port'", uri))?;
+    if let TargetAddress::DomainPort(host, _) = &target
+        && (host.is_empty() || host.starts_with('['))
+    {
+        bail!("Invalid CONNECT target '{}'", uri);
+    }
+    Ok(target)
 }
 
 /// Parse absolute URI to extract target address
@@ -225,14 +228,18 @@ fn parse_absolute_uri(uri: &str) -> Result<TargetAddress> {
     let url = url::Url::parse(uri)
         .map_err(|e| anyhow!("Failed to parse resource URI '{}': {}", uri, e))?;
 
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("Missing host in resource URI '{}'", uri))?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| anyhow!("Missing port in resource URI '{}'", uri))?;
-
-    Ok(TargetAddress::DomainPort(host.to_string(), port))
+    match url.host() {
+        // host_str() keeps the brackets for IPv6, which is not a resolvable host name
+        Some(url::Host::Ipv6(ip)) => Ok(TargetAddress::SocketAddr((ip, port).into())),
+        Some(_) => {
+            let host = url.host_str().unwrap_or_default();
+            Ok(TargetAddress::DomainPort(host.to_string(), port))
+        }
+        None => Err(anyhow!("Missing host in resource URI '{}'", uri)),
+    }
 }
 
 /// Parse Host header to extract target address
@@ -499,5 +506,37 @@ mod tests {
         request.version = HttpVersion::Http1_0;
         request.remove_header("Connection");
         assert!(!should_keep_alive(&request, None));
+    }
+
+    #[test]
+    fn connect_target_parsing_handles_ipv6_literals() {
+        let req = |uri: &str| {
+            HttpRequest::new(HttpMethod::Connect, uri.to_string(), HttpVersion::Http1_1)
+        };
+        assert_eq!(
+            extract_target_from_request(&req("[2001:db8::1]:443")).unwrap(),
+            TargetAddress::SocketAddr("[2001:db8::1]:443".parse().unwrap())
+        );
+        assert_eq!(
+            extract_target_from_request(&req("example.com:443")).unwrap(),
+            TargetAddress::DomainPort("example.com".to_string(), 443)
+        );
+        assert!(extract_target_from_request(&req("2001:db8::1:443")).is_err());
+        assert!(extract_target_from_request(&req("example.com")).is_err());
+        assert!(extract_target_from_request(&req(":443")).is_err());
+        assert!(extract_target_from_request(&req("[::1:443")).is_err());
+    }
+
+    #[test]
+    fn absolute_uri_with_ipv6_host_has_no_brackets_in_target() {
+        let req = HttpRequest::new(
+            HttpMethod::Get,
+            "http://[2001:db8::1]:8080/x".to_string(),
+            HttpVersion::Http1_1,
+        );
+        assert_eq!(
+            extract_target_from_request(&req).unwrap(),
+            TargetAddress::SocketAddr("[2001:db8::1]:8080".parse().unwrap())
+        );
     }
 }
