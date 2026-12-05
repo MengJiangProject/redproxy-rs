@@ -5,6 +5,14 @@ All notable changes to redproxy-rs will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`httpx` listener and connector**: unified HTTP/1.1 implementation with keep-alive, CONNECT tunnels, forward proxying, WebSocket upgrade handling and proxy authentication. HTTP/2 and HTTP/3 are not implemented yet and are rejected at configuration load time.
+
+### Changed
+- Updated all locked dependencies; adapted to rand 0.10.
+
 ## [0.10.0] - 2025-09-07
 
 ### Added

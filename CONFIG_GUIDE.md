@@ -363,6 +363,8 @@ listeners:
 
 The `httpx` listener is a unified HTTP listener that supports multiple HTTP protocol versions (HTTP/1.1, HTTP/2, HTTP/3) with automatic protocol negotiation via ALPN (Application-Layer Protocol Negotiation). This is an advanced listener type designed for modern HTTP proxy scenarios.
 
+> **Status**: only HTTP/1.1 is implemented. Enabling `http2` or `http3` is rejected at configuration verification. HTTP/2 and HTTP/3 are planned.
+
 -   **`type: httpx`**
 -   **Common Parameters**: `name`, `bind`.
 -   `protocols` (object): HTTP protocol configuration section that controls which HTTP versions are enabled.
@@ -423,22 +425,18 @@ listeners:
       http3:
         enable: false
 
-  # Advanced HttpX listener with multiple protocols and TLS
+  # HttpX listener with TLS (HTTP/1.1 over TLS)
   - name: httpx-advanced
     type: httpx
     bind: "0.0.0.0:8801"
     protocols:
       http1:
         enable: true
+      # http2 / http3 are not implemented yet and must stay disabled
       http2:
-        enable: true
-        max_concurrent_streams: 100
-        initial_window_size: 65536
+        enable: false
       http3:
-        enable: true
-        bind: "0.0.0.0:8443"  # UDP port for HTTP/3
-        max_concurrent_streams: 50
-        max_idle_timeout: "30s"
+        enable: false
     tls:
       cert: server.crt
       key: server.key
@@ -793,6 +791,8 @@ connectors:
 #### 5.7. HttpX Connector (`httpx`)
 
 The `httpx` connector is an advanced HTTP proxy connector that supports modern HTTP protocols (HTTP/1.1, HTTP/2, HTTP/3) with connection pooling, advanced configuration options, and WebSocket upgrade handling.
+
+> **Status**: only `protocol.type: "http/1.1"` is implemented. `h2`, `h3` and `http1-over-quic` are rejected when the configuration is loaded. They are planned.
 
 -   **`type: httpx`**
 -   `server` (string): The hostname or IP address of the upstream HTTP proxy server.
