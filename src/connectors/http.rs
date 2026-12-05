@@ -303,6 +303,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stored_connect_request_still_sends_upstream_connect() {
+        // The httpx listener stores CONNECT requests too; they must not take the forward path
+        let mock_ops = Arc::new(MockSocketOps::new_with_builder(|| {
+            http_connect_stream("example.com", 443)
+        }));
+        let connector = Arc::new(create_test_connector(
+            "192.0.2.10".to_string(),
+            8080,
+            None,
+            false,
+            mock_ops,
+        ));
+        let target = TargetAddress::DomainPort("example.com".to_string(), 443);
+        let ctx = create_test_context(target, Feature::TcpForward).await;
+        ctx.write()
+            .await
+            .set_http_request(crate::protocols::http::HttpRequest::new(
+                crate::protocols::http::HttpMethod::Connect,
+                "example.com:443".to_string(),
+                crate::protocols::http::HttpVersion::Http1_1,
+            ));
+        connector.connect(ctx.clone()).await.unwrap();
+        // Dropping the mock checks that the scripted CONNECT exchange happened
+        drop(ctx.write().await.take_server_stream());
+    }
+
+    #[tokio::test]
     async fn test_http_connector_connection_success() {
         let mock_ops = Arc::new(MockSocketOps::new_with_builder(|| {
             http_connect_stream("httpbin.org", 80)

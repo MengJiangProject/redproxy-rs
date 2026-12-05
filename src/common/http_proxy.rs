@@ -200,7 +200,13 @@ where
     match feature {
         Feature::TcpForward => {
             // Check if we have a stored HTTP request (GET, POST, etc.)
-            let has_http_request = ctx.read().await.http_request().is_some();
+            // A stored CONNECT request (the httpx listener keeps every request) still needs
+            // an upstream CONNECT; only other methods can be forwarded as-is.
+            let has_http_request = ctx
+                .read()
+                .await
+                .http_request()
+                .is_some_and(|req| !req.is_connect());
 
             if has_http_request && !force_connect {
                 // HTTP forwarding - no CONNECT handshake needed.
@@ -386,13 +392,9 @@ where
 
     // Check authentication if required
     if let Some(ref auth_data) = auth {
-        // Look for Proxy-Authorization or Authorization header
+        // Only Proxy-Authorization carries credentials for this proxy. Authorization is
+        // meant for the origin server and is forwarded untouched.
         let auth_header = request.header("Proxy-Authorization", "");
-        let auth_header = if auth_header.is_empty() {
-            request.header("Authorization", "")
-        } else {
-            auth_header
-        };
 
         let user_credentials = if !auth_header.is_empty() {
             decode_basic_auth(auth_header)
@@ -401,9 +403,13 @@ where
         };
 
         if !auth_data.check(&user_credentials).await {
-            if let Err(e) =
-                send_simple_error_response(socket, 407, "Proxy Authentication Required").await
-            {
+            let challenge = HttpResponseV1::new(407, "Proxy Authentication Required")
+                .with_header("Proxy-Authenticate", "Basic realm=\"redproxy\"")
+                .with_header("Content-Length", "0")
+                .with_header("Connection", "close")
+                .write_to(socket)
+                .await;
+            if let Err(e) = challenge {
                 warn!("Failed to send authentication required response: {}", e);
             }
             bail!("Client authentication failed");
