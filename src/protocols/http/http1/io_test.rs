@@ -1510,6 +1510,34 @@ mod response_handling {
         assert!(h.ctx.write().await.take_client_stream().is_none());
     }
 
+    #[test(tokio::test)]
+    async fn chunk_size_line_split_across_timeout_checks_is_not_lost() {
+        let h = harness(get(HttpMethod::Get), 30).await;
+        let Harness {
+            ctx,
+            mut client,
+            mut origin,
+        } = h;
+        let io = tokio::spawn(async move { http_io_loop(ctx, &IoParams::default()).await });
+        // "10" (16 bytes) arrives as "1" ... "0\r\n", with an idle-timeout check (every 1s) in between
+        origin
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        origin
+            .write_all(b"0\r\n0123456789abcdef\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        let out = read_until_contains(&mut client, "0\r\n\r\n", Duration::from_secs(3)).await;
+        assert!(out.contains("10\r\n0123456789abcdef\r\n0\r\n\r\n"), "{out}");
+        tokio::time::timeout(Duration::from_secs(3), io)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
     #[test]
     fn framing_rules() {
         let resp = |status: u16, headers: &[(&str, &str)]| {

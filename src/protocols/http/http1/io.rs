@@ -155,6 +155,49 @@ async fn forward_content_length_body(
     Ok((src_stream, dst_stream))
 }
 
+/// Longest chunk-size or trailer line accepted
+const MAX_CHUNK_LINE: usize = 8 * 1024;
+
+/// Read one line (including its `\n`), checking the idle timeout and cancellation while waiting.
+///
+/// `read_until` appends whatever it has read to `line` before it is cancelled by `select!`,
+/// and `line` lives across the periodic timeout checks, so a line that arrives in several
+/// packets is never lost.
+async fn read_line_bounded(
+    src: &mut IOBufStream,
+    interval: &mut tokio::time::Interval,
+    stats: &StatsContext,
+    idle_timeout: Duration,
+    cancellation_token: &CancellationToken,
+) -> Result<String> {
+    let mut line = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => {
+                bail!("Operation cancelled during chunked transfer");
+            }
+            result = src.read_until(b'\n', &mut line) => {
+                if result? == 0 {
+                    bail!("Unexpected end of stream in chunked body");
+                }
+                if line.ends_with(b"\n") {
+                    break;
+                }
+            }
+            _ = interval.tick(), if !idle_timeout.is_zero() => {
+                if stats.stat.is_timeout(idle_timeout) {
+                    bail!("Idle timeout during chunked transfer");
+                }
+            }
+        }
+        if line.len() > MAX_CHUNK_LINE {
+            bail!("Chunk line longer than {} bytes", MAX_CHUNK_LINE);
+        }
+    }
+    String::from_utf8(line).map_err(|_| anyhow!("Chunk line is not valid UTF-8"))
+}
+
 /// Forward chunked transfer encoding body (requires manual parsing)
 /// Returns an error that should cause connection termination
 async fn forward_chunked_body(
@@ -170,21 +213,14 @@ async fn forward_chunked_body(
     let mut interval = tokio::time::interval(Duration::from_secs(1));
 
     loop {
-        // Read chunk size line with timeout
-        let mut chunk_size_line = String::new();
-        tokio::select! {
-            biased;
-            _ = cancellation_token.cancelled() => {
-                bail!("Operation cancelled during chunked transfer");
-            }
-            result = src_stream.read_line(&mut chunk_size_line) => result?,
-            _ = interval.tick(), if !idle_timeout.is_zero() => {
-                if stats.stat.is_timeout(idle_timeout) {
-                    bail!("Idle timeout during chunked transfer");
-                }
-                continue;
-            }
-        };
+        let chunk_size_line = read_line_bounded(
+            &mut src_stream,
+            &mut interval,
+            stats,
+            idle_timeout,
+            cancellation_token,
+        )
+        .await?;
 
         // Forward chunk size line
         dst_stream.write_all(chunk_size_line.as_bytes()).await?;
@@ -210,8 +246,14 @@ async fn forward_chunked_body(
         if chunk_size == 0 {
             // Read trailing headers
             loop {
-                let mut trailer_line = String::new();
-                src_stream.read_line(&mut trailer_line).await?;
+                let trailer_line = read_line_bounded(
+                    &mut src_stream,
+                    &mut interval,
+                    stats,
+                    idle_timeout,
+                    cancellation_token,
+                )
+                .await?;
                 dst_stream.write_all(trailer_line.as_bytes()).await?;
 
                 // Update stats for trailer
