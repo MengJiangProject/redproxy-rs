@@ -106,8 +106,8 @@ impl<'g> Cx<'g> {
         self.steps
     }
 
-    /// Enters one evaluation frame; pair with [`Cx::leave`].
-    pub fn enter(&mut self) -> Result<()> {
+    /// Counts one evaluation step without entering a frame.
+    pub fn step(&mut self) -> Result<()> {
         if self.steps >= self.limits.max_steps {
             bail!(
                 "evaluation step budget exceeded: {} steps",
@@ -115,6 +115,12 @@ impl<'g> Cx<'g> {
             );
         }
         self.steps += 1;
+        Ok(())
+    }
+
+    /// Enters one evaluation frame; pair with [`Cx::leave`].
+    pub fn enter(&mut self) -> Result<()> {
+        self.step()?;
         if self.depth >= self.limits.max_depth {
             bail!(
                 "recursion limit exceeded: evaluation depth reached {}",
@@ -793,7 +799,11 @@ pub(crate) async fn call_value(
     cx: &mut Cx<'_>,
 ) -> Result<Value> {
     match f {
+        // Each call costs a step even when the body is a leaf, so that
+        // higher-order builtins (`map`, `filter`, ...) calling a trivial
+        // function many times stay within the budget.
         Value::Function(Function::Closure(c)) => {
+            cx.step()?;
             call_closure(&c.code, c.fn_id, c.env.clone(), args, cx).await
         }
         Value::Function(Function::Builtin(b)) => {
@@ -803,7 +813,10 @@ pub(crate) async fn call_value(
             cx.leave();
             r
         }
-        Value::Function(Function::Host(h)) => call_host(h, args).await,
+        Value::Function(Function::Host(h)) => {
+            cx.step()?;
+            call_host(h, args).await
+        }
         v => bail!("{} is not a callable function", v.kind()),
     }
 }

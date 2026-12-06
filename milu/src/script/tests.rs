@@ -1043,3 +1043,39 @@ async fn host_functions_receive_declared_objects() {
         assert_eq!(got, want, "{src}");
     }
 }
+
+/// Review comment 2: calls made by higher-order builtins are charged.
+#[tokio::test]
+async fn higher_order_calls_use_steps() {
+    let long = "x".repeat(10_000);
+    let limits = EvalLimits {
+        max_depth: MAX_EVAL_DEPTH,
+        max_steps: 1_000,
+    };
+    for src in [
+        format!("let id(c) = c in map(split(\"{long}\", \"\"), id)"),
+        format!("let t(c) = true in filter(split(\"{long}\", \"\"), t)"),
+        format!("let t(c) = false in find_index(split(\"{long}\", \"\"), t)"),
+        format!("let t(c) = 1 in for_each(split(\"{long}\", \"\"), t)"),
+        format!("let s(a, c) = a in reduce(split(\"{long}\", \"\"), \"\", s)"),
+        format!("map(split(\"{long}\", \"\"), to_string)"),
+    ] {
+        let prog = compile(&src, &Env::new()).unwrap();
+        match prog.eval_with_limits(&[], limits).await {
+            Ok(_) => panic!("{}...: expected the step budget error", &src[..30]),
+            Err(e) => assert!(
+                e.to_string().contains("step budget exceeded"),
+                "{}: {e}",
+                &src[..30]
+            ),
+        }
+    }
+    let env = request_env();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let src = format!("map(split(\"{long}\", \"\"), (let p(c) = has_prefix(c, \"x\") in p))");
+    let prog = compile(&src, &env).unwrap();
+    match prog.eval_with_limits(&[request(&gets)], limits).await {
+        Ok(_) => panic!("host function calls: expected the step budget error"),
+        Err(e) => assert!(e.to_string().contains("step budget exceeded"), "{e}"),
+    }
+}
