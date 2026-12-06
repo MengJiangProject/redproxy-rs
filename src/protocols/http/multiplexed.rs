@@ -349,23 +349,26 @@ impl Exchange {
             };
             match frame {
                 Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => {
-                        self.download.record(data.len());
-                        // A client that stops reading leaves this waiting for flow
-                        // control; the idle timeout bounds that wait too
-                        let sent = tokio::select! {
-                            result = send.send_data(data) => Some(result),
-                            _ = idle_expired(client_stat.clone(), server_stat.clone(), idle) => None,
-                        };
-                        match sent {
-                            Some(Ok(())) => {}
-                            Some(Err(e)) => {
-                                send.reset();
-                                return Err(e);
-                            }
-                            None => {
-                                send.reset();
-                                return Err(anyhow!("idle timeout: the client stopped reading"));
+                    Ok(mut data) => {
+                        // Each part the client accepts counts as activity, so a slow but
+                        // reading client is not cut off; one that stops reading is.
+                        while !data.is_empty() {
+                            let sent = tokio::select! {
+                                result = send.send_some(&mut data) => Some(result),
+                                _ = idle_expired(client_stat.clone(), server_stat.clone(), idle) => None,
+                            };
+                            match sent {
+                                Some(Ok(n)) => self.download.record(n),
+                                Some(Err(e)) => {
+                                    send.reset();
+                                    return Err(e);
+                                }
+                                None => {
+                                    send.reset();
+                                    return Err(anyhow!(
+                                        "idle timeout: the client stopped reading"
+                                    ));
+                                }
                             }
                         }
                     }

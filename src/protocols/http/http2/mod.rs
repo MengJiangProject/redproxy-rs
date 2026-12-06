@@ -236,24 +236,28 @@ impl SendHalf for H2Send {
         }
     }
 
-    async fn send_data(&mut self, mut data: Bytes) -> Result<()> {
+    async fn send_some(&mut self, data: &mut Bytes) -> Result<usize> {
         let H2Send::Body(stream) = self else {
             return Err(anyhow!("no response body to send to"));
         };
-        while !data.is_empty() {
-            // Wait until the client's flow-control window has room
-            stream.reserve_capacity(data.len());
+        if data.is_empty() {
+            return Ok(0);
+        }
+        // Wait until the client's flow-control window has room
+        stream.reserve_capacity(data.len());
+        loop {
             match std::future::poll_fn(|cx| stream.poll_capacity(cx)).await {
                 Some(Ok(0)) => continue,
                 Some(Ok(n)) => {
                     let chunk = data.split_to(n.min(data.len()));
+                    let len = chunk.len();
                     stream.send_data(chunk, false)?;
+                    return Ok(len);
                 }
                 Some(Err(e)) => return Err(anyhow!("HTTP/2 stream: {}", e)),
                 None => return Err(anyhow!("HTTP/2 stream closed by the client")),
             }
         }
-        Ok(())
     }
 
     async fn finish(&mut self, trailers: Option<HeaderMap>) -> Result<()> {

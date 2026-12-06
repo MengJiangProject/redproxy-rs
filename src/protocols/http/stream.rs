@@ -49,8 +49,11 @@ pub trait SendHalf: Send + 'static {
     async fn send_informational(&mut self, head: Response<()>) -> Result<()>;
     /// Send the response head; `end_of_stream` when there is no body
     async fn send_response(&mut self, head: Response<()>, end_of_stream: bool) -> Result<()>;
-    /// Send body data, waiting for flow control
-    async fn send_data(&mut self, data: Bytes) -> Result<()>;
+    /// Send a prefix of `data`, removing it from `data`, and return its length.
+    /// Waits until the client's flow control allows sending something; returns 0 only
+    /// for empty `data`. Sending in parts lets the caller see progress (for idle
+    /// timeouts) while a slow client reads a large chunk.
+    async fn send_some(&mut self, data: &mut Bytes) -> Result<usize>;
     /// End the response, optionally with trailers
     async fn finish(&mut self, trailers: Option<HeaderMap>) -> Result<()>;
     /// Abort the stream
@@ -116,12 +119,12 @@ impl<R: RecvHalf> Body for RecvBody<R> {
     }
 }
 
-type SendFuture<S> = Pin<Box<dyn Future<Output = (S, Result<()>)> + Send>>;
+/// A send in progress; resolves with the half and, for data, the bytes it sent
+type SendFuture<S> = Pin<Box<dyn Future<Output = (S, Result<Option<usize>>)> + Send>>;
 
 enum WriteState<S> {
     Idle(S),
-    /// A send in progress; for a data write, the number of bytes it reports when done
-    Busy(SendFuture<S>, Option<usize>),
+    Busy(SendFuture<S>),
     /// The sending half failed or was consumed
     Gone,
 }
@@ -160,13 +163,12 @@ impl<R: RecvHalf, S: SendHalf> StreamIo<R, S> {
 
     /// Wait for the operation in progress; returns the byte count of a finished write
     fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<Option<usize>>> {
-        if let WriteState::Busy(fut, len) = &mut self.write {
-            let len = *len;
+        if let WriteState::Busy(fut) = &mut self.write {
             let (send, result) = ready!(fut.as_mut().poll(cx));
             return match result {
-                Ok(()) => {
+                Ok(written) => {
                     self.write = WriteState::Idle(send);
-                    Poll::Ready(Ok(len))
+                    Poll::Ready(Ok(written))
                 }
                 Err(e) => {
                     self.write = WriteState::Gone;
@@ -177,13 +179,13 @@ impl<R: RecvHalf, S: SendHalf> StreamIo<R, S> {
         Poll::Ready(Ok(None))
     }
 
-    fn start<F>(&mut self, len: Option<usize>, op: F) -> std::io::Result<()>
+    fn start<F>(&mut self, op: F) -> std::io::Result<()>
     where
         F: FnOnce(S) -> SendFuture<S>,
     {
         match std::mem::replace(&mut self.write, WriteState::Gone) {
             WriteState::Idle(send) => {
-                self.write = WriteState::Busy(op(send), len);
+                self.write = WriteState::Busy(op(send));
                 Ok(())
             }
             _ => Err(std::io::ErrorKind::BrokenPipe.into()),
@@ -214,6 +216,11 @@ impl<R: RecvHalf, S: SendHalf> AsyncRead for StreamIo<R, S> {
                 return Poll::Ready(Ok(()));
             }
             match ready!(this.recv.poll_data(cx)) {
+                // An empty DATA frame is not the end of the stream; keep reading
+                Some(Ok(data)) if data.is_empty() => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 Some(Ok(data)) => this.leftover = data,
                 None => {
                     this.read_done = true;
@@ -248,16 +255,16 @@ impl<R: RecvHalf, S: SendHalf> AsyncWrite for StreamIo<R, S> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let data = Bytes::copy_from_slice(buf);
-        this.start(Some(buf.len()), |mut send| {
+        let mut data = Bytes::copy_from_slice(buf);
+        this.start(|mut send| {
             Box::pin(async move {
-                let result = send.send_data(data).await;
+                let result = send.send_some(&mut data).await.map(Some);
                 (send, result)
             })
         })?;
         match ready!(this.poll_pending(cx))? {
             Some(written) => Poll::Ready(Ok(written)),
-            None => Poll::Ready(Ok(buf.len())),
+            None => Poll::Ready(Ok(0)),
         }
     }
 
@@ -271,9 +278,9 @@ impl<R: RecvHalf, S: SendHalf> AsyncWrite for StreamIo<R, S> {
         let pending = this.poll_pending(cx).map_ok(|_| ());
         ready!(this.tolerate(pending))?;
         if matches!(this.write, WriteState::Idle(_)) {
-            this.start(None, |mut send| {
+            this.start(|mut send| {
                 Box::pin(async move {
-                    let result = send.finish(None).await;
+                    let result = send.finish(None).await.map(|()| None);
                     (send, result)
                 })
             })?;
@@ -340,15 +347,16 @@ pub(crate) mod tests {
             ));
             Ok(())
         }
-        async fn send_data(&mut self, data: Bytes) -> Result<()> {
+        async fn send_some(&mut self, data: &mut Bytes) -> Result<usize> {
             if self.fail_data {
                 anyhow::bail!("send failed");
             }
+            let data = data.split_to(data.len());
             self.sent
                 .lock()
                 .unwrap()
                 .push(format!("data {}", String::from_utf8_lossy(&data)));
-            Ok(())
+            Ok(data.len())
         }
         async fn finish(&mut self, _: Option<HeaderMap>) -> Result<()> {
             if self.fail_finish {
@@ -385,6 +393,20 @@ pub(crate) mod tests {
         io.write_all(b"pong").await.unwrap();
         io.shutdown().await.unwrap();
         assert_eq!(*send.sent.lock().unwrap(), ["data pong", "finish"]);
+    }
+
+    #[tokio::test]
+    async fn empty_data_frames_are_not_eof() {
+        let mut io = StreamIo::new(
+            FakeRecv(VecDeque::from([
+                Ok(Bytes::new()),
+                Ok(Bytes::from_static(b"after")),
+            ])),
+            FakeSend::default(),
+        );
+        let mut out = String::new();
+        io.read_to_string(&mut out).await.unwrap();
+        assert_eq!(out, "after");
     }
 
     #[tokio::test]

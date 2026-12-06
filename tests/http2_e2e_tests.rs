@@ -722,3 +722,58 @@ async fn h2c_client_that_stops_reading_is_cut_off_by_the_idle_timeout() {
         "stream was not reset (received {received} bytes)"
     );
 }
+
+/// Origin that answers every request with a body of `size` bytes, sent as one write
+async fn start_sized_origin(size: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(
+                    move |_req: Request<hyper::body::Incoming>| async move {
+                        Ok::<_, Infallible>(hyper::Response::new(Full::new(Bytes::from(vec![
+                            b's';
+                            size
+                        ]))))
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn h2c_slow_but_steady_reader_is_not_cut_off() {
+    const SIZE: usize = 64 * 1024;
+    let origin = start_sized_origin(SIZE).await;
+    let proxy = start_proxy_cfg("", 1).await;
+
+    let stream = TcpStream::connect(proxy.addr).await.unwrap();
+    let (mut client, connection) = h2::client::Builder::new()
+        .initial_window_size(4096)
+        .handshake::<_, Bytes>(stream)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let req = Request::builder()
+        .uri(format!("http://{origin}/slow-read"))
+        .body(())
+        .unwrap();
+    let (response, _) = client.send_request(req, true).unwrap();
+    let response = response.await.unwrap();
+    let mut body = response.into_body();
+    // 4 KiB every 300 ms: about 5 s in total, with the idle timeout at 1 s
+    let mut received = 0;
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.expect("an actively reading client must not be reset");
+        received += chunk.len();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = body.flow_control().release_capacity(chunk.len());
+    }
+    assert_eq!(received, SIZE);
+}
