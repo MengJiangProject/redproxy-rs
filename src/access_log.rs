@@ -1,11 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use milu::{
-    parser::parse,
-    script::{Evaluatable, ScriptContext, Type, Value},
-};
+use milu::script::{Program, Type};
 use serde::{Deserialize, Serialize};
 use std::{
-    convert::TryInto,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -19,7 +15,10 @@ use tracing::{error, info};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::{context::ContextProps, rules::script_ext::create_context};
+use crate::{
+    context::ContextProps,
+    rules::script_ext::{compile_script, script_globals},
+};
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -50,31 +49,28 @@ impl Formater for JsonFormater {
     }
 }
 
-struct ScriptFormater(Value);
+/// An access-log format script, compiled once at startup.
+struct ScriptFormater(Program);
 impl ScriptFormater {
     async fn new(s: &str) -> Result<Self> {
-        let value = parse(s).context("fail to compile")?;
-        let ctx: Arc<ScriptContext> = create_context(Default::default()).into();
-        let rtype = value.type_of(ctx.clone()).await?;
+        let program = compile_script(s).context("fail to compile")?;
+        let rtype = program.output_type();
         ensure!(
-            rtype == Type::String,
+            *rtype == Type::String,
             "log script type mismatch: required string, got {}\nsnippet: {}",
             rtype,
             s
         );
-        value.value_of(ctx).await?;
-        Ok(Self(value))
+        // Smoke-test it on an empty request.
+        program.eval(&script_globals(Default::default())).await?;
+        Ok(Self(program))
     }
 }
 #[async_trait::async_trait]
 impl Formater for ScriptFormater {
     async fn to_string(&self, e: Arc<ContextProps>) -> Result<String> {
-        let ctx = create_context(e);
-        self.0
-            .value_of(ctx.into())
-            .await?
-            .try_into()
-            .map_err(|e| anyhow::anyhow!("{}", e))
+        let v = self.0.eval(&script_globals(e)).await?;
+        Ok(v.try_into()?)
     }
 }
 
