@@ -1,0 +1,1 @@
+let f(x) = x + 1; g(x) = f(x) * 2 in g(3)

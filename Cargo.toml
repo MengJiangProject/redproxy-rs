@@ -84,6 +84,7 @@ mime_guess = "2.0.4"
 
 [workspace]
 members = ["milu"]
+exclude = ["milu/fuzz"]
 
 [profile.release]
 panic = 'abort'

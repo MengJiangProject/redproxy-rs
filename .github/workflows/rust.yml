@@ -74,6 +74,53 @@ jobs:
           path: target/debug/redproxy-rs
           retention-days: 7
 
+  # Milu DSL fuzzing (BEA-12). Nightly-only and non-blocking: no other job
+  # depends on it and failures do not fail the pipeline. Crash inputs are
+  # uploaded as artifacts.
+  milu-fuzz:
+    name: Milu Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [parse, eval]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (nightly)
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: milu/fuzz
+          key: fuzz-${{ matrix.target }}
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz ${{ matrix.target }} for 60s
+        working-directory: milu
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          # Fork mode keeps going past timeouts: milu has no evaluation step
+          # budget, so the fuzzer quickly finds slow-but-correct programs such
+          # as exponential recursion (`fib(54)`). Panics/aborts still fail.
+          cargo +nightly fuzz run ${{ matrix.target }} \
+            fuzz/corpus/${{ matrix.target }} fuzz/seeds -- \
+            -fork=1 -ignore_timeouts=1 -ignore_ooms=1 -ignore_crashes=0 \
+            -max_total_time=60 -timeout=10 -dict=fuzz/milu.dict
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: milu-fuzz-${{ matrix.target }}-${{ github.sha }}
+          path: milu/fuzz/artifacts/
+          retention-days: 14
+
   # Comprehensive integration tests
   comprehensive-tests:
     name: Comprehensive Tests

@@ -3,9 +3,9 @@ use nom::{
     branch::alt,
     bytes::complete::{tag, tag_no_case, take_until, take_while},
     character::complete::{
-        alpha1, alphanumeric1, char, digit1, hex_digit1, multispace1, oct_digit1, one_of,
+        alpha1, alphanumeric1, char, digit1, hex_digit1, multispace1, oct_digit1, one_of, satisfy,
     },
-    combinator::{cut, map, map_opt, map_res, opt, recognize},
+    combinator::{cut, map, map_opt, map_res, not, opt, recognize, verify},
     error::{ContextError, FromExternalError, ParseError, context},
     multi::{many0, many1, separated_list0},
     sequence::{delimited, pair, preceded, separated_pair, terminated},
@@ -201,6 +201,55 @@ where
     preceded(blank, f)
 }
 
+/// Returns true for characters that may continue an identifier.
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Words that cannot be used as identifiers.
+///
+/// `if`, `then`, `else`, `let`, `in`, `true` and `false` are case-sensitive.
+/// The operator words `and`, `or` and `xor` are matched case-insensitively
+/// (`AND`, `Or`, ...), so every casing of them is reserved as well.
+const RESERVED_WORDS: &[&str] = &["if", "then", "else", "let", "in", "true", "false"];
+const RESERVED_WORDS_NO_CASE: &[&str] = &["and", "or", "xor"];
+
+pub fn is_reserved_word(s: &str) -> bool {
+    RESERVED_WORDS.contains(&s)
+        || RESERVED_WORDS_NO_CASE
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(s))
+}
+
+/// Matches keyword `k` only when it is not immediately followed by an
+/// identifier character, so `iffy` or `true_x` are not split into a keyword
+/// plus a leftover identifier.
+pub fn keyword<'a, E>(k: &'static str) -> impl Parser<Span<'a>, Output = Span<'a>, Error = E>
+where
+    E: ParseError<Span<'a>>,
+{
+    terminated(tag(k), not(satisfy(is_ident_char)))
+}
+
+/// Case-insensitive variant of [`keyword`], used for `and`, `or` and `xor`.
+pub fn keyword_no_case<'a, E>(
+    k: &'static str,
+) -> impl Parser<Span<'a>, Output = Span<'a>, Error = E>
+where
+    E: ParseError<Span<'a>>,
+{
+    terminated(tag_no_case(k), not(satisfy(is_ident_char)))
+}
+
+/// Matches the single-char operator `op` only when it is not the first half
+/// of the doubled operator (`&` vs `&&`, `|` vs `||`, `^` vs `^^`).
+pub fn single_op<'a, E>(op: &'static str) -> impl Parser<Span<'a>, Output = Span<'a>, Error = E>
+where
+    E: ParseError<Span<'a>>,
+{
+    terminated(tag(op), not(tag(op)))
+}
+
 rule!(pub string -> Value, { // Added pub
     map(string_module::parse_string,Into::into)
 });
@@ -210,8 +259,8 @@ rule!(pub template -> Value, { // Added pub
 });
 
 rule!(pub boolean -> Value, { // Added pub
-    let parse_true = nom::combinator::value(true, tag("true"));
-    let parse_false = nom::combinator::value(false, tag("false"));
+    let parse_true = nom::combinator::value(true, keyword("true"));
+    let parse_false = nom::combinator::value(false, keyword("false"));
     map(alt((parse_true, parse_false)),Into::into)
 });
 
@@ -255,12 +304,27 @@ rule!(pub integer -> Value, { // Added pub
     ))
 });
 
-rule!(pub identifier -> Value, { // Added pub
+// Any identifier-shaped word, including reserved words. Only used after `.`
+// in member access, where a keyword cannot be ambiguous (e.g. `obj.in`).
+rule!(pub raw_identifier -> Value, {
     map(
         recognize(pair(
             alt((alpha1, tag("_"))),
             many0(alt((alphanumeric1, tag("_")))),
         )),
+        |x:Span|Value::Identifier(String::from(*x)),
+    )
+});
+
+rule!(pub identifier -> Value, { // Added pub
+    map(
+        verify(
+            recognize(pair(
+                alt((alpha1, tag("_"))),
+                many0(alt((alphanumeric1, tag("_")))),
+            )),
+            |x: &Span| !is_reserved_word(x.fragment()),
+        ),
         |x:Span|Value::Identifier(String::from(*x)),
     )
 });
@@ -328,7 +392,7 @@ rule!(pub signed_integer_for_access -> Value, { // Added pub
 
 rule!(pub op_access -> (Span<'a>,Vec<Value>), { // Added pub
     map(
-        preceded(tag("."), alt((identifier, signed_integer_for_access))),
+        preceded(tag("."), alt((raw_identifier, signed_integer_for_access))),
         |val| (Span::new("access"), vec![val])
     )
 });
@@ -396,30 +460,34 @@ macro_rules! op_rule {
 
 op_rule!(op_6, op_7, alt((tag("*"), tag("/"), tag("%"),)));
 op_rule!(op_5, op_6, alt((tag("+"), tag("-"))));
-op_rule!(op_4_1, op_5, alt((tag("<<"), tag(">>"), tag(">>>"))));
+// Longer operators must come before their prefixes: nom's `alt` commits to the
+// first branch that succeeds, so `tag(">")` would otherwise eat the first char
+// of `>=` and leave an unparsable `=`.
+op_rule!(op_4_1, op_5, alt((tag("<<"), tag(">>>"), tag(">>"))));
 op_rule!(
     op_4,
     op_4_1,
-    alt((tag(">"), tag(">="), tag("<"), tag("<=")))
+    alt((tag(">="), tag(">"), tag("<="), tag("<")))
 );
 op_rule!(
     op_3,
     op_4,
     alt((tag("=="), tag("!="), tag("=~"), tag("!~"), tag("_:")))
 );
-op_rule!(op_2_5, op_3, tag("&"));
-op_rule!(op_2_4, op_2_5, tag("^"));
-op_rule!(op_2_3, op_2_4, tag("|"));
-op_rule!(op_2, op_2_3, alt((tag("&&"), tag_no_case("and"))));
-op_rule!(op_1, op_2, alt((tag("||"), tag_no_case("or"))));
+op_rule!(op_2_5, op_3, single_op("&"));
+op_rule!(op_2_4, op_2_5, single_op("^"));
+op_rule!(op_2_3, op_2_4, single_op("|"));
+op_rule!(op_2, op_2_3, alt((tag("&&"), keyword_no_case("and"))));
+op_rule!(op_1_5, op_2, alt((tag("^^"), keyword_no_case("xor"))));
+op_rule!(op_1, op_1_5, alt((tag("||"), keyword_no_case("or"))));
 
 rule!(pub op_if(i) -> Value, { // Added pub
     map(
         alt((
             (
-                preceded(tag("if"),op_0),
-                preceded(ws(tag("then")),op_0),
-                preceded(ws(tag("else")),op_0),
+                preceded(keyword("if"),op_0),
+                preceded(ws(keyword("then")),op_0),
+                preceded(ws(keyword("else")),op_0),
             ) ,
             (
                 terminated(op_1,ws(tag("?"))),
@@ -431,6 +499,11 @@ rule!(pub op_if(i) -> Value, { // Added pub
             If::make_call(cond, yes, no).into()
         }
     )
+});
+
+// A single `=` that is not the start of `==` or `=~`.
+rule!(pub assign_eq(i), no_ctx, {
+    terminated(tag("="), not(one_of("=~"))).parse(i)
 });
 
 rule!(pub func_args_def -> Vec<Value>, { // Added pub
@@ -447,7 +520,7 @@ rule!(pub op_assign -> Value, { // Added pub
             (
                 identifier,
                 ws(func_args_def),
-                ws(char('=')),
+                ws(assign_eq),
                 cut(op_0)
             ),
             |(name_ident, arg_idents, _, body)| {
@@ -459,7 +532,7 @@ rule!(pub op_assign -> Value, { // Added pub
             }
         ),
         map(
-            separated_pair(identifier, ws(char('=')), op_0),
+            separated_pair(identifier, ws(assign_eq), op_0),
             |(name, value)| Value::Tuple(Arc::new(vec![name, value]))
         )
     ))
@@ -468,13 +541,13 @@ rule!(pub op_assign -> Value, { // Added pub
 rule!(pub op_let -> Value, { // Added pub
     map(
         (
-            preceded(terminated(tag("let"), cut(multispace1)),
+            preceded(keyword("let"),
                 terminated(
                     separated_list0(ws(char(';')), ws(op_assign)),
                     opt(ws(char(';')))
                 )
             ),
-            preceded(ws(tag("in")),op_0),
+            preceded(ws(keyword("in")),op_0),
         ),
         |(vars,expr)| Scope::make_call(vars.into(),expr).into()
     )

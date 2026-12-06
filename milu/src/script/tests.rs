@@ -473,3 +473,252 @@ async fn test_to_string_complex_expression_result() {
         Value::String("\"hello\"".to_string())
     );
 }
+
+#[tokio::test]
+async fn integer_overflow_is_error() {
+    eval_error_test!("9223372036854775807 + 1", "integer overflow in Plus");
+    eval_error_test!(
+        "(0 - 9223372036854775807 - 1) - 1",
+        "integer overflow in Minus"
+    );
+    eval_error_test!(
+        "(0 - 9223372036854775807 - 1) * (0 - 1)",
+        "integer overflow in Multiply"
+    );
+    eval_error_test!(
+        "(0 - 9223372036854775807 - 1) / (0 - 1)",
+        "integer overflow in Divide"
+    );
+    eval_error_test!(
+        "(0 - 9223372036854775807 - 1) % (0 - 1)",
+        "integer overflow in Mod"
+    );
+    eval_error_test!(
+        "-(0 - 9223372036854775807 - 1)",
+        "integer overflow in Negative"
+    );
+    eval_error_test!("1 << 64", "Shift amount for ShiftLeft");
+    eval_error_test!("1 << (0 - 1)", "Shift amount for ShiftLeft");
+    eval_error_test!("1 >> 64", "Shift amount for ShiftRight");
+    eval_error_test!(
+        "to_integer(\"9223372036854775807\") + 1",
+        "integer overflow in Plus"
+    );
+}
+
+#[tokio::test]
+async fn structural_equality() {
+    eval_test!("[1,2] == [1,2]", Value::Boolean(true));
+    eval_test!("[1,2] != [1,2]", Value::Boolean(false));
+    eval_test!("[1,2] == [2,1]", Value::Boolean(false));
+    eval_test!("(1,2) == (1,2)", Value::Boolean(true));
+    eval_test!("(1,\"a\") != (1,\"b\")", Value::Boolean(true));
+    eval_test!("[1+1] == [2]", Value::Boolean(true));
+    eval_test!("[[1,2],[3]] == [[1,2],[3]]", Value::Boolean(true));
+    eval_test!("[(1,[2])] == [(1,[1+1])]", Value::Boolean(true));
+    eval_test!("[(1,[2])] == [(1,[3])]", Value::Boolean(false));
+    eval_test!("1 == \"a\"", Value::Boolean(false));
+    eval_test!("[1,2] _: [[0],[1,2]]", Value::Boolean(true));
+    eval_test!("[1+1] _: [[2]]", Value::Boolean(true));
+    eval_test!("(1,2) _: [(3,4),(1,2)]", Value::Boolean(true));
+    eval_test!("[3] _: [[1],[2]]", Value::Boolean(false));
+}
+
+async fn eval_both(input: &str) -> (Result<Value>, Result<Type>) {
+    let parsed = parse(input).unwrap_or_else(|e| panic!("Parse error for '{}': {:?}", input, e));
+    let value = parsed.real_value_of(ScriptContext::default_ref()).await;
+    let ty = parsed.real_type_of(ScriptContext::default_ref()).await;
+    (value, ty)
+}
+
+fn assert_err_contains<T: std::fmt::Debug>(input: &str, r: Result<T>, needle: &str) {
+    match r {
+        Ok(v) => panic!("expected error for '{}', got Ok({:?})", input, v),
+        Err(e) => assert!(
+            e.to_string().contains(needle),
+            "error for '{}' was '{}', expected to contain '{}'",
+            input,
+            e,
+            needle
+        ),
+    }
+}
+
+#[tokio::test]
+async fn deep_user_recursion_returns_error() {
+    let input = "let f(n) = if n == 0 then 0 else f(n-1) in f(3000)";
+    let (value, ty) = eval_both(input).await;
+    assert_err_contains(input, value, "recursion limit exceeded");
+    // Calls to user functions are typed as Any without evaluating the body,
+    // so type checking terminates on its own.
+    assert_eq!(ty.unwrap(), Type::Any);
+}
+
+#[tokio::test]
+async fn deep_binding_chain_type_of_returns_error() {
+    let n = MAX_EVAL_DEPTH + 10;
+    let mut input = String::from("let a0 = 1");
+    for i in 1..=n {
+        input.push_str(&format!("; a{} = a{}", i, i - 1));
+    }
+    input.push_str(&format!(" in a{}", n));
+    let (value, ty) = eval_both(&input).await;
+    assert_err_contains(&input, value, "recursion limit exceeded");
+    assert_err_contains(&input, ty, "recursion limit exceeded");
+}
+
+#[tokio::test]
+async fn self_referential_binding_returns_error() {
+    let input = "let a = a in a";
+    let (value, ty) = eval_both(input).await;
+    assert_err_contains(input, value, "cyclic binding: a -> a");
+    assert_err_contains(input, ty, "cyclic binding: a -> a");
+}
+
+#[tokio::test]
+async fn mutually_cyclic_bindings_return_error() {
+    let input = "let a = b; b = a in a";
+    let (value, ty) = eval_both(input).await;
+    assert_err_contains(input, value, "cyclic binding: a -> b -> a");
+    assert_err_contains(input, ty, "cyclic binding: a -> b -> a");
+
+    let input = "let a = b + 1; b = c; c = a in a";
+    let (value, ty) = eval_both(input).await;
+    assert_err_contains(input, value, "cyclic binding: a -> b -> c -> a");
+    assert_err_contains(input, ty, "cyclic binding: a -> b -> c -> a");
+}
+
+#[tokio::test]
+async fn cyclic_binding_through_function_call_returns_error() {
+    let input = "let x = f(1); f(n) = x + n in x";
+    let (value, _ty) = eval_both(input).await;
+    assert_err_contains(input, value, "cyclic binding: x -> x");
+}
+
+#[tokio::test]
+async fn forward_binding_reference_still_works() {
+    assert_eval_and_type!("let a = b; b = 1 in a", Value::Integer(1), Type::Integer).await;
+    assert_eval_and_type!(
+        "let a = b + c; b = c * 2; c = 3 in a",
+        Value::Integer(9),
+        Type::Integer
+    )
+    .await;
+    // Re-using a binding several times (not cyclic) is fine.
+    assert_eval_and_type!(
+        "let a = 2; b = a * a in b + a",
+        Value::Integer(6),
+        Type::Integer
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recursive_fib_still_works() {
+    eval_test!(
+        "let fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2) in fib(15)",
+        Value::Integer(610)
+    );
+}
+
+#[tokio::test]
+async fn recursion_under_limit_works() {
+    // Each level uses two evaluation frames (the call and the `if`).
+    let input = format!(
+        "let f(n) = if n == 0 then 0 else f(n-1) in f({})",
+        MAX_EVAL_DEPTH / 2 - 10
+    );
+    eval_test!(input.as_str(), Value::Integer(0));
+    eval_test!(
+        "let f(n) = if n == 0 then 0 else 1 + f(n-1) in f(50)",
+        Value::Integer(50)
+    );
+}
+
+#[tokio::test]
+async fn sequential_evaluations_get_fresh_budget() {
+    let ctx = ScriptContext::default_ref();
+    let ok = parse("let f(n) = if n == 0 then 0 else f(n-1) in f(100)").unwrap();
+    let bad = parse("let f(n) = if n == 0 then 0 else f(n-1) in f(1000)").unwrap();
+    for _ in 0..3 {
+        assert_eq!(ok.value_of(ctx.clone()).await.unwrap(), Value::Integer(0));
+        assert!(bad.value_of(ctx.clone()).await.is_err());
+    }
+}
+
+/// Runs inputs that blow past the depth limit on a thread with the same 2 MiB
+/// stack as a tokio worker; a stack overflow would abort the test process.
+#[test]
+fn depth_limit_is_stack_safe_on_2mib_thread() {
+    let inputs = [
+        "let f(n) = if n == 0 then 0 else f(n-1) in f(100000)",
+        "let f(n) = if n == 0 then 0 else 1 + f(n-1) in f(100000)",
+        "let f(n) = if n == 0 then 0 else reduce([1], f(n-1), g); g(a,b) = a in f(100000)",
+        "let f(n) = if n == 0 then 0 else (let x = f(n-1) in x) in f(100000)",
+        "let f(n) = if n == 0 then 0 else ((f(n-1),1).0) in f(100000)",
+        "let f(n) = if n == 0 then 0 else [f(n-1)][0] in f(100000)",
+        "let f(n) = if n == 0 then 0 else to_integer(to_string(f(n-1))) in f(100000)",
+        "let a = a in a",
+        "let a = b; b = a in a",
+        // Structural comparison of a self-referential value: element evaluation
+        // releases its frames before `values_equal` recurses (PR #729 review).
+        "let a = (a, 1) in a == a",
+        "let a = (a, 1) in a != a",
+        "let a = [a] in a == a",
+        "let a = (a, 1) in (a, 2) _: [a]",
+    ];
+    let parsed: Vec<Value> = inputs.iter().map(|i| parse(i).unwrap()).collect();
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            for v in parsed {
+                let ctx = ScriptContext::default_ref();
+                let err = rt
+                    .block_on(v.real_value_of(ctx.clone()))
+                    .expect_err("expected evaluation to fail")
+                    .to_string();
+                assert!(
+                    err.contains("recursion limit exceeded") || err.contains("cyclic binding"),
+                    "unexpected error: {}",
+                    err
+                );
+                // Must terminate without overflowing; the result may be Ok(Any).
+                let _ = rt.block_on(v.real_type_of(ctx));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn if_with_let_bound_condition_and_branches() {
+    assert_eval_and_type!(
+        "let c = true in if c then 1 else 2",
+        Value::Integer(1),
+        Type::Integer
+    )
+    .await;
+    assert_eval_and_type!(
+        "let x = 1 in if true then x else 2",
+        Value::Integer(1),
+        Type::Integer
+    )
+    .await;
+    assert_eval_and_type!(
+        "let x = 1; y = 5 in (if false then x else y) + 1",
+        Value::Integer(6),
+        Type::Integer
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn index_and_access_with_let_bound_operands() {
+    assert_eval_and_type!("let a = [1, 2] in a[1]", Value::Integer(2), Type::Integer).await;
+    assert_eval_and_type!("let i = 1 in [1, 2][i]", Value::Integer(2), Type::Integer).await;
+    assert_eval_and_type!("let t = (1, 2) in t.1", Value::Integer(2), Type::Integer).await;
+}

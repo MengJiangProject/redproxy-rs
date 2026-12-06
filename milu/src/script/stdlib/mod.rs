@@ -45,11 +45,23 @@ macro_rules! function_head {
     };
 }
 
+/// Takes the next argument or returns an error (instead of panicking) when a
+/// builtin is called with too few arguments, e.g. `split(1)`.
+#[macro_export]
+macro_rules! next_arg {
+    ($iter:ident, $aname:ident) => {
+        match $iter.next() {
+            Some(v) => v,
+            None => anyhow::bail!("missing argument: {}", stringify!($aname)),
+        }
+    };
+}
+
 #[macro_export]
 macro_rules! args {
     ($args:ident, $($aname:ident),+) => {
         let mut iter = $args.into_iter();
-        $(let $aname = iter.next().unwrap();)+
+        $(let $aname = $crate::next_arg!(iter, $aname);)+
     };
     ($args:ident, ctx=$ctx:ident, $($aname:ident),+) => {
         $crate::args!($args, ctx=$ctx, opts=expand, $($aname),+); // Used crate::args
@@ -57,13 +69,13 @@ macro_rules! args {
     ($args:ident, ctx=$ctx:ident, opts=expand, $($aname:ident),+) => {
         let mut iter = $args.into_iter();
         $(
-            let $aname = iter.next().unwrap().real_value_of($ctx.clone()).await?;
+            let $aname = $crate::next_arg!(iter, $aname).real_value_of($ctx.clone()).await?;
         )+
     };
     ($args:ident, ctx=$ctx:ident, opts=raw, $($aname:ident),+) => {
         let mut iter = $args.into_iter();
         $(
-            let $aname = iter.next().unwrap();
+            let $aname = $crate::next_arg!(iter, $aname);
         )+
     };
 }
@@ -1531,5 +1543,285 @@ mod tests {
         StringReplaceRegex,
         ["h".into(), "[".into(), "a".into()],
         "Invalid regex pattern"
+    );
+
+    // --- BEA-9: integer overflow must be an error, never a panic or a silent wrap ---
+    op_error_test!(
+        plus_overflow,
+        Plus,
+        [i64::MAX.into(), 1.into()],
+        "integer overflow in Plus"
+    );
+    op_error_test!(
+        minus_overflow,
+        Minus,
+        [i64::MIN.into(), 1.into()],
+        "integer overflow in Minus"
+    );
+    op_error_test!(
+        mul_overflow,
+        Multiply,
+        [i64::MIN.into(), (-1).into()],
+        "integer overflow in Multiply"
+    );
+    op_error_test!(
+        mul_overflow_large,
+        Multiply,
+        [i64::MAX.into(), 2.into()],
+        "integer overflow in Multiply"
+    );
+    op_error_test!(
+        div_overflow,
+        Divide,
+        [i64::MIN.into(), (-1).into()],
+        "integer overflow in Divide"
+    );
+    op_error_test!(
+        mod_overflow,
+        Mod,
+        [i64::MIN.into(), (-1).into()],
+        "integer overflow in Mod"
+    );
+    op_error_test!(
+        negative_overflow,
+        Negative,
+        [i64::MIN.into()],
+        "integer overflow in Negative"
+    );
+    op_error_test!(
+        shl_by_64,
+        ShiftLeft,
+        [1.into(), 64.into()],
+        "Shift amount for ShiftLeft must be between 0 and 63"
+    );
+    op_error_test!(
+        shl_by_negative,
+        ShiftLeft,
+        [1.into(), (-1).into()],
+        "Shift amount for ShiftLeft must be between 0 and 63"
+    );
+    op_error_test!(
+        shr_by_64,
+        ShiftRight,
+        [1.into(), 64.into()],
+        "Shift amount for ShiftRight must be between 0 and 63"
+    );
+    op_error_test!(
+        shr_by_negative,
+        ShiftRight,
+        [1.into(), (-1).into()],
+        "Shift amount for ShiftRight must be between 0 and 63"
+    );
+    op_test!(
+        plus_at_max,
+        Plus,
+        [(i64::MAX - 1).into(), 1.into()],
+        i64::MAX.into()
+    );
+    op_test!(
+        minus_at_min,
+        Minus,
+        [(i64::MIN + 1).into(), 1.into()],
+        i64::MIN.into()
+    );
+    op_test!(
+        div_min_by_one,
+        Divide,
+        [i64::MIN.into(), 1.into()],
+        i64::MIN.into()
+    );
+    op_test!(mod_negative, Mod, [(-7).into(), 2.into()], (-1).into());
+    op_test!(
+        negative_max,
+        Negative,
+        [i64::MAX.into()],
+        (-i64::MAX).into()
+    );
+    op_test!(shl_by_63, ShiftLeft, [1.into(), 63.into()], i64::MIN.into());
+    op_test!(
+        shr_by_63,
+        ShiftRight,
+        [i64::MIN.into(), 63.into()],
+        (-1).into()
+    );
+
+    // --- BEA-11: structural equality for arrays and tuples ---
+    fn arr(v: Vec<Value>) -> Value {
+        Value::Array(Arc::new(v))
+    }
+    fn tup(v: Vec<Value>) -> Value {
+        Value::Tuple(Arc::new(v))
+    }
+    op_test!(
+        equal_arrays,
+        Equal,
+        [arr(vec![1.into(), 2.into()]), arr(vec![1.into(), 2.into()])],
+        true.into()
+    );
+    op_test!(
+        equal_arrays_differ,
+        Equal,
+        [arr(vec![1.into(), 2.into()]), arr(vec![2.into(), 1.into()])],
+        false.into()
+    );
+    op_test!(
+        equal_arrays_len,
+        Equal,
+        [arr(vec![1.into()]), arr(vec![1.into(), 2.into()])],
+        false.into()
+    );
+    op_test!(
+        equal_empty_arrays,
+        Equal,
+        [arr(vec![]), arr(vec![])],
+        true.into()
+    );
+    op_test!(
+        not_equal_arrays,
+        NotEqual,
+        [arr(vec![1.into(), 2.into()]), arr(vec![1.into(), 2.into()])],
+        false.into()
+    );
+    op_test!(
+        not_equal_arrays_differ,
+        NotEqual,
+        [arr(vec![1.into()]), arr(vec![2.into()])],
+        true.into()
+    );
+    op_test!(
+        equal_tuples,
+        Equal,
+        [
+            tup(vec![1.into(), "a".into()]),
+            tup(vec![1.into(), "a".into()])
+        ],
+        true.into()
+    );
+    op_test!(
+        equal_tuples_differ,
+        Equal,
+        [
+            tup(vec![1.into(), "a".into()]),
+            tup(vec![1.into(), "b".into()])
+        ],
+        false.into()
+    );
+    op_test!(
+        equal_tuple_mixed_types,
+        Equal,
+        [tup(vec![1.into()]), tup(vec!["1".into()])],
+        false.into()
+    );
+    op_test!(
+        equal_array_vs_tuple,
+        Equal,
+        [arr(vec![1.into()]), tup(vec![1.into()])],
+        false.into()
+    );
+    op_test!(
+        equal_array_vs_int,
+        Equal,
+        [arr(vec![1.into()]), 1.into()],
+        false.into()
+    );
+    op_test!(
+        equal_nested,
+        Equal,
+        [
+            arr(vec![tup(vec![1.into(), arr(vec![true.into()])])]),
+            arr(vec![tup(vec![1.into(), arr(vec![true.into()])])])
+        ],
+        true.into()
+    );
+    op_test!(
+        equal_nested_differ,
+        Equal,
+        [
+            arr(vec![tup(vec![1.into(), arr(vec![true.into()])])]),
+            arr(vec![tup(vec![1.into(), arr(vec![false.into()])])])
+        ],
+        false.into()
+    );
+    op_test!(
+        equal_unevaluated_elements,
+        Equal,
+        [
+            arr(vec![Plus::make_call(1.into(), 1.into()).into()]),
+            arr(vec![2.into()])
+        ],
+        true.into()
+    );
+    op_test!(
+        equal_nested_unevaluated_elements,
+        Equal,
+        [
+            tup(vec![arr(vec![
+                Multiply::make_call(2.into(), 3.into()).into()
+            ])]),
+            tup(vec![arr(vec![6.into()])])
+        ],
+        true.into()
+    );
+    op_test!(
+        is_member_of_array_of_arrays,
+        IsMemberOf,
+        [
+            arr(vec![1.into(), 2.into()]),
+            arr(vec![arr(vec![0.into()]), arr(vec![1.into(), 2.into()])])
+        ],
+        true.into()
+    );
+    op_test!(
+        is_member_of_array_of_arrays_missing,
+        IsMemberOf,
+        [
+            arr(vec![2.into(), 1.into()]),
+            arr(vec![arr(vec![1.into(), 2.into()])])
+        ],
+        false.into()
+    );
+    op_test!(
+        is_member_of_unevaluated,
+        IsMemberOf,
+        [
+            arr(vec![2.into()]),
+            arr(vec![arr(vec![Plus::make_call(1.into(), 1.into()).into()])])
+        ],
+        true.into()
+    );
+    op_test!(
+        is_member_of_tuples,
+        IsMemberOf,
+        [
+            tup(vec![1.into(), "a".into()]),
+            arr(vec![
+                tup(vec![1.into(), "a".into()]),
+                tup(vec![2.into(), "b".into()])
+            ])
+        ],
+        true.into()
+    );
+    op_test!(
+        index_of_unevaluated_array,
+        IndexOf,
+        [
+            arr(vec![
+                arr(vec![0.into()]),
+                arr(vec![Plus::make_call(1.into(), 1.into()).into()])
+            ]),
+            arr(vec![2.into()]),
+            0.into()
+        ],
+        1.into()
+    );
+    op_test!(
+        includes_unevaluated_array,
+        Includes,
+        [
+            arr(vec![arr(vec![Plus::make_call(1.into(), 1.into()).into()])]),
+            arr(vec![2.into()]),
+            0.into()
+        ],
+        true.into()
     );
 }
