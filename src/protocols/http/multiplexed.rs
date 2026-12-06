@@ -264,6 +264,12 @@ impl Exchange {
         // A body without a known length must be sent chunked. Without this header hyper
         // picks the framing from the method and sends GET, HEAD and CONNECT bodies as
         // empty.
+        //
+        // Announced trailers can only follow a chunked body, so a known length gives way
+        // to chunked framing then.
+        if !recv.is_end_stream() && head.headers.contains_key(header::TRAILER) {
+            head.headers.remove(header::CONTENT_LENGTH);
+        }
         if !recv.is_end_stream() && !head.headers.contains_key(header::CONTENT_LENGTH) {
             head.headers.insert(
                 header::TRANSFER_ENCODING,

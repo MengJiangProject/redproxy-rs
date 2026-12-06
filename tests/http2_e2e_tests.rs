@@ -63,8 +63,20 @@ async fn start_origin() -> SocketAddr {
                             header("content-length"),
                             header("transfer-encoding"),
                         );
-                        let body = req.into_body().collect().await.unwrap().to_bytes();
-                        let text = format!("{}\nbody-bytes={}\n", line, body.len());
+                        let collected = req.into_body().collect().await.unwrap();
+                        let trailer = collected
+                            .trailers()
+                            .and_then(|t| t.get("x-digest"))
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("-")
+                            .to_string();
+                        let body = collected.to_bytes();
+                        let text = format!(
+                            "{}\nbody-bytes={} trailer-x-digest={}\n",
+                            line,
+                            body.len(),
+                            trailer
+                        );
                         Ok::<_, Infallible>(hyper::Response::new(Full::new(Bytes::from(text))))
                     },
                 );
@@ -833,4 +845,72 @@ async fn h2c_get_with_a_body_and_no_length_keeps_its_body() {
         "{text}"
     );
     assert!(text.contains("te=chunked"), "{text}");
+}
+
+#[tokio::test]
+async fn h2c_server_wide_options_reaches_the_origin_as_asterisk() {
+    let origin = start_origin().await;
+    let proxy = start_proxy().await;
+    let stream = TcpStream::connect(proxy.addr).await.unwrap();
+    let (mut client, connection) = h2::client::handshake(stream).await.unwrap();
+    tokio::spawn(connection);
+
+    let uri = http::Uri::builder()
+        .scheme("http")
+        .authority(origin.to_string())
+        .path_and_query("*")
+        .build()
+        .unwrap();
+    let req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri(uri)
+        .body(())
+        .unwrap();
+    let (response, _) = client.send_request(req, true).unwrap();
+    let response = response.await.unwrap();
+    let mut recv = response.into_body();
+    let mut text = Vec::new();
+    while let Some(chunk) = recv.data().await {
+        let chunk = chunk.unwrap();
+        let _ = recv.flow_control().release_capacity(chunk.len());
+        text.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&text);
+    assert!(text.contains("method=OPTIONS target=* "), "{text}");
+}
+
+#[tokio::test]
+async fn h2c_upload_trailers_reach_the_origin_even_with_a_content_length() {
+    let origin = start_origin().await;
+    let proxy = start_proxy().await;
+    let stream = TcpStream::connect(proxy.addr).await.unwrap();
+    let (mut client, connection) = h2::client::handshake(stream).await.unwrap();
+    tokio::spawn(connection);
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{origin}/signed"))
+        .header("content-length", "5")
+        .header("trailer", "x-digest")
+        .body(())
+        .unwrap();
+    let (response, mut send) = client.send_request(req, false).unwrap();
+    send.send_data(Bytes::from_static(b"hello"), false).unwrap();
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-digest", "abc".parse().unwrap());
+    send.send_trailers(trailers).unwrap();
+
+    let response = tokio::time::timeout(Duration::from_secs(3), response)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut recv = response.into_body();
+    let mut text = Vec::new();
+    while let Some(chunk) = recv.data().await {
+        let chunk = chunk.unwrap();
+        let _ = recv.flow_control().release_capacity(chunk.len());
+        text.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&text);
+    assert!(text.contains("body-bytes=5 trailer-x-digest=abc"), "{text}");
 }

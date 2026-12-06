@@ -24,6 +24,8 @@ pub trait RequestHead: HeaderFields {
     /// The request target as sent: origin-form (`/p?q`), absolute-form or authority-form
     fn target(&self) -> String;
     fn set_target(&mut self, target: String);
+    /// Whether the method is OPTIONS, whose server-wide form targets `*`
+    fn is_options(&self) -> bool;
 }
 
 /// Where the forwarded request goes
@@ -128,8 +130,9 @@ fn append_list<H: HeaderFields>(head: &mut H, name: &str, value: &str) {
     head.set(name, values.join(", "));
 }
 
-/// `scheme://authority/path?query` split into its authority and origin-form target
-fn split_absolute(target: &str) -> Option<(String, String)> {
+/// `scheme://authority/path?query` split into its authority and origin-form target.
+/// `asterisk`: an empty path means the server-wide `*` (OPTIONS, RFC 9112 3.2.4).
+fn split_absolute(target: &str, asterisk: bool) -> Option<(String, String)> {
     let rest = target
         .strip_prefix("http://")
         .or_else(|| target.strip_prefix("https://"))?;
@@ -137,7 +140,9 @@ fn split_absolute(target: &str) -> Option<(String, String)> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
-    let path = if path.is_empty() {
+    let path = if path.is_empty() && asterisk {
+        "*".to_string()
+    } else if path.is_empty() {
         "/".to_string()
     } else if path.starts_with('?') {
         format!("/{}", path)
@@ -165,7 +170,7 @@ pub fn prepare_request<H: RequestHead>(head: &mut H, hop: &Hop<'_>, options: Wir
     }
 
     let target = head.target();
-    if let Some((authority, origin_form)) = split_absolute(&target) {
+    if let Some((authority, origin_form)) = split_absolute(&target, head.is_options()) {
         head.set("host", authority);
         if matches!(hop.next, NextHop::Origin) {
             head.set_target(origin_form);
@@ -270,6 +275,9 @@ impl RequestHead for HttpRequest {
     fn set_target(&mut self, target: String) {
         self.uri = target;
     }
+    fn is_options(&self) -> bool {
+        self.method == crate::protocols::http::HttpMethod::Options
+    }
 }
 
 impl HeaderFields for HttpResponse {
@@ -320,7 +328,12 @@ impl HeaderFields for http::request::Parts {
 
 impl RequestHead for http::request::Parts {
     fn target(&self) -> String {
+        // An HTTP/2 or HTTP/3 `:path` of `*` serializes without the asterisk next to an
+        // authority, which leaves the empty path that split_absolute reads as `*`
         self.uri.to_string()
+    }
+    fn is_options(&self) -> bool {
+        self.method == http::Method::OPTIONS
     }
     fn set_target(&mut self, target: String) {
         if let Ok(uri) = target.parse() {
@@ -416,6 +429,59 @@ mod tests {
         );
         assert_eq!(r.uri, "http://example.com/a");
         assert!(r.values("proxy-authorization").is_empty());
+    }
+
+    #[test]
+    fn server_wide_options_keeps_its_asterisk_towards_the_origin() {
+        let mut r = HttpRequest::new(
+            crate::protocols::http::HttpMethod::Options,
+            "http://example.com".to_string(),
+            HttpVersion::Http1_1,
+        );
+        prepare_request(
+            &mut r,
+            &hop(NextHop::Origin),
+            WireOptions::HTTP1_PASSTHROUGH,
+        );
+        assert_eq!(r.uri, "*");
+        assert_eq!(r.values("host"), ["example.com"]);
+
+        // A resource OPTIONS and a GET with an empty path both get "/"
+        let mut r = HttpRequest::new(
+            crate::protocols::http::HttpMethod::Options,
+            "http://example.com/".to_string(),
+            HttpVersion::Http1_1,
+        );
+        prepare_request(
+            &mut r,
+            &hop(NextHop::Origin),
+            WireOptions::HTTP1_PASSTHROUGH,
+        );
+        assert_eq!(r.uri, "/");
+        let mut r = h1("http://example.com", &[]);
+        prepare_request(
+            &mut r,
+            &hop(NextHop::Origin),
+            WireOptions::HTTP1_PASSTHROUGH,
+        );
+        assert_eq!(r.uri, "/");
+
+        // The http crate's form of an HTTP/2 `OPTIONS *`
+        let req = http::Request::builder()
+            .method(http::Method::OPTIONS)
+            .uri(
+                http::Uri::builder()
+                    .scheme("http")
+                    .authority("example.com")
+                    .path_and_query("*")
+                    .build()
+                    .unwrap(),
+            )
+            .body(())
+            .unwrap();
+        let (mut parts, _) = req.into_parts();
+        prepare_request(&mut parts, &hop(NextHop::Origin), WireOptions::REFRAMED);
+        assert_eq!(parts.uri, "*");
     }
 
     #[test]
