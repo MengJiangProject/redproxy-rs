@@ -54,6 +54,11 @@ pub const MAX_INSTANTIATIONS: usize = 4096;
 /// Rounds of fixpoint iteration for the return type of a recursive function.
 const MAX_FIXPOINT_ROUNDS: usize = 8;
 
+/// Maximum size of the type of any expression, in nodes (an array, a
+/// tuple, a scalar; an object or function type counts as one). Checking,
+/// comparing and printing types is linear in their size.
+pub const MAX_TYPE_SIZE: usize = 1024;
+
 /// An error found while compiling, with its 1-based line and column.
 ///
 /// Displays as `SyntaxError at 1:7: ...` for syntax errors and
@@ -996,6 +1001,26 @@ impl Checker<'_> {
         r
     }
 
+    /// Types are trees: without a bound, sharing in the program (a pair of
+    /// pairs of pairs...) makes them exponentially large. Only tuples and
+    /// arrays build types from the types of several expressions, so they
+    /// check the size.
+    fn bounded(&self, t: Type, span: Span) -> Result<Type, CompileError> {
+        if t.exceeds_size(MAX_TYPE_SIZE) {
+            return Err(self.too_large(span));
+        }
+        Ok(t)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn too_large(&self, span: Span) -> CompileError {
+        self.err(
+            span,
+            format!("type too large (more than {MAX_TYPE_SIZE} parts)"),
+        )
+    }
+
     #[cold]
     #[inline(never)]
     fn too_deep(&self, span: Span) -> CompileError {
@@ -1034,7 +1059,7 @@ impl Checker<'_> {
             NodeKind::HostFn(i) => Ok(self.host_fn_type(*i)),
             NodeKind::Builtin(b) => Ok(builtin_type(*b)),
             NodeKind::Array(items) => self.check_array(items, env),
-            NodeKind::Tuple(items) => Ok(Type::Tuple(self.check_all(items, env)?)),
+            NodeKind::Tuple(items) => self.check_tuple(items, env, span),
             NodeKind::Template(parts) => self.check_template(parts, env),
             NodeKind::Unary(op, a) => self.check_unary(*op, a, env),
             NodeKind::Binary(op, a, b) => self.check_binary(*op, a, b, env),
@@ -1139,6 +1164,17 @@ impl Checker<'_> {
     fn host_fn_type(&self, idx: u32) -> Type {
         let f = &self.env.functions[idx as usize];
         Type::function(f.params.clone(), f.ret.clone())
+    }
+
+    #[inline(never)]
+    fn check_tuple(
+        &mut self,
+        items: &[Node],
+        env: &TEnv,
+        span: Span,
+    ) -> Result<Type, CompileError> {
+        let t = Type::Tuple(self.check_all(items, env)?);
+        self.bounded(t, span)
     }
 
     #[inline(never)]

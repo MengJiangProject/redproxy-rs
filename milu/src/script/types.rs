@@ -80,26 +80,64 @@ impl Type {
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, &mut { MAX_TYPE_DISPLAY })
+    }
+}
+
+/// Number of type nodes [`Type`]'s `Display` prints before eliding the
+/// rest with `…`, so messages stay short.
+const MAX_TYPE_DISPLAY: usize = 64;
+
+impl Type {
+    fn write(&self, f: &mut fmt::Formatter<'_>, left: &mut usize) -> fmt::Result {
+        if *left == 0 {
+            return write!(f, "…");
+        }
+        *left -= 1;
         match self {
             Self::String => write!(f, "string"),
             Self::Integer => write!(f, "integer"),
             Self::Boolean => write!(f, "boolean"),
-            Self::Array(a) => write!(f, "[{a}]"),
+            Self::Array(a) => {
+                write!(f, "[")?;
+                a.write(f, left)?;
+                write!(f, "]")
+            }
             Self::Tuple(t) => {
                 write!(f, "(")?;
                 for (i, x) in t.iter().enumerate() {
                     if i > 0 {
                         write!(f, ",")?;
                     }
-                    write!(f, "{x}")?;
+                    if *left == 0 {
+                        return write!(f, "…)");
+                    }
+                    x.write(f, left)?;
                 }
                 write!(f, ")")
             }
             Self::Object(o) => write!(f, "{}", o.name),
-            Self::Function(x) => write!(f, "{x}"),
+            Self::Function(x) => x.write(f, left),
             Self::Any => write!(f, "any"),
             Self::Never => write!(f, "never"),
         }
+    }
+
+    /// True if this type has more than `limit` nodes (objects and
+    /// functions count as one). Stops counting at the limit.
+    pub(crate) fn exceeds_size(&self, limit: usize) -> bool {
+        fn walk(t: &Type, left: &mut usize) -> bool {
+            if *left == 0 {
+                return true;
+            }
+            *left -= 1;
+            match t {
+                Type::Array(e) => walk(e, left),
+                Type::Tuple(ts) => ts.iter().any(|t| walk(t, left)),
+                _ => false,
+            }
+        }
+        walk(self, &mut { limit })
     }
 }
 
@@ -185,6 +223,12 @@ pub(crate) enum FnKind {
 
 impl fmt::Display for FunctionType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, &mut { MAX_TYPE_DISPLAY })
+    }
+}
+
+impl FunctionType {
+    fn write(&self, f: &mut fmt::Formatter<'_>, left: &mut usize) -> fmt::Result {
         match &self.0 {
             FnKind::Signature { params, ret } => {
                 write!(f, "fn(")?;
@@ -192,9 +236,10 @@ impl fmt::Display for FunctionType {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{p}")?;
+                    p.write(f, left)?;
                 }
-                write!(f, ") -> {ret}")
+                write!(f, ") -> ")?;
+                ret.write(f, left)
             }
             FnKind::Builtin(b) => write!(f, "fn {}", b.name()),
             FnKind::Closure { name, arity, .. } => write!(f, "fn {name}/{arity}"),

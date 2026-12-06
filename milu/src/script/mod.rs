@@ -22,7 +22,8 @@ mod types;
 mod value;
 
 pub use compile::{
-    CompileError, MAX_CHECK_DEPTH, MAX_INSTANTIATIONS, Program, compile, compile_expr,
+    CompileError, MAX_CHECK_DEPTH, MAX_INSTANTIATIONS, MAX_TYPE_SIZE, Program, compile,
+    compile_expr,
 };
 pub use env::Env;
 pub use eval::{DEFAULT_EVAL_STEP_BUDGET, EvalLimits, MAX_EVAL_DEPTH, MAX_STRING_LEN};

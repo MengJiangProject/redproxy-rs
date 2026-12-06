@@ -4,6 +4,7 @@ use std::result::Result as StdResult;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -1172,6 +1173,46 @@ fn foreign_closure_types_are_rejected() {
 }
 
 // ---- review fixes, third pass (PR #732) ----
+
+/// Types are bounded in size, so exponential types fail fast.
+#[test]
+fn large_types_are_rejected_quickly() {
+    on_small_stack(|| {
+        let chain_to = |n: usize, first: &str, step: &str| {
+            let mut src = format!("let a0 = {first}");
+            for i in 1..=n {
+                let prev = format!("a{}", i - 1);
+                src.push_str(&format!("; a{i} = {}", step.replace('a', &prev)));
+            }
+            src + &format!(" in a{n} == a{n}")
+        };
+        let chain = |first: &str, step: &str| chain_to(30, first, step);
+        let mut calls = String::from("let d(x) = (x, x) in ");
+        calls.push_str(&"d(".repeat(30));
+        calls.push('0');
+        calls.push_str(&")".repeat(30));
+        calls.push_str(" == 0");
+        for src in [chain("(0, 0)", "(a, a)"), chain("[0]", "[(a, a)]"), calls] {
+            let started = Instant::now();
+            let r = compile(&src, &Env::new());
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{}: slow",
+                &src[..30]
+            );
+            let e = r.expect_err(&src[..30]);
+            assert!(e.message().contains("type too large"), "{e}");
+        }
+        // arrays of equal elements do not grow
+        let started = Instant::now();
+        compile(&chain("[0, 0]", "[a, a]"), &Env::new()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // messages print large types abbreviated
+        let src = chain_to(8, "(0, 0)", "(a, a)").replace(" == a8", " + 1");
+        let e = compile(&src, &Env::new()).unwrap_err();
+        assert!(e.message().contains('…') && e.message().len() < 600, "{e}");
+    });
+}
 
 #[derive(Debug)]
 struct Opaque;
