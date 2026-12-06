@@ -54,9 +54,10 @@ impl From<OpenError> for anyhow::Error {
     }
 }
 
-/// How long an unshared connection stays open after its tunnel is done. Closing a QUIC
-/// connection drops data that is not yet acknowledged, such as the end of the tunnel.
-const UNPOOLED_LINGER: Duration = Duration::from_secs(2);
+/// How long a connection the pool does not hold stays open after its last tunnel is
+/// done. Closing a QUIC connection drops data that is not yet acknowledged, such as the
+/// end of the tunnel.
+const LINGER: Duration = Duration::from_secs(2);
 
 /// `streams` value of a connection that is closing because it was idle
 const CLOSING: usize = usize::MAX;
@@ -68,6 +69,9 @@ pub(crate) struct Slots {
     streams: Arc<AtomicUsize>,
     /// The connection has ended
     closed: Arc<AtomicBool>,
+    /// The pool no longer holds the connection (it was dropped, or never shared it):
+    /// the connection closes once its tunnels are done
+    orphaned: Arc<AtomicBool>,
 }
 
 impl Slots {
@@ -111,19 +115,23 @@ impl Slots {
             .is_ok()
     }
 
-    /// Resolves once the connection has had no tunnels for `idle` and is marked as
-    /// closing; the caller then closes it. Never resolves for `None`.
+    /// Resolves once the connection has had no tunnels for `idle` (`None`: no limit),
+    /// or for [`LINGER`] once the pool no longer holds it, and is marked as closing; the
+    /// caller then closes it.
     pub(crate) async fn idle_expired(&self, idle: Option<Duration>) {
-        let Some(idle) = idle else {
-            return std::future::pending().await;
-        };
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut idle_since = tokio::time::Instant::now();
         loop {
             tick.tick().await;
+            let limit = if self.orphaned.load(Ordering::Acquire) {
+                Some(idle.map_or(LINGER, |idle| idle.min(LINGER)))
+            } else {
+                idle
+            };
             if self.load() != 0 {
                 idle_since = tokio::time::Instant::now();
-            } else if idle_since.elapsed() >= idle
+            } else if let Some(limit) = limit
+                && idle_since.elapsed() >= limit
                 // Only while still idle: a tunnel taking a slot right now wins
                 && self.close_if_idle()
             {
@@ -145,6 +153,12 @@ impl Drop for Lease {
 struct Entry<C> {
     conn: C,
     slots: Slots,
+}
+
+impl<C> Drop for Entry<C> {
+    fn drop(&mut self) {
+        self.slots.orphaned.store(true, Ordering::Release);
+    }
 }
 
 /// Connections to one upstream proxy
@@ -207,8 +221,8 @@ impl<C: Multiplexed> Pool<C> {
         DF: Future<Output = Result<C>>,
     {
         if !self.settings.enable {
-            // Closes shortly after its tunnel is done
-            let (entry, lease) = self.connect(dial, Some(UNPOOLED_LINGER)).await?;
+            // Not kept by the pool, so it closes shortly after its tunnel is done
+            let (entry, lease) = self.connect(dial, None).await?;
             return Ok((entry, lease, false));
         }
         // Held while a new connection is set up, so concurrent tunnels share it instead
@@ -347,6 +361,25 @@ mod tests {
         slots.mark_closed();
         assert!(slots.is_closed());
         assert!(slots.lease(10).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_the_pool_dropped_closes_after_its_tunnels() {
+        let slots = Slots::default();
+        let lease = slots.lease(10).unwrap();
+        // No idle limit: only losing its owner closes it
+        let watcher = tokio::spawn({
+            let slots = slots.clone();
+            async move { slots.idle_expired(None).await }
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!watcher.is_finished());
+        slots.orphaned.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!watcher.is_finished(), "a tunnel is still open");
+        drop(lease);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(watcher.is_finished());
     }
 
     #[tokio::test(start_paused = true)]

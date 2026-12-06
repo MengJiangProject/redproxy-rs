@@ -519,3 +519,21 @@ async fn credentials_are_checked_by_the_upstream_listener() {
     let (code, _) = connect_tunnel(without.addr, echo).await;
     assert!(code >= 500, "{code}");
 }
+
+#[tokio::test]
+async fn connections_close_when_the_connector_is_dropped() {
+    let echo = start_echo().await;
+    let upstream = Upstream::start().await;
+    // Pooled connections never expire here; only dropping the connector ends them
+    let proxy = start_proxy(upstream.addr, "    pool:\n      idle_timeout_secs: 0\n").await;
+    let (_, mut tunnel) = connect_tunnel(proxy.addr, echo).await;
+    echo_roundtrip(&mut tunnel, b"x").await;
+    drop(tunnel);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(upstream.closed.load(Ordering::SeqCst), 0);
+    drop(proxy);
+    wait_for("the connection to close", || {
+        upstream.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+}

@@ -855,7 +855,7 @@ The `httpx` connector is an advanced HTTP proxy connector that supports modern H
         -   With `h2` and `h3`: connections opened to the proxy before new tunnels share a full connection (their streams then wait until the server allows another one).
     -   `idle_timeout_secs` (integer, optional): Idle timeout for pooled connections in seconds.
         -   *Default value*: `60`.
-        -   With `h2` and `h3`: a connection without tunnels for this long is closed; `0` keeps it open. With `enable: false`, each tunnel has its own connection, closed shortly after the tunnel.
+        -   With `h2` and `h3`: a connection without tunnels for this long is closed; `0` keeps it open. With `enable: false`, each tunnel has its own connection, closed shortly after the tunnel. Connections also close after their tunnels once the connector is dropped (for example on shutdown).
 -   `tls` (object, optional): TLS configuration for HTTPS proxy connections. Structure is similar to other TLS configurations with `insecure`, `ca`, `auth`, etc.
 -   `connect_timeout_secs` (integer, optional): Connection timeout in seconds.
     -   *Default value*: `10`.
