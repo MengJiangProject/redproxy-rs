@@ -12,10 +12,6 @@ mod pratt;
 mod test_utils;
 
 #[cfg(test)]
-mod diff_tests;
-#[cfg(test)]
-mod legacy;
-#[cfg(test)]
 mod tests;
 
 pub use lexer::is_reserved_word;

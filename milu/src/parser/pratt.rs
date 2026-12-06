@@ -25,7 +25,10 @@
 //! is capped at [`MAX_DEPTH`] because the process aborts on stack overflow.
 //! Unary operators, postfix chains and binary operators are loops.
 //!
-//! The produced `Value` tree is the same one the previous nom parser built.
+//! The produced `Value` tree is the same one the previous nom parser built
+//! (checked by a differential test while both existed, BEA-15). Two inputs
+//! it rejected are accepted: blanks after the final `;;` and blanks before
+//! the `}` closing a template `${...}`.
 
 use std::sync::Arc;
 
@@ -43,28 +46,14 @@ use crate::script::{Call, ParsedFunction, Value};
 pub const MAX_DEPTH: usize = 256;
 
 pub fn parse(src: &str) -> Result<Value, SyntaxError> {
-    parse_with(src, false)
+    parse_boxed(src).map_err(|e| *e)
 }
 
-/// Rejects the two things the previous nom parser rejected although they are
-/// harmless: blanks after the final `;;` and blanks before the `}` closing a
-/// template `${...}`. Only used by the differential test, so it can require
-/// exact agreement with the old parser.
-#[cfg(test)]
-pub fn parse_strict(src: &str) -> Result<Value, SyntaxError> {
-    parse_with(src, true)
-}
-
-fn parse_with(src: &str, strict: bool) -> Result<Value, SyntaxError> {
-    parse_boxed(src, strict).map_err(|e| *e)
-}
-
-fn parse_boxed(src: &str, strict: bool) -> PResult<Value> {
+fn parse_boxed(src: &str) -> PResult<Value> {
     let mut p = Parser {
         cur: Cursor::new(src),
         depth: 0,
         open: Vec::new(),
-        strict,
     };
     let value = p.expr()?;
     p.cur.skip_blank()?;
@@ -72,9 +61,7 @@ fn parse_boxed(src: &str, strict: bool) -> PResult<Value> {
     if p.cur.starts_with(";;") {
         p.cur.pos += 2;
         what = "end of input";
-        if !p.strict {
-            p.cur.skip_blank()?;
-        }
+        p.cur.skip_blank()?;
     }
     if !p.cur.at_end() {
         return Err(p.expected(what));
@@ -179,8 +166,6 @@ struct Parser<'a> {
     /// Currently open brackets (byte offset, opening text), innermost last.
     /// Hitting end of input inside one is reported at the opener.
     open: Vec<(usize, &'static str)>,
-    /// See [`parse_strict`].
-    strict: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -825,19 +810,9 @@ impl<'a> Parser<'a> {
     fn interpolation(&mut self) -> PResult<Value> {
         self.open("${");
         let v = self.expr()?;
-        if self.strict && self.blank_before_cursor() {
-            return Err(self.expected("'}'"));
-        }
         self.expect_byte(b'}', "'}'")?;
         self.close();
         Ok(v)
-    }
-
-    /// Whether blanks were skipped right before the cursor (no token ends
-    /// in whitespace or `*/`).
-    fn blank_before_cursor(&self) -> bool {
-        let before = &self.cur.src[..self.cur.pos];
-        before.ends_with("*/") || before.bytes().last().is_some_and(is_space)
     }
 
     fn skip_spaces(&mut self) {

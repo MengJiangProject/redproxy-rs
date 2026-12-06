@@ -10,10 +10,6 @@ tracing = "0.1"
 async-trait = "0.1"
 
 [dev-dependencies]
-# Only for the differential test against the previous parser (src/parser/legacy).
-nom = "8"
-nom_locate = "5"
-nom-language = "0.1"
 clap = "4.6"
 rustyline = "19"
 rustyline-derive = "0.13"
