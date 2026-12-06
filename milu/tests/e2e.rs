@@ -356,8 +356,6 @@ fn rows() -> Vec<Row> {
             V(arr(vec![s("a"), s("b")])),
         ),
         row("[]", Skip, V(arr(vec![]))),
-        // value_of of `[1 + 1, 2 * 2]` returns unevaluated elements (BEA-22,
-        // see known_bug_* below); observe it through == and indexing instead.
         boolean("[1 + 1, 2 * 2] == [2, 4]", true),
         int("[1 + 1, 2 * 2][1]", 4),
         row(
@@ -465,8 +463,8 @@ async fn e2e_table() {
             continue;
         }
         let (ty, val) = run(r.src).await;
-        failures.extend(check("type_of", r.src, ty, &r.ty));
-        failures.extend(check("value_of", r.src, val, &r.val));
+        failures.extend(check("type", r.src, ty, &r.ty));
+        failures.extend(check("value", r.src, val, &r.val));
     }
     assert!(
         failures.is_empty(),
@@ -676,8 +674,8 @@ fn dump_fuzz_seeds() {
 async fn assert_value(src: &str, want: Value) {
     let (_, val) = run(src).await;
     match val {
-        Ok(v) => assert_eq!(v, want, "value_of `{src}`"),
-        Err(e) => panic!("value_of `{src}` failed: {e:#}"),
+        Ok(v) => assert_eq!(v, want, "value of `{src}`"),
+        Err(e) => panic!("`{src}` failed: {e:#}"),
     }
 }
 

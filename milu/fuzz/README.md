@@ -6,8 +6,8 @@ nightly with `cargo fuzz`.
 
 | target | what it does |
 |--------|--------------|
-| `parse` | `parser::parse` on arbitrary UTF-8 |
-| `eval`  | parse, then `real_type_of` + `real_value_of` on a fresh `ScriptContext::default()` |
+| `parse` | `parser::parse`, then `script::compile_expr` (name resolution, cycle detection, type checking) against a redproxy-like `Env` |
+| `eval`  | `script::compile`, then `Program::eval` with a sample `request` object (`fuzz_targets/common.rs`) |
 
 Any panic, abort or stack overflow is a bug (the proxy builds with
 `panic = 'abort'`). Errors are fine.
@@ -26,6 +26,6 @@ Notes:
 - Inputs longer than 512 bytes are skipped (`fuzz_targets/common.rs`).
   Parsing is linear since BEA-15, so `parse` needs no timeout flags; the
   parser rejects nesting deeper than `parser::MAX_DEPTH` (256).
-- Evaluation has a depth limit but no step budget, so exponential user
-  programs (`let f(n) = ... f(n-1) + f(n-1) in f(54)`) run "forever". Use fork
-  mode with `-ignore_timeouts=1` so such inputs do not stop the run.
+- Evaluation is bounded by the depth limit and the step budget
+  (`DEFAULT_EVAL_STEP_BUDGET`), so every input finishes quickly; a timeout is worth investigating.
+  Fork mode with `-ignore_timeouts=1` is still handy for long runs.

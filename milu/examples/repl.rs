@@ -1,5 +1,14 @@
+//! An interactive Milu shell: `cargo run -p milu --example repl [FILE]`.
+//! With a file, evaluates its contents once; otherwise reads expressions
+//! ending in `;;` from the terminal.
+
+use std::borrow::Cow::{self, Borrowed, Owned};
+use std::fs;
+use std::io::{IsTerminal, stdin};
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
-use clap::value_parser;
+use clap::{Arg, Command, value_parser};
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::{CmdKind, Highlighter, MatchingBracketHighlighter};
@@ -9,8 +18,6 @@ use rustyline::{
     Cmd, CompletionType, Config, Context as RustylineContext, EditMode, Editor, KeyEvent,
 };
 use rustyline_derive::Helper;
-use std::borrow::Cow::{self, Borrowed, Owned};
-use std::path::PathBuf;
 
 use milu::script::{Env, compile};
 
@@ -86,10 +93,10 @@ impl Validator for MyHelper {
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = clap::Command::new("milu-repl")
+    let args = Command::new("milu-repl")
         .version(VERSION)
         .arg(
-            clap::Arg::new("INPUT")
+            Arg::new("INPUT")
                 .help("filename")
                 .value_parser(value_parser!(PathBuf))
                 .index(1),
@@ -97,8 +104,7 @@ async fn main() -> Result<()> {
         .get_matches();
     let input = args.get_one("INPUT").map(PathBuf::as_path);
     if let Some(i) = input {
-        let buf = std::fs::read(i)?;
-        let buf = String::from_utf8(buf)?;
+        let buf = fs::read_to_string(i)?;
         eval(&Env::new(), &buf).await;
     } else {
         repl().await.with_context(|| "repl")?;
@@ -107,15 +113,13 @@ async fn main() -> Result<()> {
 }
 
 async fn repl() -> rustyline::Result<()> {
-    #[cfg(target_os = "windows")]
-    let is_tty = false;
-    #[cfg(not(target_os = "windows"))]
-    let is_tty =
-        nix::unistd::isatty(std::io::stdin()).map_err(|_e| std::io::Error::last_os_error())?;
-    macro_rules! println {
-        () => (if(is_tty) {println!("\n")});
-        ($($arg:tt)*) => ({if(is_tty) {std::println!($($arg)*);}})
-    }
+    // The banner and status messages only go to a terminal.
+    let is_tty = stdin().is_terminal();
+    let say = |msg: &str| {
+        if is_tty {
+            println!("{msg}");
+        }
+    };
 
     let config = Config::builder()
         .history_ignore_space(true)
@@ -135,14 +139,12 @@ async fn repl() -> rustyline::Result<()> {
     rl.bind_sequence(KeyEvent::alt('P'), Cmd::HistorySearchBackward);
 
     if rl.load_history("history.txt").is_err() {
-        println!("No previous history.");
+        say("No previous history.");
     }
 
-    println!();
-    println!("This is the milu-repl {}", VERSION);
-    println!("Use `;;' to end an expression");
-    println!("Press Ctrl-D to exit.");
-    println!();
+    say(&format!(
+        "\nThis is the milu-repl {VERSION}\nUse `;;' to end an expression\nPress Ctrl-D to exit.\n"
+    ));
     let mut count = 1;
     let mut buf = vec![];
     let env = Env::new();
@@ -166,11 +168,11 @@ async fn repl() -> rustyline::Result<()> {
                 }
             }
             Err(ReadlineError::Interrupted) => {
-                println!("Interrupted");
+                say("Interrupted");
                 break;
             }
             Err(ReadlineError::Eof) => {
-                println!("Ctrl-D");
+                say("Ctrl-D");
                 break;
             }
             Err(err) => {
@@ -183,22 +185,18 @@ async fn repl() -> rustyline::Result<()> {
     rl.append_history("history.txt")
 }
 
-async fn eval(env: &Env, src: &str) -> bool {
+/// Compiles and evaluates `src`, printing the value and its type or the
+/// error.
+async fn eval(env: &Env, src: &str) {
     let program = match compile(src, env) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
-            return false;
+            return;
         }
     };
     match program.eval(&[]).await {
-        Ok(v) => {
-            println!("{} : {}", v, program.output_type());
-            true
-        }
-        Err(e) => {
-            eprintln!("eval error: {e}");
-            false
-        }
+        Ok(v) => println!("{v} : {}", program.output_type()),
+        Err(e) => eprintln!("eval error: {e}"),
     }
 }
