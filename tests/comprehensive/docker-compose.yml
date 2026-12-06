@@ -30,9 +30,9 @@ services:
       - PORT=9998
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9998/health"]
-      interval: 10s
+      interval: 2s
       timeout: 5s
-      retries: 3
+      retries: 15
 
   # Upstream proxies for testing connectors
   http-proxy:
@@ -123,7 +123,7 @@ services:
       target-server:
         condition: service_started
       websocket-server:
-        condition: service_started
+        condition: service_healthy
       http-proxy:
         condition: service_started
       quic-proxy:

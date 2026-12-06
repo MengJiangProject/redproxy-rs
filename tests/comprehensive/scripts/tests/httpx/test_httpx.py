@@ -570,13 +570,17 @@ class TestHttpXListener:
                     if response_str.startswith("HTTP/"):
                         status_code = response_line.split()[1].decode() if len(response_line.split()) > 1 else "000"
                         assert status_code.startswith(('4', '5')), f"Expected error, got: {status_code}"
-            except asyncio.TimeoutError:
-                # Connection might be closed for malformed chunks
+            except (asyncio.TimeoutError, ConnectionResetError):
+                # The proxy may close the connection for malformed chunks. Bytes the client
+                # sent after the bad chunk are unread, so the close can arrive as a reset.
                 pass
                 
         finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except ConnectionResetError:
+                pass
 
     # Enhanced Continue handling (HttpX listener specific)
     @pytest.mark.asyncio
@@ -1398,13 +1402,17 @@ class TestHttpXIntegration:
                     if response_str.startswith("HTTP/"):
                         status_code = response_line.split()[1].decode() if len(response_line.split()) > 1 else "000"
                         assert status_code.startswith(('4', '5')), f"Expected error, got: {status_code}"
-            except asyncio.TimeoutError:
-                # Connection might be closed for malformed chunks
+            except (asyncio.TimeoutError, ConnectionResetError):
+                # The proxy may close the connection for malformed chunks. Bytes the client
+                # sent after the bad chunk are unread, so the close can arrive as a reset.
                 pass
                 
         finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except ConnectionResetError:
+                pass
 
     # Authentication tests (HttpX listener + HttpX connector pipeline)
     @pytest.mark.asyncio
