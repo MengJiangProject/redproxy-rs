@@ -811,3 +811,26 @@ async fn h2c_known_lengths_are_kept_for_uploads_and_head_responses() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("content-length").unwrap(), "1234");
 }
+
+#[tokio::test]
+async fn h2c_get_with_a_body_and_no_length_keeps_its_body() {
+    let origin = start_origin().await;
+    let proxy = start_proxy().await;
+    let mut client = h2_client(proxy.addr).await;
+
+    let frames = futures::stream::iter(
+        (0..3).map(|_| Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"query")))),
+    );
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("http://{origin}/search"))
+        .body(StreamBody::new(frames).boxed())
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    let text = text(resp).await;
+    assert!(
+        text.contains("method=GET") && text.contains("body-bytes=15"),
+        "{text}"
+    );
+    assert!(text.contains("te=chunked"), "{text}");
+}

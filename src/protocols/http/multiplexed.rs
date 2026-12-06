@@ -261,6 +261,15 @@ impl Exchange {
         };
         prepare_request(&mut head, &hop, WireOptions::REFRAMED);
         head.version = http::Version::HTTP_11;
+        // A body without a known length must be sent chunked. Without this header hyper
+        // picks the framing from the method and sends GET, HEAD and CONNECT bodies as
+        // empty.
+        if !recv.is_end_stream() && !head.headers.contains_key(header::CONTENT_LENGTH) {
+            head.headers.insert(
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
+        }
 
         let client_stat = self.upload.stat.clone();
         let server_stat = self.download.stat.clone();
