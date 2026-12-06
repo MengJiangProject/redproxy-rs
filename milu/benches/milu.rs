@@ -1,17 +1,18 @@
-//! Criterion baseline for the Milu parser and interpreter (BEA-17).
+//! Criterion benchmarks for the Milu parser, compiler and evaluator
+//! (BEA-17, updated for the compile stage in BEA-13/14).
 //!
 //! The request object below mirrors the shape redproxy exposes in
 //! `src/rules/script_ext.rs` (`request.listener`, `request.target.host`,
-//! `request.source.host`, ...). milu cannot depend on redproxy, so the
-//! adaptors are re-implemented here with the same trait wiring: the
-//! top-level adaptor is `Accessible` only, the address objects are both
-//! `Accessible` and `Evaluatable` (so `request.target =~ "..."` works).
+//! `request.source.host`, ...). milu cannot depend on redproxy, so the host
+//! objects are re-implemented here the same way: `request` is an object with
+//! fields, the address objects also have a value (so `request.target =~ "..."`
+//! works).
 //!
 //! Async evaluation is driven by a current-thread tokio runtime with
 //! `block_on` per iteration, so every eval number includes one `block_on`
 //! round trip (tens of nanoseconds).
 //!
-//! See `README.md` next to this file for the recorded baseline.
+//! See `README.md` next to this file for the recorded numbers.
 
 use std::hint::black_box;
 use std::net::SocketAddr;
@@ -22,14 +23,12 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use milu::parser::parse;
-use milu::script::{
-    Accessible, Evaluatable, NativeObject, ScriptContext, ScriptContextRef, Type, Value,
-};
+use milu::script::{Env, HostObject, ObjectType, Program, Type, Value, compile};
 use regex::Regex;
 use tokio::runtime::{Builder, Runtime};
 
 // ---------------------------------------------------------------------------
-// Request-like native objects (mirror of redproxy's script_ext.rs)
+// Request-like host objects (mirror of redproxy's script_ext.rs)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Hash)]
@@ -57,150 +56,90 @@ impl Default for Props {
     }
 }
 
-#[derive(Debug, Clone, Hash)]
-struct ContextAdaptor {
+#[derive(Debug)]
+struct Request {
     req: Arc<Props>,
 }
 
 #[async_trait]
-impl Accessible for ContextAdaptor {
-    fn names(&self) -> Vec<&str> {
-        vec!["listener", "connector", "source", "target", "feature"]
-    }
-
-    fn get(&self, name: &str) -> Result<Value> {
-        match name {
-            "listener" => Ok(self.req.listener.clone().into()),
-            "connector" => Ok(self.req.connector.as_deref().unwrap_or("").into()),
-            "target" => Ok(TargetAddress {
+impl HostObject for Request {
+    async fn get(&self, name: &str) -> Result<Value> {
+        Ok(match name {
+            "listener" => self.req.listener.as_str().into(),
+            "connector" => self.req.connector.as_deref().unwrap_or("").into(),
+            "target" => Value::object(TargetAddress {
                 host: self.req.target_host.clone(),
                 port: self.req.target_port,
-            }
-            .into()),
-            "source" => Ok(SocketAddress(self.req.source).into()),
-            "feature" => Ok(self.req.feature.clone().into()),
+            }),
+            "source" => Value::object(SocketAddress(self.req.source)),
+            "feature" => self.req.feature.as_str().into(),
             _ => bail!("property undefined: {}", name),
-        }
-    }
-
-    async fn type_of(&self, name: &str, ctx: ScriptContextRef) -> Result<Type> {
-        match name {
-            "listener" | "connector" | "feature" => Ok(Type::String),
-            "target" | "source" => self.get(name)?.type_of(ctx).await,
-            _ => bail!("undefined field: {}", name),
-        }
+        })
     }
 }
 
-impl NativeObject for ContextAdaptor {
-    fn as_accessible(&self) -> Option<&dyn Accessible> {
-        Some(self)
-    }
-}
-
-#[derive(Debug, Hash)]
+#[derive(Debug)]
 struct TargetAddress {
     host: String,
     port: u16,
 }
 
-impl NativeObject for TargetAddress {
-    fn as_evaluatable(&self) -> Option<&dyn Evaluatable> {
-        Some(self)
-    }
-    fn as_accessible(&self) -> Option<&dyn Accessible> {
-        Some(self)
-    }
-}
-
 #[async_trait]
-impl Evaluatable for TargetAddress {
-    async fn type_of(&self, _ctx: ScriptContextRef) -> Result<Type> {
-        Ok(Type::String)
+impl HostObject for TargetAddress {
+    async fn get(&self, name: &str) -> Result<Value> {
+        Ok(match name {
+            "host" => self.host.as_str().into(),
+            "port" => self.port.into(),
+            "type" => "domain".into(),
+            _ => bail!("property undefined: {}", name),
+        })
     }
 
-    async fn value_of(&self, _ctx: ScriptContextRef) -> Result<Value> {
+    async fn value(&self) -> Result<Value> {
         Ok(format!("{}:{}", self.host, self.port).into())
     }
 }
 
-#[async_trait]
-impl Accessible for TargetAddress {
-    fn names(&self) -> Vec<&str> {
-        vec!["host", "port", "type"]
-    }
-
-    fn get(&self, name: &str) -> Result<Value> {
-        match name {
-            "host" => Ok(self.host.clone().into()),
-            "port" => Ok(self.port.into()),
-            "type" => Ok("domain".into()),
-            _ => bail!("property undefined: {}", name),
-        }
-    }
-
-    async fn type_of(&self, name: &str, _ctx: ScriptContextRef) -> Result<Type> {
-        match name {
-            "host" | "type" => Ok(Type::String),
-            "port" => Ok(Type::Integer),
-            _ => bail!("undefined"),
-        }
-    }
-}
-
-#[derive(Debug, Hash)]
+#[derive(Debug)]
 struct SocketAddress(SocketAddr);
 
-impl NativeObject for SocketAddress {
-    fn as_evaluatable(&self) -> Option<&dyn Evaluatable> {
-        Some(self)
-    }
-    fn as_accessible(&self) -> Option<&dyn Accessible> {
-        Some(self)
-    }
-}
-
 #[async_trait]
-impl Evaluatable for SocketAddress {
-    async fn type_of(&self, _ctx: ScriptContextRef) -> Result<Type> {
-        Ok(Type::String)
+impl HostObject for SocketAddress {
+    async fn get(&self, name: &str) -> Result<Value> {
+        Ok(match name {
+            "host" => self.0.ip().to_string().into(),
+            "port" => self.0.port().into(),
+            "type" => if self.0.is_ipv4() { "ipv4" } else { "ipv6" }.into(),
+            _ => bail!("property undefined: {}", name),
+        })
     }
 
-    async fn value_of(&self, _ctx: ScriptContextRef) -> Result<Value> {
+    async fn value(&self) -> Result<Value> {
         Ok(self.0.to_string().into())
     }
 }
 
-#[async_trait]
-impl Accessible for SocketAddress {
-    fn names(&self) -> Vec<&str> {
-        vec!["host", "port", "type"]
-    }
-
-    fn get(&self, name: &str) -> Result<Value> {
-        match name {
-            "host" => Ok(self.0.ip().to_string().into()),
-            "port" => Ok(self.0.port().into()),
-            "type" => Ok(if self.0.is_ipv4() { "ipv4" } else { "ipv6" }.into()),
-            _ => bail!("property undefined: {}", name),
-        }
-    }
-
-    async fn type_of(&self, name: &str, _ctx: ScriptContextRef) -> Result<Type> {
-        match name {
-            "host" | "type" => Ok(Type::String),
-            "port" => Ok(Type::Integer),
-            _ => bail!("undefined"),
-        }
-    }
+/// The declarations redproxy compiles rules against.
+fn env() -> Env {
+    let address = Type::object(
+        ObjectType::new("address")
+            .with_field("host", Type::String)
+            .with_field("port", Type::Integer)
+            .with_field("type", Type::String)
+            .with_value(Type::String),
+    );
+    let request = ObjectType::new("request")
+        .with_field("listener", Type::String)
+        .with_field("connector", Type::String)
+        .with_field("feature", Type::String)
+        .with_field("source", address.clone())
+        .with_field("target", address);
+    Env::new().with_global("request", Type::object(request))
 }
 
-/// Same construction as redproxy's `create_context`: a fresh default
-/// (stdlib) context as parent plus the `request` adaptor.
-fn create_context(props: Arc<Props>) -> ScriptContext {
-    let mut ctx = ScriptContext::new(Some(Default::default()));
-    ctx.set("request".to_string(), ContextAdaptor { req: props }.into());
-    ctx
+/// What redproxy does per request: wrap the request in a host object.
+fn request(props: &Arc<Props>) -> [Value; 1] {
+    [Value::object(Request { req: props.clone() })]
 }
 
 // ---------------------------------------------------------------------------
@@ -237,11 +176,19 @@ fn runtime() -> Runtime {
     Builder::new_current_thread().build().unwrap()
 }
 
-fn eval_bool(rt: &Runtime, ast: &Value, ctx: ScriptContextRef) -> bool {
-    rt.block_on(ast.real_value_of(ctx))
-        .unwrap()
-        .try_into()
-        .unwrap()
+fn compiled(src: &str) -> Program {
+    compile(src, &env()).unwrap_or_else(|e| panic!("{src}: {e}"))
+}
+
+fn eval_bool(rt: &Runtime, prog: &Program, globals: &[Value]) -> bool {
+    rt.block_on(prog.eval(globals)).unwrap().try_into().unwrap()
+}
+
+fn long_or(terms: usize) -> String {
+    (0..terms)
+        .map(|i| format!("request.target.port == {}", 10_000 + i))
+        .collect::<Vec<_>>()
+        .join(" || ")
 }
 
 // ---------------------------------------------------------------------------
@@ -284,21 +231,30 @@ fn bench_parse(c: &mut Criterion) {
     g.finish();
 }
 
-fn bench_context(c: &mut Criterion) {
-    let props = Arc::new(Props::default());
-    let mut g = c.benchmark_group("context");
-    g.bench_function("default_stdlib", |b| b.iter(ScriptContext::default));
-    g.bench_function("create_context", |b| {
-        b.iter(|| Arc::new(create_context(black_box(props.clone()))))
-    });
+fn bench_compile(c: &mut Criterion) {
+    let env = env();
+    let in_list = filter_in_list();
+    let or_1000 = long_or(1000);
+    let mut g = c.benchmark_group("compile");
+    for (name, src) in [
+        ("filter_eq", FILTER_EQ),
+        ("filter_regex", FILTER_REGEX),
+        ("filter_in_list20", in_list.as_str()),
+        ("filter_let_fn", FILTER_LET),
+        ("access_log_template", TEMPLATE),
+        ("or_1000_terms", or_1000.as_str()),
+    ] {
+        compiled(src);
+        g.bench_function(name, |b| b.iter(|| compile(black_box(src), &env).unwrap()));
+    }
     g.finish();
 }
 
 fn bench_eval_filters(c: &mut Criterion) {
     let rt = runtime();
     let props = Arc::new(Props::default());
-    let shared: ScriptContextRef = Arc::new(create_context(props.clone()));
     let in_list = filter_in_list();
+    let or_1000 = long_or(1000);
 
     let mut g = c.benchmark_group("eval_filter");
     for (name, src, expect) in [
@@ -306,20 +262,13 @@ fn bench_eval_filters(c: &mut Criterion) {
         ("regex", FILTER_REGEX, true),
         ("in_list20", in_list.as_str(), false),
         ("let_fn", FILTER_LET, true),
+        ("or_1000", or_1000.as_str(), false),
     ] {
-        let ast = parse(src).ok().unwrap();
-        assert_eq!(eval_bool(&rt, &ast, shared.clone()), expect, "{name}");
-
-        // Parse once, evaluate many against a reused context.
-        g.bench_function(BenchmarkId::new("shared_ctx", name), |b| {
-            b.iter(|| eval_bool(&rt, black_box(&ast), shared.clone()))
-        });
-        // redproxy's per-request path: build a fresh context, then evaluate.
-        g.bench_function(BenchmarkId::new("fresh_ctx", name), |b| {
-            b.iter(|| {
-                let ctx: ScriptContextRef = Arc::new(create_context(props.clone()));
-                eval_bool(&rt, black_box(&ast), ctx)
-            })
+        let prog = compiled(src);
+        assert_eq!(eval_bool(&rt, &prog, &request(&props)), expect, "{name}");
+        // redproxy's per-request path: wrap the request, evaluate.
+        g.bench_function(name, |b| {
+            b.iter(|| eval_bool(&rt, black_box(&prog), &request(&props)))
         });
     }
     g.finish();
@@ -328,44 +277,43 @@ fn bench_eval_filters(c: &mut Criterion) {
 fn bench_eval_template(c: &mut Criterion) {
     let rt = runtime();
     let props = Arc::new(Props::default());
-    let shared: ScriptContextRef = Arc::new(create_context(props.clone()));
-    let ast = parse(TEMPLATE).ok().unwrap();
-    let eval = |ctx: ScriptContextRef| -> String {
-        rt.block_on(ast.real_value_of(ctx))
-            .unwrap()
-            .try_into()
-            .unwrap()
+    let prog = compiled(TEMPLATE);
+    assert_eq!(prog.output_type(), &Type::String);
+    let eval = |globals: &[Value]| -> String {
+        rt.block_on(prog.eval(globals)).unwrap().try_into().unwrap()
     };
-    assert!(eval(shared.clone()).starts_with("src=192.168.1.23:51234 dst=www.google.com:443"));
+    assert!(eval(&request(&props)).starts_with("src=192.168.1.23:51234 dst=www.google.com:443"));
 
     let mut g = c.benchmark_group("eval_template");
-    g.bench_function("shared_ctx", |b| b.iter(|| eval(shared.clone())));
-    g.bench_function("fresh_ctx", |b| {
-        b.iter(|| eval(Arc::new(create_context(props.clone()))))
-    });
+    g.bench_function("access_log", |b| b.iter(|| eval(&request(&props))));
     g.finish();
 }
 
 fn bench_regex(c: &mut Criterion) {
     let rt = runtime();
-    let ctx: ScriptContextRef = Arc::new(ScriptContext::default());
     let pattern = r"^(.*\.)?google\.com$";
-    let like = parse(r#""www.google.com" =~ "^(.*\\.)?google\\.com$""#)
-        .ok()
-        .unwrap();
-    let eq = parse(r#""www.google.com" == "^(.*\\.)?google\\.com$""#)
-        .ok()
-        .unwrap();
-    assert!(eval_bool(&rt, &like, ctx.clone()));
+    let like = compiled(r#""www.google.com" =~ "^(.*\\.)?google\\.com$""#);
+    let like_dynamic =
+        compiled(r#"let p = `^(.*\\.)?${"google"}\\.com$` in "www.google.com" =~ p"#);
+    let eq = compiled(r#""www.google.com" == "^(.*\\.)?google\\.com$""#);
+    let none: [Value; 1] = [Value::object(Request {
+        req: Arc::new(Props::default()),
+    })];
+    assert!(eval_bool(&rt, &like, &none));
+    assert!(eval_bool(&rt, &like_dynamic, &none));
 
     let mut g = c.benchmark_group("regex");
-    // `=~` as evaluated today (compiles the pattern every time).
+    // Literal pattern: compiled once by `compile`.
     g.bench_function("milu_like", |b| {
-        b.iter(|| eval_bool(&rt, black_box(&like), ctx.clone()))
+        b.iter(|| eval_bool(&rt, black_box(&like), &none))
     });
-    // Same shape with `==`: interpreter overhead without the regex.
+    // Computed pattern: built per evaluation, regex from the LRU cache.
+    g.bench_function("milu_like_dynamic", |b| {
+        b.iter(|| eval_bool(&rt, black_box(&like_dynamic), &none))
+    });
+    // Same shape with `==`: evaluator overhead without the regex.
     g.bench_function("milu_eq_same_shape", |b| {
-        b.iter(|| eval_bool(&rt, black_box(&eq), ctx.clone()))
+        b.iter(|| eval_bool(&rt, black_box(&eq), &none))
     });
     // Raw regex crate costs, for attributing the `=~` time.
     g.bench_function("regex_compile_and_match", |b| {
@@ -385,7 +333,7 @@ fn bench_regex(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_parse,
-    bench_context,
+    bench_compile,
     bench_eval_filters,
     bench_eval_template,
     bench_regex

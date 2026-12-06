@@ -1,5 +1,6 @@
 use std::{
-    hash::Hash,
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -8,16 +9,16 @@ use std::{
 
 use anyhow::{Context, Error, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
-use milu::{
-    parser::parse,
-    script::{ScriptContext, Type, Value},
-};
+use milu::script::{Program, Type};
 use rand::{rng, seq::IndexedRandom};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use super::{Connector, ConnectorRef, ConnectorRegistry};
-use crate::{context::ContextRef, rules::script_ext::create_context};
+use crate::{
+    context::ContextRef,
+    rules::script_ext::{compile_script, script_globals},
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,8 +37,9 @@ pub struct LoadBalanceConnector {
     #[serde(skip)]
     idx: AtomicUsize,
 
+    /// The `HashBy` script, compiled by `init`.
     #[serde(skip)]
-    hash_by: Option<Value>,
+    hash_by: Option<Program>,
 
     #[serde(skip)]
     pub registry: OnceLock<ConnectorRegistry>,
@@ -83,7 +85,9 @@ impl Connector for LoadBalanceConnector {
     }
 
     async fn init(&mut self) -> Result<()> {
-        // Basic initialization without resolver
+        if let Algorithm::HashBy(script) = &self.algorithm {
+            self.hash_by = Some(compile_hash_script(script)?);
+        }
         Ok(())
     }
 
@@ -135,7 +139,7 @@ impl std::fmt::Debug for LoadBalanceConnector {
             .field("connectors", &self.connectors)
             .field("algorithm", &self.algorithm)
             .field("idx", &self.idx)
-            .field("hash_by", &self.hash_by.as_ref().map(|_| "Some(Value)"))
+            .field("hash_by", &self.hash_by)
             .field(
                 "registry",
                 &self
@@ -146,6 +150,19 @@ impl std::fmt::Debug for LoadBalanceConnector {
             )
             .finish()
     }
+}
+
+/// Compiles a `HashBy` script; it must evaluate to a string.
+fn compile_hash_script(script: &str) -> Result<Program> {
+    let program = compile_script(script).context("unable to compile hash script")?;
+    let rtype = program.output_type();
+    ensure!(
+        *rtype == Type::String,
+        "hash script type mismatch: required string, got {}\nsnippet: {}",
+        rtype,
+        script
+    );
+    Ok(program)
 }
 
 impl LoadBalanceConnector {
@@ -180,31 +197,13 @@ impl LoadBalanceConnector {
         registry: &ConnectorRegistry,
         ctx: &ContextRef,
     ) -> Result<Arc<dyn Connector>, Error> {
-        let script_ctx = create_context(ctx.read().await.props().clone());
-
-        // Handle lazy compilation if hash_by is not set
-        let result = if let Some(ref hash_func) = self.hash_by {
-            hash_func.real_value_of(script_ctx.into()).await?
-        } else if let Algorithm::HashBy(ref script) = self.algorithm {
-            // Compile on-demand
-            let value = parse(script).context("unable to compile hash script")?;
-            let type_ctx: Arc<ScriptContext> = create_context(Default::default()).into();
-            let rtype = value
-                .real_type_of(type_ctx)
-                .await
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
-            ensure!(
-                rtype == Type::String,
-                "hash script type mismatch: required string, got {}\nsnippet: {}",
-                rtype,
-                script
-            );
-            value.real_value_of(script_ctx.into()).await?
-        } else {
-            return Err(anyhow!("Hash function not available"));
-        };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        use std::hash::Hasher;
+        let program = self
+            .hash_by
+            .as_ref()
+            .ok_or_else(|| anyhow!("Hash function not available"))?;
+        let globals = script_globals(ctx.read().await.props().clone());
+        let result = program.eval(&globals).await?;
+        let mut hasher = DefaultHasher::new();
         result.hash(&mut hasher);
         let hash = hasher.finish() as usize;
         debug!("result: {:?} hash: {:?}", result, hash);
@@ -369,6 +368,8 @@ mod tests {
             .map_err(|_| "Already set")
             .unwrap();
 
+        let mut lb = lb;
+        lb.init().await.unwrap();
         let lb = Arc::new(lb);
         let ctx = create_test_context().await;
 
@@ -376,6 +377,31 @@ mod tests {
         let selected1 = lb.hash_by(&registry, &ctx).await.unwrap();
         let selected2 = lb.hash_by(&registry, &ctx).await.unwrap();
         assert_eq!(selected1.name(), selected2.name());
+
+        // The key hashes like the plain string, as before the compile
+        // stage, so existing assignments are kept.
+        let host = ctx.read().await.props().target.host();
+        let mut hasher = DefaultHasher::new();
+        host.as_str().hash(&mut hasher);
+        let want = &lb.connectors[hasher.finish() as usize % lb.connectors.len()];
+        assert_eq!(selected1.name(), want);
+    }
+
+    #[tokio::test]
+    async fn test_hash_by_script_is_checked_at_init() {
+        for (script, msg) in [
+            ("request.target.hots", "unable to compile hash script"),
+            ("request.target.port", "required string, got integer"),
+        ] {
+            let mut lb = LoadBalanceConnector {
+                name: "test-lb".to_string(),
+                connectors: vec!["conn1".to_string()],
+                algorithm: Algorithm::HashBy(script.to_string()),
+                ..Default::default()
+            };
+            let e = lb.init().await.unwrap_err();
+            assert!(format!("{e:#}").contains(msg), "{script}: {e:#}");
+        }
     }
 
     #[tokio::test]

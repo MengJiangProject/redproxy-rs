@@ -10,6 +10,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 milu = { path = ".." }
+anyhow = "1.0"
+async-trait = "0.1"
 
 # Standalone workspace: keeps this nightly-only crate out of the main
 # workspace so stable builds/tests are unaffected.

@@ -1,6 +1,8 @@
 # Milu Language Guide
 
-Milu is an embedded DSL (Domain Specific Language) described as statically typed, pure functional, and lazy evaluated (though laziness is more of an aspiration or internal detail than a directly controllable feature for script writers based on current stdlib). Each Milu program or script is a single expression that evaluates to a value.
+Milu is an embedded DSL (Domain Specific Language): statically typed, pure functional, with lazily evaluated `let` bindings. Each Milu program or script is a single expression that evaluates to a value.
+
+A program is **compiled once** (when the configuration is loaded) and then evaluated many times (e.g. once per request). Compilation resolves every name, checks types and compiles literal regexes, so most mistakes are reported at load time with a line and column instead of failing on some request later (see §1.9).
 
 This guide covers the syntax and standard library of the Milu language.
 
@@ -63,16 +65,16 @@ Milu supports the following fundamental data types:
 
 -   **Array**: Represents ordered, homogeneous collections of values (all elements must be of the same type).
     -   Literal: `[element1, element2, ...]`
-    -   Examples: `[1, 2, 3]`, `["a", "b", "c"]`, `[]` (empty array, type `[Any]`).
-    -   Type mismatch in elements will result in an error (e.g., `[1, "a"]` is invalid).
+    -   Examples: `[1, 2, 3]`, `["a", "b", "c"]`, `[]` (empty array; it fits any array type).
+    -   Elements of different types are a compile error (e.g., `[1, "a"]`: `array member must have same type`).
 
 -   **Tuple**: Represents ordered, heterogeneous collections of values (elements can be of different types).
     -   Literal: `(element1, element2, ...)`
     -   Examples: `(1, "hello", true)`, `(1, 2)`, `(1, "a")`, `()` (empty tuple).
 
--   **NativeObject**: A special type representing objects provided by the host environment (e.g., the `request` object in filter rules). These objects have properties and methods accessible via dot notation.
+-   **Host objects**: objects provided by the host (e.g. the `request` object in filter rules). Their fields, and the fields' types, are declared by the host, so `request.target.hots` is a compile error. Some host objects also stand for a plain value: `request.target` is usable as its `"host:port"` string (`request.target =~ "google"`, `` `dst=${request.target}` ``) and also has fields (`request.target.host`, `request.target.port`).
 
--   **UserDefinedFunction**: Represents functions defined within Milu scripts using `let name(args) = body in ...`.
+-   **Functions**: builtins, host functions and functions defined with `let name(args) = body in ...`. Functions are values: they can be bound, passed to `map`/`filter`/..., returned and called later (closures, §1.6).
 
 *(Note: There is no explicit `Null` or `undefined` type in Milu. Fields like `request.connector` might return an empty string if not set.)*
 
@@ -121,9 +123,9 @@ Milu supports a rich set of operators with defined precedence and associativity.
 | 2.5        | Bitwise AND          | left-to-right | `a & b`                  |                                            |
 | 2.4        | Bitwise XOR          | left-to-right | `a ^ b`                  |                                            |
 | 2.3        | Bitwise OR           | left-to-right | `a \| b`                | (escaped pipe for table)                   |
-| 2          | Logical AND          | left-to-right | `a && b`, `a and b`      | `and` is an alias. Not short-circuiting in current stdlib impl. |
+| 2          | Logical AND          | left-to-right | `a && b`, `a and b`      | `and` is an alias. Short-circuits.         |
 | 1.5        | Logical XOR          | left-to-right | `a ^^ b`, `a xor b`      | `xor` is an alias.                         |
-| 1          | Logical OR           | left-to-right | `a \|\| b`, `a or b`     | `or` is an alias. Not short-circuiting in current stdlib impl. |
+| 1          | Logical OR           | left-to-right | `a \|\| b`, `a or b`     | `or` is an alias. Short-circuits.          |
 | 0          | Conditional (ternary)| right-to-left | `cond ? expr_if_true : expr_if_false` |      |
 | 0          | Conditional (if-then-else) | left-to-right | `if cond then expr_if_true else expr_if_false` | |
 | 0          | Scope Binding        | left-to-right | `let var = val in expr`  | See Variable Bindings.                     |
@@ -148,9 +150,11 @@ Milu uses `let ... in ...` expressions to introduce local bindings (variables or
     ```milu
     let x = 10 in (let x = 20 in x) # Evaluates to 20
     ```
--   Bindings in the same `let` block may refer to each other in any order (`let a = b; b = 1 in a` is `1`); they are evaluated lazily on first use.
--   A binding that (directly or through other bindings) needs its own value is a runtime error naming the cycle, e.g. `let a = a in a` fails with `cyclic binding: a -> a`, and `let a = b; b = a in a` with `cyclic binding: a -> b -> a`. Type checking reports the same error.
--   Bindings are resolved lexically. An expression on the right-hand side of a binding (e.g., `let a = 1; b = a + 1 in ...`) refers to names defined in outer scopes or earlier in the *same* `let` block *if the language were eagerly evaluating or had specific support for sequential dependency within the block*. However, Milu's `let` block bindings are typically resolved against the outer scope *at the time of definition for the RHS expressions*, unless function closures are involved. For simple variable bindings, it's best to assume RHS expressions see the outer scope or previously fully defined variables in the same block.
+-   Bindings in the same `let` block may refer to each other in any order (`let a = b; b = 1 in a` is `1`).
+-   Bindings are **lazy and memoized**: a binding is evaluated the first time it is used, at most once per evaluation of the `let`. A binding that is never used is never evaluated, so it cannot fail the program: `let x = 1 / 0 in 2` is `2`.
+-   A value binding that (directly, through other bindings, or through functions it calls) needs its own value is a **compile error** naming the cycle: `let a = a in a` fails with `cyclic binding: a -> a`, `let a = b; b = a in a` with `cyclic binding: a -> b -> a`. Recursive *functions* are fine.
+-   If a name is bound twice in the same block, the last binding wins (`let a = 1; a = 2 in a` is `2`).
+-   Bindings are resolved lexically: the right-hand side sees the other bindings of the same block and the enclosing scopes.
     *Example:*
     ```milu
     let x = 5
@@ -196,16 +200,23 @@ Milu provides conditional evaluation through `if-then-else` expressions.
         in
             add(5, 3) # Evaluates to 8
         ```
-    -   Functions are first-class citizens and capture their lexical environment (closures). *(Known limitation: returning a nested function and calling it later, e.g. `f(1)(2)`, does not work yet — BEA-19.)*
+    -   Functions are first-class values and capture their lexical environment (closures), so they can be returned and called later:
+        ```milu
+        let adder(n) = (let add(x) = x + n in add)
+        in
+            adder(1)(41) # Evaluates to 42
+        ```
+    -   Name resolution is lexical: a function sees the names visible where it is defined, not where it is called (`let n = 1; f(x) = x + n in (let n = 100 in f(0))` is `1`).
     -   Recursive functions are supported:
         ```milu
         let factorial(n) = if n == 0 then 1 else n * factorial(n - 1)
         in
             factorial(5) # Evaluates to 120
         ```
-    -   **Recursion limit**: evaluation is bounded to 256 nested evaluation frames per script (`MAX_EVAL_DEPTH`). Each level of user recursion typically uses about two frames (the call plus the `if`), so recursion depth tops out around 120. Exceeding the limit is a runtime error (`recursion limit exceeded`) rather than a crash; the same applies to very long chains of bindings during type checking.
-    -   **Step budget**: the total amount of work per evaluation is bounded as well. Every evaluation frame entered (expression evaluation, let-binding evaluation, structural comparison) counts as one step, and an evaluation may take at most 250,000 steps (`DEFAULT_EVAL_STEP_BUDGET`). This stops shallow but exponential programs such as `let f(n) = if n == 0 then 0 else f(n-1) + f(n-1) in f(54)` within milliseconds with the error `evaluation step budget exceeded: 250000 steps`. Typical rule filters need fewer than 150 steps and `fib(15)` about 27,000. Type checking (`type_of`) and evaluation (`value_of`) are separate top-level evaluations, each with its own budget. Embedders can choose other limits by running the evaluation under `eval_root_with_limits(fut, EvalLimits { max_depth, max_steps })`.
-    -   Currently, explicit type annotations for parameters or return types in function definitions are not supported in the syntax. Type inference is used.
+    -   **Recursion limit**: evaluation is bounded to 256 nested evaluation frames per script (`MAX_EVAL_DEPTH`). Each level of user recursion typically uses about two frames (the call plus the `if`), so recursion depth tops out around 120. Exceeding the limit is a runtime error (`recursion limit exceeded: evaluation depth reached 256`) rather than a crash.
+    -   **Step budget**: the total amount of work per evaluation is bounded as well. Every evaluation frame entered (compound expression, let-binding evaluation, structural comparison of compound values) counts as one step, and an evaluation may take at most 250,000 steps (`DEFAULT_EVAL_STEP_BUDGET`). This stops shallow but exponential programs such as `let f(n) = if n == 0 then 0 else f(n-1) + f(n-1) in f(54)` within milliseconds with the error `evaluation step budget exceeded: 250000 steps`. Typical rule filters need fewer than 50 steps and `fib(15)` about 9,000. Every evaluation starts with a fresh budget. Embedders can choose other limits with `Program::eval_with_limits(globals, EvalLimits { max_depth, max_steps })`.
+    -   **Value limits**: values may nest at most 512 levels (`[[[...]]]`, closures capturing closures; `value nested too deeply`) and strings built by a program are limited to 16 MiB (`string too long`).
+    -   There are no type annotations; parameter and result types are inferred. A function is type checked for the argument types of each call (so `let id(x) = x in (id(1), id("a"))` is fine), and a function that is never called is checked with arguments of unknown type (`any`).
 
 -   **Function Calls**:
     -   Syntax: `function_name(argument1, argument2, ...)`
@@ -245,7 +256,24 @@ Milu provides conditional evaluation through `if-then-else` expressions.
     SyntaxError at 1:1: unterminated template literal
     SyntaxError at 1:2: unclosed '(': expected ',' or ')', found end of input
     ```
--   Parsing takes time linear in the input size. Nesting (brackets, template `${}`, `if`/`let`/`?:` operands, assignments and unary operators) is limited to 256 levels (`parser::MAX_DEPTH`); deeper input is the error `expression nested too deeply (limit 256)`. The produced expression tree is also limited to 320 levels (`parser::MAX_AST_DEPTH`): every binary or unary operator in a chain adds a level even without brackets, so a chain like `a || b || ...` with more than ~320 operators is rejected with ``expression nested too deeply (limit 320); for long alternatives use `x _: [...]` ``. Such chains could not be evaluated anyway (evaluation is limited to 256 nested frames); write `host _: ["a", "b", ...]` instead.
+-   Parsing takes time linear in the input size. Nesting (brackets, template `${}`, `if`/`let`/`?:` operands, assignments and unary operators) is limited to 256 levels (`parser::MAX_DEPTH`); deeper input is the error `expression nested too deeply (limit 256)`.
+-   Chains of the associative operators `&&`, `||`, `^^`, `+`, `*`, `&`, `|` and `^` are flattened into one n-ary node and evaluated iteratively, left to right, so they can be arbitrarily long: a filter of 1000 `... || ...` alternatives is fine and `&&`/`||` stop at the first operand that decides the result. Other operators (`-`, `/`, `==`, `<`, ...) nest one level per operator; the expression tree is limited to 320 levels (`parser::MAX_AST_DEPTH`), so a chain like `a - b - c - ...` with more than ~320 operators is rejected with `expression nested too deeply (limit 320)`. For long lists of alternatives, `host _: ["a", "b", ...]` is still the most readable.
+
+### 1.9. Compile-Time Checks
+
+Before a program runs it is compiled against the names its host provides (for redproxy: the `request` object and `cidr_match`). These are compile errors, reported as `CompileError at line:column: message`:
+
+-   **Unknown names**: `CompileError at 2:3: "foo" is undefined`; unknown fields of host objects, e.g. ``address has no field `hots` `` for `request.target.hots`.
+-   **Type errors**, e.g. `if 1 then 2 else 3` (`Condition type integer is not a Boolean`), `[1, "a"]`, `1 + "a"` (``operand of `+`: expected integer, got string``), `1 < "a"` (`Comparison not implemented for these types: ...`), calling a non-function (`integer is not callable`) or a function with the wrong number of arguments (`expected 1 arguments, got 2`; for builtins `missing argument: ...` and ``too many arguments for `split` ``), passing a non-array to `map`, a callback to `filter`/`find`/`find_index` that does not return a boolean.
+-   **Cyclic value bindings**: `cyclic binding: a -> b -> a` (§1.4).
+-   **Invalid literal regexes** in `=~`, `!~`, `like`, `not_like`, `match_str` and `replace_regex`: `invalid regex: ...`. Literal patterns are compiled once; patterns computed at run time are compiled when used (with a small cache) and an invalid one is a runtime error.
+-   **Assignments outside `let`**: ``binding `a` is only allowed between `let` and `in` ``.
+
+Syntax errors keep their own prefix: `SyntaxError at 1:6: ...`.
+
+The types are `integer`, `boolean`, `string`, arrays `[T]`, tuples `(T, U, ...)`, host object types, function types and `any` (a value whose type is only known at run time, such as the result of `find` on a non-boolean array, which is the found element or `false`). The host can ask for the result type of a program: rule filters must be `boolean` (an `any` result is rejected), access-log formats and load-balancer `hashBy` scripts must be `string`.
+
+Runtime errors that remain are those that depend on values: division by zero, integer overflow, index out of bounds, `to_integer` of a non-number, invalid computed regexes, and the limits in §1.6.
 
 ## Part 2: Standard Library and Operators
 
@@ -313,7 +341,7 @@ These operators work on Integer operands.
 
 ### 2.4. Comparison Operators
 
-These operators compare two values. For `==` and `!=`, if types are different, they return `false` and `true` respectively. Arrays and tuples compare structurally (element by element, recursively): `[1, 2] == [1, 2]` and `(1, "a") == (1, "a")` are `true`, `[1, 2] == [2, 1]` is `false`. For other comparison operators, operands are typically expected to be of the same compatible type (Integer, String).
+These operators compare two values. For `==` and `!=`, if types are different, they return `false` and `true` respectively. Arrays and tuples compare structurally (element by element, recursively): `[1, 2] == [1, 2]` and `(1, "a") == (1, "a")` are `true`, `[1, 2] == [2, 1]` is `false`. A host object that stands for a value compares as that value (`request.target == "example.com:443"`); comparing a host object that has no value with a non-object (`request == "x"`) is a compile error. `<`, `<=`, `>`, `>=` need two integers, two strings or two booleans; other operand types are a compile error.
 
 -   **Less Than (`<`)**: `a < b`
 -   **Less Than Or Equal (`<=`)**: `a <= b`
@@ -335,7 +363,8 @@ These operators compare two values. For `==` and `!=`, if types are different, t
 -   **Regex Match (`=~`)**: `text =~ pattern`
     -   Operands: `text` (String) and `pattern` (String, a valid regex).
     -   Description: Returns `true` if `text` matches the regex `pattern`.
-    -   Error: If `pattern` is an invalid regex.
+    -   Error: If `pattern` is an invalid regex (a compile error for a literal pattern, a runtime error for a computed one).
+    -   A literal pattern is compiled once, when the program is compiled; a computed pattern (`text =~ p` where `p` is built at run time) is compiled on use and kept in a small per-program cache (16 patterns).
     -   Example: `"hello" =~ "^h"` evaluates to `true`.
     -   *(Internal function: `Like`)*
 
@@ -373,7 +402,7 @@ These operators work on Integer operands.
 ### 2.8. Logical Operators
 
 These operators work on Boolean operands. They also have keyword aliases (`and`, `or`, `xor`).
-*(Note: The standard library implementations currently evaluate both operands before performing the logical operation, so they do not short-circuit.)*
+`&&` and `||` short-circuit: operands are evaluated left to right and evaluation stops at the first `false` (for `&&`) or `true` (for `||`), so `false && 1 / 0 == 1` is `false`. `^^` evaluates all operands.
 
 -   **Logical AND (`&&` or `and`)**: `a && b` or `a and b`
 -   **Logical XOR (`^^` or `xor`)**: `a ^^ b` or `a xor b`
@@ -411,6 +440,18 @@ These functions are called by their names and do not have direct operator syntax
 -   **`strcat(parts: Array[String]) => String`**
     -   Description: Concatenates an array of strings into a single string. Useful with template strings or `Split`.
     -   Example: `strcat(["hello", " ", "world"])` evaluates to `"hello world"`.
+
+-   **String functions** (all arguments are required):
+    -   `char_at(text, index) => String`, `char_code_at(text, index) => Integer`
+    -   `ends_with(text, search_string, length) => Boolean`, `starts_with(text, search_string, position) => Boolean`, `includes(text, search_string, position) => Boolean`, `index_of(text, search_value, from_index) => Integer`
+    -   `like(text, regex) => Boolean`, `not_like(text, regex) => Boolean` (same as `=~` / `!~`), `match_str(text, regex) => Array[String]` (the first match followed by its capture groups, or `[]`), `replace(text, pattern, replacement) => String`, `replace_regex(text, regex, replacement) => String`
+    -   `slice(text, begin_index, end_index) => String`, `substring(text, index_start, index_end) => String`, `lower_case(text)`, `upper_case(text)`, `trim(text) => String`
+
+-   **Array functions** (`f` is any function value: a builtin, a host function or a user function):
+    -   `map(array, f) => Array`, `filter(array, f) => Array` (`f` returns a Boolean), `reduce(array, initial_value, f)`, `for_each(array, f) => Boolean`
+    -   `find(array, f)` (the first element for which `f` is true, or `false`; its type is `boolean` for boolean arrays and `any` otherwise), `find_index(array, f) => Integer` (`-1` if none)
+    -   `array_index_of(array, value, from_index) => Integer`, `array_includes(array, value, from_index) => Boolean`, `join(array, separator) => String`, `array_slice(array, begin_index, end_index) => Array`
+    -   Example: `let double(x) = x * 2 in map([1, 2, 3], double)` evaluates to `[2, 4, 6]`.
 
 -   **`cidr_match(ip_address: String, cidr_pattern: String) => Boolean`**
     -   Description: (Context-Specific, e.g., for Rule Filters) Checks if the given `ip_address` (string) falls within the specified `cidr_pattern` (string, e.g., "192.168.1.0/24").
@@ -505,7 +546,7 @@ If using `format: {script: "..."}` for `accessLog` in `config.yaml`.
     *Output Example:*
     `src=192.168.1.50:12345 dst=example.com:80 listener=http_listener connector=direct_connector`
 
-2.  **Custom structured log using string concatenation and `ToString`:**
+2.  **Custom structured log using `strcat`:**
     ```milu
     # Milu script for accessLog format:
     let
@@ -516,7 +557,7 @@ If using `format: {script: "..."}` for `accessLog` in `config.yaml`.
             "Target: ", request.target, ", ",
             "TargetType: ", request.target.type, ", ",
             "Listener: ", request.listener,
-            if request.connector != "" then ", Connector: " + request.connector else ""
+            if request.connector != "" then `, Connector: ${request.connector}` else ""
         ]
     in
         strcat(log_parts)

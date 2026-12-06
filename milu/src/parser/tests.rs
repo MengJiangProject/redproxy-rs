@@ -1,19 +1,147 @@
-use crate::parser::parse;
-// For Not, Plus, etc. types used by macros
-use crate::script::stdlib::{
-    Greater, GreaterOrEqual, Lesser, LesserOrEqual, Like, NotLike, ShiftLeft, ShiftRight,
-    ShiftRightUnsigned, Xor,
-};
-use crate::script::{Evaluatable, ParsedFunction, ScriptContextRef, Value};
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Import ALL necessary macros from crate root (exported from test_utils)
+use crate::parser::ast::{AccessKey, BinOp, Binding, Expr, ExprKind, Span, UnOp};
+use crate::parser::parse;
+use crate::script::{Env, Value, compile};
+
+fn e(kind: ExprKind) -> Expr {
+    Expr::new(kind, Span::default())
+}
+
+macro_rules! id {
+    ($s:expr) => {
+        e(ExprKind::Ident($s.to_string()))
+    };
+}
+macro_rules! str {
+    ($s:expr) => {
+        e(ExprKind::String($s.to_string()))
+    };
+}
+macro_rules! int {
+    ($s:expr) => {
+        e(ExprKind::Integer($s))
+    };
+}
+macro_rules! bool {
+    ($s:expr) => {
+        e(ExprKind::Boolean($s))
+    };
+}
+macro_rules! array { ($($x:expr),* $(,)?) => { e(ExprKind::Array(vec![$($x),*])) }; }
+macro_rules! tuple { ($($x:expr),* $(,)?) => { e(ExprKind::Tuple(vec![$($x),*])) }; }
+macro_rules! template { ($($x:expr),* $(,)?) => { e(ExprKind::Template(vec![$($x),*])) }; }
+macro_rules! unary {
+    ($op:ident, $a:expr) => {
+        e(ExprKind::Unary(UnOp::$op, Box::new($a)))
+    };
+}
+macro_rules! not {
+    ($a:expr) => {
+        unary!(Not, $a)
+    };
+}
+macro_rules! bit_not {
+    ($a:expr) => {
+        unary!(BitNot, $a)
+    };
+}
+macro_rules! neg {
+    ($a:expr) => {
+        unary!(Neg, $a)
+    };
+}
+macro_rules! bin {
+    ($op:ident, $a:expr, $b:expr $(,)?) => {
+        e(ExprKind::Binary(BinOp::$op, Box::new($a), Box::new($b)))
+    };
+}
+macro_rules! chain {
+    ($op:ident, $($x:expr),+ $(,)?) => {
+        e(ExprKind::Chain(BinOp::$op, vec![$($x),+]))
+    };
+}
+macro_rules! and { ($($x:expr),+) => { chain!(And, $($x),+) }; }
+macro_rules! or { ($($x:expr),+) => { chain!(Or, $($x),+) }; }
+macro_rules! band { ($($x:expr),+) => { chain!(BitAnd, $($x),+) }; }
+macro_rules! bor { ($($x:expr),+) => { chain!(BitOr, $($x),+) }; }
+macro_rules! bxor { ($($x:expr),+) => { chain!(BitXor, $($x),+) }; }
+macro_rules! plus { ($($x:expr),+) => { chain!(Plus, $($x),+) }; }
+macro_rules! mul { ($($x:expr),+) => { chain!(Mul, $($x),+) }; }
+macro_rules! minus {
+    ($a:expr, $b:expr) => {
+        bin!(Minus, $a, $b)
+    };
+}
+macro_rules! div {
+    ($a:expr, $b:expr) => {
+        bin!(Div, $a, $b)
+    };
+}
+macro_rules! equal {
+    ($a:expr, $b:expr) => {
+        bin!(Eq, $a, $b)
+    };
+}
+macro_rules! member_of {
+    ($a:expr, $b:expr) => {
+        bin!(MemberOf, $a, $b)
+    };
+}
+macro_rules! call {
+    ($f:expr $(, $x:expr)* $(,)?) => {
+        e(ExprKind::Call(Box::new($f), vec![$($x),*]))
+    };
+}
+macro_rules! index {
+    ($a:expr, $i:expr) => {
+        e(ExprKind::Index(Box::new($a), Box::new($i)))
+    };
+}
+macro_rules! access {
+    ($a:expr, $n:literal) => {
+        e(ExprKind::Access(
+            Box::new($a),
+            AccessKey::Name($n.to_string()),
+        ))
+    };
+}
+macro_rules! access_idx {
+    ($a:expr, $n:expr) => {
+        e(ExprKind::Access(Box::new($a), AccessKey::Index($n)))
+    };
+}
+macro_rules! branch {
+    ($c:expr, $a:expr, $b:expr) => {
+        e(ExprKind::If(Box::new($c), Box::new($a), Box::new($b)))
+    };
+}
+
+fn bind(name: &str, value: Expr) -> Binding {
+    Binding {
+        name: name.to_string(),
+        params: None,
+        value,
+        span: Span::default(),
+    }
+}
+
+fn func(name: &str, params: &[&str], value: Expr) -> Binding {
+    Binding {
+        name: name.to_string(),
+        params: Some(params.iter().map(|p| p.to_string()).collect()),
+        value,
+        span: Span::default(),
+    }
+}
+
+fn scope(bindings: Vec<Binding>, body: Expr) -> Expr {
+    e(ExprKind::Let(bindings, Box::new(body)))
+}
 
 #[inline]
-fn assert_ast(input: &str, value: Value) {
+fn assert_ast(input: &str, value: Expr) {
     let output = parse(input);
     println!("input={}\noutput={:?}", input, output);
     assert_eq!(output.unwrap(), value);
@@ -52,7 +180,7 @@ fn opreator_priority() {
 #[test]
 fn op_8() {
     let input = "a(b).c[d]";
-    let value = index!(access!(call!(id!("a"), id!("b")), id!("c")), id!("d"));
+    let value = index!(access!(call!(id!("a"), id!("b")), "c"), id!("d"));
     assert_ast(input, value);
 }
 
@@ -80,13 +208,13 @@ fn op_5() {
 #[test]
 fn template_string() {
     let input = "`a=${1+1}`";
-    let value = strcat!(array!(str!("a="), plus!(int!(1), int!(1))));
+    let value = template!(str!("a="), plus!(int!(1), int!(1)));
     assert_ast(input, value);
     let input = r#"`a=\${a}`"#;
-    let value = strcat!(array!(str!("a="), str!("$"), str!("{a}")));
+    let value = template!(str!("a="), str!("$"), str!("{a}"));
     assert_ast(input, value);
     let input = "`a=${`x=${x}`}`";
-    let value = strcat!(array!(str!("a="), strcat!(array!(str!("x="), id!("x")))));
+    let value = template!(str!("a="), template!(str!("x="), id!("x")));
     assert_ast(input, value);
 }
 
@@ -119,9 +247,9 @@ fn test_branch_rules() {
 #[test]
 fn test_scope_rules() {
     // Renamed from fn scope()
-    let value: Value = scope!(
-        array!(tuple!(id!("a"), int!(1)), tuple!(id!("b"), int!(2))),
-        plus!(id!("a"), id!("b"))
+    let value = scope(
+        vec![bind("a", int!(1)), bind("b", int!(2))],
+        plus!(id!("a"), id!("b")),
     );
     let input = "let a=1;b=2 in a+b";
     assert_ast(input, value.clone());
@@ -168,68 +296,55 @@ fn complex() {
 #[test]
 fn parse_simple_function_definition() {
     let input = "let f(a) = a + 1 in f(5)";
-    let expected_vars = array!(Value::ParsedFunction(Arc::new(ParsedFunction {
-        name_ident: id!("f"),
-        arg_idents: vec![id!("a")],
-        body: plus!(id!("a"), int!(1)),
-    })));
-    let expected_expr_in_scope = call!(id!("f"), int!(5));
-    let expected_value = scope!(expected_vars, expected_expr_in_scope);
-    assert_ast(input, expected_value);
+    let expected = scope(
+        vec![func("f", &["a"], plus!(id!("a"), int!(1)))],
+        call!(id!("f"), int!(5)),
+    );
+    assert_ast(input, expected);
 }
 
 #[test]
 fn parse_function_definition_multiple_args() {
     let input = "let add(x, y) = x + y in add(3, 4)";
-    let expected_vars = array!(Value::ParsedFunction(Arc::new(ParsedFunction {
-        name_ident: id!("add"),
-        arg_idents: vec![id!("x"), id!("y")],
-        body: plus!(id!("x"), id!("y")),
-    })));
-    let expected_expr_in_scope = call!(id!("add"), int!(3), int!(4));
-    let expected_value = scope!(expected_vars, expected_expr_in_scope);
-    assert_ast(input, expected_value);
+    let expected = scope(
+        vec![func("add", &["x", "y"], plus!(id!("x"), id!("y")))],
+        call!(id!("add"), int!(3), int!(4)),
+    );
+    assert_ast(input, expected);
 }
 
 #[test]
 fn parse_function_definition_no_args() {
     let input = "let get_num() = 42 in get_num()";
-    let expected_vars = array!(Value::ParsedFunction(Arc::new(ParsedFunction {
-        name_ident: id!("get_num"),
-        arg_idents: vec![],
-        body: int!(42),
-    })));
-    let expected_expr_in_scope = call!(vec![id!("get_num")]);
-    let expected_value = scope!(expected_vars, expected_expr_in_scope);
-    assert_ast(input, expected_value);
+    let expected = scope(vec![func("get_num", &[], int!(42))], call!(id!("get_num")));
+    assert_ast(input, expected);
 }
 
 #[test]
 fn parse_function_definition_mixed_with_vars() {
     let input = "let a = 1; f(b) = b + a; c = 2 in f(c)";
-    let expected_vars = array!(
-        tuple!(id!("a"), int!(1)),
-        Value::ParsedFunction(Arc::new(ParsedFunction {
-            name_ident: id!("f"),
-            arg_idents: vec![id!("b")],
-            body: plus!(id!("b"), id!("a")),
-        })),
-        tuple!(id!("c"), int!(2))
+    let expected = scope(
+        vec![
+            bind("a", int!(1)),
+            func("f", &["b"], plus!(id!("b"), id!("a"))),
+            bind("c", int!(2)),
+        ],
+        call!(id!("f"), id!("c")),
     );
-    let expected_expr_in_scope = call!(id!("f"), id!("c"));
-    let expected_value = scope!(expected_vars, expected_expr_in_scope);
-    assert_ast(input, expected_value);
+    assert_ast(input, expected);
 }
 
 #[test]
 fn parse_standalone_function_assignment() {
+    // accepted by the grammar, rejected by the compiler
     let input = "f(a) = a + 1";
-    let expected_value = Value::ParsedFunction(Arc::new(ParsedFunction {
-        name_ident: id!("f"),
-        arg_idents: vec![id!("a")],
-        body: plus!(id!("a"), int!(1)),
-    }));
-    assert_ast(input, expected_value);
+    let expected = e(ExprKind::Binding(Box::new(func(
+        "f",
+        &["a"],
+        plus!(id!("a"), int!(1)),
+    ))));
+    assert_ast(input, expected);
+    assert!(compile(input, &Env::new()).is_err());
 }
 
 #[test]
@@ -325,9 +440,9 @@ fn test_comments_interspersed() {
     assert_ast("1 /* block1 */ + /* block2 */ 2", plus!(int!(1), int!(2)));
     assert_ast(
         "let a = 1; # comment for a\n /* block comment */ b = 2; # comment for b\n in a + b",
-        scope!(
-            array!(tuple!(id!("a"), int!(1)), tuple!(id!("b"), int!(2))),
-            plus!(id!("a"), id!("b"))
+        scope(
+            vec![bind("a", int!(1)), bind("b", int!(2))],
+            plus!(id!("a"), id!("b")),
         ),
     );
     assert_ast(
@@ -347,10 +462,7 @@ fn test_empty_input_with_comment() {
 fn test_semicolon_termination() {
     assert_ast("1+2;;", plus!(int!(1), int!(2)));
     assert_ast("1+2 ;;", plus!(int!(1), int!(2)));
-    assert_ast(
-        "let a=1 in a;;",
-        scope!(array!(tuple!(id!("a"), int!(1))), id!("a")),
-    );
+    assert_ast("let a=1 in a;;", scope(vec![bind("a", int!(1))], id!("a")));
 }
 
 // ---------------------------------------------------------------------------
@@ -358,9 +470,10 @@ fn test_semicolon_termination() {
 // ---------------------------------------------------------------------------
 
 async fn eval(input: &str) -> Value {
-    let parsed = parse(input).unwrap_or_else(|e| panic!("parse error for {input:?}: {e:?}"));
-    parsed
-        .value_of(ScriptContextRef::default())
+    let program =
+        compile(input, &Env::new()).unwrap_or_else(|e| panic!("compile error for {input:?}: {e}"));
+    program
+        .eval(&[])
         .await
         .unwrap_or_else(|e| panic!("eval error for {input:?}: {e:?}"))
 }
@@ -380,60 +493,45 @@ fn assert_parse_err(input: &str) {
 #[test]
 fn comparison_and_shift_operators_ast() {
     let (a, b) = (id!("a"), id!("b"));
-    assert_ast("a < b", Lesser::make_call(a.clone(), b.clone()).into());
-    assert_ast(
-        "a <= b",
-        LesserOrEqual::make_call(a.clone(), b.clone()).into(),
-    );
-    assert_ast("a > b", Greater::make_call(a.clone(), b.clone()).into());
-    assert_ast(
-        "a >= b",
-        GreaterOrEqual::make_call(a.clone(), b.clone()).into(),
-    );
-    assert_ast("a << b", ShiftLeft::make_call(a.clone(), b.clone()).into());
-    assert_ast("a >> b", ShiftRight::make_call(a.clone(), b.clone()).into());
-    assert_ast(
-        "a >>> b",
-        ShiftRightUnsigned::make_call(a.clone(), b.clone()).into(),
-    );
+    assert_ast("a < b", bin!(Lt, a.clone(), b.clone()));
+    assert_ast("a <= b", bin!(Le, a.clone(), b.clone()));
+    assert_ast("a > b", bin!(Gt, a.clone(), b.clone()));
+    assert_ast("a >= b", bin!(Ge, a.clone(), b.clone()));
+    assert_ast("a << b", bin!(Shl, a.clone(), b.clone()));
+    assert_ast("a >> b", bin!(Shr, a.clone(), b.clone()));
+    assert_ast("a >>> b", bin!(Shru, a.clone(), b.clone()));
     // no whitespace
-    assert_ast(
-        "a>=b",
-        GreaterOrEqual::make_call(a.clone(), b.clone()).into(),
-    );
-    assert_ast(
-        "a<=b",
-        LesserOrEqual::make_call(a.clone(), b.clone()).into(),
-    );
-    assert_ast("a>>>b", ShiftRightUnsigned::make_call(a, b).into());
+    assert_ast("a>=b", bin!(Ge, a.clone(), b.clone()));
+    assert_ast("a<=b", bin!(Le, a.clone(), b.clone()));
+    assert_ast("a>>>b", bin!(Shru, a, b));
 }
 
 #[tokio::test]
 async fn comparison_operators_eval() {
-    assert_eval("3 >= 2", bool!(true)).await;
-    assert_eval("2 >= 2", bool!(true)).await;
-    assert_eval("1 >= 2", bool!(false)).await;
-    assert_eval("3 <= 2", bool!(false)).await;
-    assert_eval("2 <= 2", bool!(true)).await;
-    assert_eval("1 <= 2", bool!(true)).await;
-    assert_eval("3 > 2", bool!(true)).await;
-    assert_eval("2 > 2", bool!(false)).await;
-    assert_eval("3 < 2", bool!(false)).await;
-    assert_eval("1 < 2", bool!(true)).await;
-    assert_eval("3>=-2", bool!(true)).await;
+    assert_eval("3 >= 2", Value::Boolean(true)).await;
+    assert_eval("2 >= 2", Value::Boolean(true)).await;
+    assert_eval("1 >= 2", Value::Boolean(false)).await;
+    assert_eval("3 <= 2", Value::Boolean(false)).await;
+    assert_eval("2 <= 2", Value::Boolean(true)).await;
+    assert_eval("1 <= 2", Value::Boolean(true)).await;
+    assert_eval("3 > 2", Value::Boolean(true)).await;
+    assert_eval("2 > 2", Value::Boolean(false)).await;
+    assert_eval("3 < 2", Value::Boolean(false)).await;
+    assert_eval("1 < 2", Value::Boolean(true)).await;
+    assert_eval("3>=-2", Value::Boolean(true)).await;
     // precedence: arithmetic and shifts bind tighter than comparisons
-    assert_eval("1 + 1 >= 2", bool!(true)).await;
-    assert_eval("1 << 2 >= 4", bool!(true)).await;
-    assert_eval("1 < 2 == true", bool!(true)).await;
+    assert_eval("1 + 1 >= 2", Value::Boolean(true)).await;
+    assert_eval("1 << 2 >= 4", Value::Boolean(true)).await;
+    assert_eval("1 < 2 == true", Value::Boolean(true)).await;
 }
 
 #[tokio::test]
 async fn shift_operators_eval() {
-    assert_eval("1 << 4", int!(16)).await;
-    assert_eval("256 >> 4", int!(16)).await;
-    assert_eval("-8 >> 1", int!(-4)).await;
-    assert_eval("-8 >>> 1", int!(((-8i64 as u64) >> 1) as i64)).await;
-    assert_eval("16 >>> 2", int!(4)).await;
+    assert_eval("1 << 4", Value::Integer(16)).await;
+    assert_eval("256 >> 4", Value::Integer(16)).await;
+    assert_eval("-8 >> 1", Value::Integer(-4)).await;
+    assert_eval("-8 >>> 1", Value::Integer(((-8i64 as u64) >> 1) as i64)).await;
+    assert_eval("16 >>> 2", Value::Integer(4)).await;
 }
 
 #[test]
@@ -448,19 +546,19 @@ fn malformed_comparison_operators() {
 
 #[tokio::test]
 async fn bitwise_vs_logical_operators_eval() {
-    assert_eval("6 & 3", int!(2)).await;
-    assert_eval("6 | 3", int!(7)).await;
-    assert_eval("6 ^ 3", int!(5)).await;
-    assert_eval("true && false", bool!(false)).await;
-    assert_eval("true || false", bool!(true)).await;
-    assert_eval("true ^^ false", bool!(true)).await;
-    assert_eval("true ^^ true", bool!(false)).await;
-    assert_eval("true xor false", bool!(true)).await;
-    assert_eval("true and false", bool!(false)).await;
-    assert_eval("false or true", bool!(true)).await;
+    assert_eval("6 & 3", Value::Integer(2)).await;
+    assert_eval("6 | 3", Value::Integer(7)).await;
+    assert_eval("6 ^ 3", Value::Integer(5)).await;
+    assert_eval("true && false", Value::Boolean(false)).await;
+    assert_eval("true || false", Value::Boolean(true)).await;
+    assert_eval("true ^^ false", Value::Boolean(true)).await;
+    assert_eval("true ^^ true", Value::Boolean(false)).await;
+    assert_eval("true xor false", Value::Boolean(true)).await;
+    assert_eval("true and false", Value::Boolean(false)).await;
+    assert_eval("false or true", Value::Boolean(true)).await;
     // bitwise binds tighter than logical
-    assert_eval("6 & 3 | 8", int!(10)).await;
-    assert_eval("(6 & 3) == 2 && true", bool!(true)).await;
+    assert_eval("6 & 3 | 8", Value::Integer(10)).await;
+    assert_eval("(6 & 3) == 2 && true", Value::Boolean(true)).await;
 }
 
 #[test]
@@ -468,20 +566,17 @@ fn logical_xor_precedence_ast() {
     // `^^` sits between `&&` (tighter) and `||` (looser)
     assert_ast(
         "a || b ^^ c && d",
-        or!(
-            id!("a"),
-            Xor::make_call(id!("b"), and!(id!("c"), id!("d"))).into()
-        ),
+        or!(id!("a"), chain!(Xor, id!("b"), and!(id!("c"), id!("d")))),
     );
-    assert_ast("a xor b", Xor::make_call(id!("a"), id!("b")).into());
+    assert_ast("a xor b", chain!(Xor, id!("a"), id!("b")));
 }
 
 #[tokio::test]
 async fn logical_xor_precedence_eval() {
     // or(true, xor(true, true)) == true; (true || true) ^^ true would be false
-    assert_eval("true || true ^^ true", bool!(true)).await;
+    assert_eval("true || true ^^ true", Value::Boolean(true)).await;
     // xor(true, and(true, false)) == true; (true ^^ true) && false would be false
-    assert_eval("true ^^ true && false", bool!(true)).await;
+    assert_eval("true ^^ true && false", Value::Boolean(true)).await;
 }
 
 #[test]
@@ -493,16 +588,16 @@ fn malformed_logical_operators() {
 
 #[tokio::test]
 async fn operator_words_are_case_insensitive() {
-    assert_eval("true AND false", bool!(false)).await;
-    assert_eval("false Or true", bool!(true)).await;
-    assert_eval("true XOR true", bool!(false)).await;
+    assert_eval("true AND false", Value::Boolean(false)).await;
+    assert_eval("false Or true", Value::Boolean(true)).await;
+    assert_eval("true XOR true", Value::Boolean(false)).await;
 }
 
 #[tokio::test]
 async fn assignment_eq_does_not_eat_comparison_ops() {
-    assert_eval("let x = 1 in x == 1", bool!(true)).await;
-    assert_eval(r#"let s = "abc" in s =~ "b""#, bool!(true)).await;
-    assert_eval(r#"let s = "abc" in s !~ "b""#, bool!(false)).await;
+    assert_eval("let x = 1 in x == 1", Value::Boolean(true)).await;
+    assert_eval(r#"let s = "abc" in s =~ "b""#, Value::Boolean(true)).await;
+    assert_eval(r#"let s = "abc" in s !~ "b""#, Value::Boolean(false)).await;
 }
 
 #[test]
@@ -530,43 +625,51 @@ fn identifiers_starting_with_keywords_ast() {
 
 #[tokio::test]
 async fn identifiers_starting_with_keywords_eval() {
-    assert_eval("let true_x = 1 in true_x", int!(1)).await;
-    assert_eval("let true_flag = false in true_flag", bool!(false)).await;
-    assert_eval("let false_y = 2 in false_y", int!(2)).await;
+    assert_eval("let true_x = 1 in true_x", Value::Integer(1)).await;
+    assert_eval("let true_flag = false in true_flag", Value::Boolean(false)).await;
+    assert_eval("let false_y = 2 in false_y", Value::Integer(2)).await;
     assert_eval(
         "let iffy = 1; letter = 2; index = 3; order = 4; android = 5; \
          then_x = 6; inside = 7; elsewhere = 8; xored = 9 in \
          iffy + letter + index + order + android + then_x + inside + elsewhere + xored",
-        int!(45),
+        Value::Integer(45),
     )
     .await;
     // keyword-prefixed identifiers on the right of operator words
     assert_eval(
         "let a = true; android = false in a and android",
-        bool!(false),
+        Value::Boolean(false),
     )
     .await;
-    assert_eval("let a = false; order = true in a or order", bool!(true)).await;
-    assert_eval("let a = true; xored = true in a xor xored", bool!(false)).await;
+    assert_eval(
+        "let a = false; order = true in a or order",
+        Value::Boolean(true),
+    )
+    .await;
+    assert_eval(
+        "let a = true; xored = true in a xor xored",
+        Value::Boolean(false),
+    )
+    .await;
     // and in the branches of if/then/else. (The condition is a comparison
     // rather than a bare let-bound identifier: `If` currently fails to cast a
     // bare let-bound identifier to bool at eval time, an interpreter issue
     // unrelated to parsing.)
     assert_eval(
         "let iffy = 1; then_x = 1; elsewhere = 2 in if iffy == 1 then then_x else elsewhere",
-        int!(1),
+        Value::Integer(1),
     )
     .await;
 }
 
 #[tokio::test]
 async fn keywords_without_whitespace_around_punctuation() {
-    assert_eval("if(true)then(1)else(2)", int!(1)).await;
-    assert_eval("let/* c */a = 1 in(a)", int!(1)).await;
-    assert_eval("if true then 1 else 2", int!(1)).await;
-    assert_eval("!true", bool!(false)).await;
-    assert_eval("true", bool!(true)).await;
-    assert_eval("false", bool!(false)).await;
+    assert_eval("if(true)then(1)else(2)", Value::Integer(1)).await;
+    assert_eval("let/* c */a = 1 in(a)", Value::Integer(1)).await;
+    assert_eval("if true then 1 else 2", Value::Integer(1)).await;
+    assert_eval("!true", Value::Boolean(false)).await;
+    assert_eval("true", Value::Boolean(true)).await;
+    assert_eval("false", Value::Boolean(false)).await;
 }
 
 #[test]
@@ -607,8 +710,8 @@ fn reserved_words_are_not_identifiers() {
 
 #[test]
 fn member_access_allows_reserved_words() {
-    assert_ast("x.in", access!(id!("x"), id!("in")));
-    assert_ast("x.true_x", access!(id!("x"), id!("true_x")));
+    assert_ast("x.in", access!(id!("x"), "in"));
+    assert_ast("x.true_x", access!(id!("x"), "true_x"));
 }
 
 // ---- string literals (ported from the nom parser's string.rs tests) ----
@@ -649,8 +752,8 @@ fn string_errors() {
 
 // ---- template literals (ported from the nom parser's template.rs tests) ----
 
-fn assert_template(input: &str, parts: Vec<Value>) {
-    assert_ast(input, strcat!(Value::Array(Arc::new(parts))));
+fn assert_template(input: &str, parts: Vec<Expr>) {
+    assert_ast(input, e(ExprKind::Template(parts)));
 }
 
 #[test]
@@ -669,11 +772,7 @@ fn templates() {
         "`value: ${if x > 0 then y else z}`",
         vec![
             str!("value: "),
-            branch!(
-                Greater::make_call(id!("x"), int!(0)).into(),
-                id!("y"),
-                id!("z")
-            ),
+            branch!(bin!(Gt, id!("x"), int!(0)), id!("y"), id!("z")),
         ],
     );
     assert_template(
@@ -690,7 +789,7 @@ fn templates() {
     assert_template("`a\\  \n b`", vec![str!("a"), str!("b")]);
     assert_template(
         "`outer: ${`inner: ${x}`}`",
-        vec![str!("outer: "), strcat!(array!(str!("inner: "), id!("x")))],
+        vec![str!("outer: "), template!(str!("inner: "), id!("x"))],
     );
     // blanks and comments around the expression
     assert_template("`${ x }`", vec![id!("x")]);
@@ -718,27 +817,33 @@ fn template_errors() {
 #[test]
 fn grammar_edge_cases() {
     assert_ast("[,]", array!());
-    assert_ast("let ; in 1", scope!(array!(), int!(1)));
-    assert_ast("let in 1", scope!(array!(), int!(1)));
+    assert_ast("let ; in 1", scope(vec![], int!(1)));
+    assert_ast("let in 1", scope(vec![], int!(1)));
     assert_ast("(1,)", tuple!(int!(1)));
     assert_ast("()", tuple!());
-    assert_ast("(a = 1)", tuple!(id!("a"), int!(1)));
+    assert_ast(
+        "(a = 1)",
+        e(ExprKind::Binding(Box::new(bind("a", int!(1))))),
+    );
     // word operators need no space after a number
     assert_ast("1or 2", or!(int!(1), int!(2)));
-    assert_ast("0xor 1", Xor::make_call(int!(0), int!(1)).into());
+    assert_ast("0xor 1", chain!(Xor, int!(0), int!(1)));
     // `_:` is an operator after an operand, `_` an identifier before one
     assert_ast("1_: x", member_of!(int!(1), id!("x")));
     assert_ast("c ? _: d", branch!(id!("c"), id!("_"), id!("d")));
     // `!~` in front of an operand is two unary operators
     assert_ast("!~x", not!(bit_not!(id!("x"))));
-    assert_ast("a!~b", NotLike::make_call(id!("a"), id!("b")).into());
+    assert_ast("a!~b", bin!(NotLike, id!("a"), id!("b")));
     // `x = ~y` binds, `x =~ y` matches
-    assert_ast("x = ~y", tuple!(id!("x"), bit_not!(id!("y"))));
-    assert_ast("x =~ y", Like::make_call(id!("x"), id!("y")).into());
+    assert_ast(
+        "x = ~y",
+        e(ExprKind::Binding(Box::new(bind("x", bit_not!(id!("y")))))),
+    );
+    assert_ast("x =~ y", bin!(Like, id!("x"), id!("y")));
     // access keys: reserved words and signed integers
-    assert_ast("x.in", access!(id!("x"), id!("in")));
-    assert_ast("t . -1", access!(id!("t"), int!(-1)));
-    assert_ast("1.5", access!(int!(1), int!(5)));
+    assert_ast("x.in", access!(id!("x"), "in"));
+    assert_ast("t . -1", access_idx!(id!("t"), -1));
+    assert_ast("1.5", access_idx!(int!(1), 5));
     assert!(parse("t.- 1").is_err());
     assert!(parse("t.1_0").is_err());
     // trailing `;;`, with or without blanks after it
@@ -802,15 +907,17 @@ fn nesting_limit_fits_small_stack() {
         .unwrap();
 }
 
-/// Left-nested binary chains build one tree level per operator with no
-/// bracket nesting; the tree depth is capped at `MAX_AST_DEPTH`.
+/// Left-nested chains of a non-associative operator build one tree level
+/// per operator with no bracket nesting; the tree depth is capped at
+/// `MAX_AST_DEPTH`. Chains of an associative operator are one flat node
+/// (BEA-24) and are not capped.
 #[test]
 fn long_operator_chains_are_capped() {
     use crate::parser::MAX_AST_DEPTH;
-    // `1` is depth 1 and each `+1` adds a level
-    let at_limit = format!("1{}", "+1".repeat(MAX_AST_DEPTH - 1));
+    // `1` is depth 1 and each `-1` adds a level
+    let at_limit = format!("1{}", "-1".repeat(MAX_AST_DEPTH - 1));
     parse(&at_limit).unwrap();
-    let over = format!("1{}", "+1".repeat(MAX_AST_DEPTH));
+    let over = format!("1{}", "-1".repeat(MAX_AST_DEPTH));
     let e = parse(&over).unwrap_err();
     assert_eq!(e.line(), 1);
     assert_eq!(e.column(), 2 * MAX_AST_DEPTH, "{e}");
@@ -822,26 +929,72 @@ fn long_operator_chains_are_capped() {
     );
     let unary_chain = format!("{}x", "! ".repeat(MAX_AST_DEPTH));
     assert!(parse(&unary_chain).is_err());
-    // the suggested rewrite of a long `||` chain stays flat
     let items = vec!["\"h\""; 10_000].join(",");
     parse(&format!("host _: [{items}]")).unwrap();
 }
 
-/// A huge chain fails fast and without overflowing a small stack.
+#[test]
+fn associative_chains_are_flat() {
+    for (op, kind) in [
+        ("||", BinOp::Or),
+        (" or ", BinOp::Or),
+        ("&&", BinOp::And),
+        ("^^", BinOp::Xor),
+        ("+", BinOp::Plus),
+        ("*", BinOp::Mul),
+        ("&", BinOp::BitAnd),
+        ("|", BinOp::BitOr),
+        ("^", BinOp::BitXor),
+    ] {
+        let src = format!("a{}", format!("{op}a").repeat(10_000));
+        let v = parse(&src).unwrap();
+        match &v.kind {
+            ExprKind::Chain(k, items) => {
+                assert_eq!(*k, kind);
+                assert_eq!(items.len(), 10_001);
+            }
+            other => panic!("{op}: {other:?}"),
+        }
+    }
+    // precedence still applies inside chains
+    assert_ast(
+        "a || b && c || d",
+        or!(id!("a"), and!(id!("b"), id!("c")), id!("d")),
+    );
+    assert_ast(
+        "1 + 2 * 3 + 4",
+        plus!(int!(1), mul!(int!(2), int!(3)), int!(4)),
+    );
+    // a parenthesized right operand stays nested; a left one is merged,
+    // which is the same left-to-right evaluation order
+    assert_ast("a || (b || c)", or!(id!("a"), or!(id!("b"), id!("c"))));
+    assert_ast("(a || b) || c", or!(id!("a"), id!("b"), id!("c")));
+    // different operators of the same precedence do not merge
+    assert_ast(
+        "1 + 2 - 3 + 4",
+        plus!(minus!(plus!(int!(1), int!(2)), int!(3)), int!(4)),
+    );
+}
+
+/// Huge inputs parse or fail fast and without overflowing a small stack.
 #[test]
 fn huge_operator_chain_fails_fast() {
     thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(|| {
-            for src in [
-                format!("1{}", " + 1".repeat(100_000)),
-                format!("a{}", " || a".repeat(100_000)),
-                format!("1{}", "*1+1".repeat(50_000)),
+            for (src, ok) in [
+                (format!("1{}", " - 1".repeat(100_000)), false),
+                (format!("1{}", " + 1".repeat(100_000)), true),
+                (format!("a{}", " || a".repeat(100_000)), true),
+                (format!("1{}", "*1+1".repeat(50_000)), true),
+                (format!("1{}", "*1-1".repeat(50_000)), false),
             ] {
                 let start = Instant::now();
-                assert!(parse(&src).is_err());
+                let r = parse(&src);
+                assert_eq!(r.is_ok(), ok, "{}", &src[..20]);
+                drop(r);
                 let took = start.elapsed();
-                assert!(took < Duration::from_millis(100), "{took:?}");
+                assert!(took < Duration::from_millis(200), "{took:?}");
             }
         })
         .unwrap()
@@ -850,15 +1003,15 @@ fn huge_operator_chain_fails_fast() {
 }
 
 /// For every shape that builds deep trees, the deepest tree the parser
-/// accepts can be printed (`Display` and `Debug`), hashed, compared and
+/// accepts can be printed (`Display` and `Debug`), compared, compiled and
 /// dropped on a 2 MiB thread in a debug build. All of these recurse once per
-/// tree level; `Display` is the most expensive.
+/// tree level.
 #[test]
 fn deepest_accepted_trees_are_safe_to_use() {
     type Shape = fn(usize) -> String;
     let shapes: &[(&str, Shape)] = &[
-        ("chain", |k| format!("1{}", "+1".repeat(k))),
-        ("ors", |k| format!("a{}", "||a".repeat(k))),
+        ("chain", |k| format!("1{}", "-1".repeat(k))),
+        ("compares", |k| format!("a{}", "==a".repeat(k))),
         ("right", |k| {
             format!("{}1{}", "1+(".repeat(k), ")".repeat(k))
         }),
@@ -877,7 +1030,7 @@ fn deepest_accepted_trees_are_safe_to_use() {
         ("let", |k| format!("{}1", "let a = 1 in ".repeat(k))),
         ("func", |k| format!("{}1", "f(x) = ".repeat(k))),
         ("arrays_of_chains", |k| {
-            let inner = format!("1{}", "+1".repeat(k));
+            let inner = format!("1{}", "-1".repeat(k));
             format!("{}{inner}{}", "[".repeat(100), "]".repeat(100))
         }),
     ];
@@ -899,11 +1052,10 @@ fn deepest_accepted_trees_are_safe_to_use() {
                 let v = parse(&shape(lo)).unwrap();
                 assert!(!v.to_string().is_empty(), "{name}");
                 assert!(!format!("{v:?}").is_empty(), "{name}");
-                let mut h = DefaultHasher::new();
-                v.hash(&mut h);
-                let _ = h.finish();
                 let w = parse(&shape(lo)).unwrap();
                 assert_eq!(v, w, "{name}");
+                // compiling fails (names, types) but must not overflow
+                let _ = compile(&shape(lo), &Env::new());
                 drop((v, w));
             }
         })

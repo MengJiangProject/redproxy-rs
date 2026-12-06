@@ -17,6 +17,58 @@ The parser is hand-written and linear-time; syntax errors look like
 [MILU_LANG_GUIDE.md](MILU_LANG_GUIDE.md) §1.8 for the error format and the
 nesting limit.
 
+# Embedding
+
+A program is compiled once against an `Env` that declares what the host
+provides, then evaluated any number of times (concurrently if needed):
+
+```rust
+use milu::script::{Env, HostObject, ObjectType, Type, Value, compile};
+
+#[derive(Debug)]
+struct Request { listener: String }
+
+#[async_trait::async_trait]
+impl HostObject for Request {
+    async fn get(&self, name: &str) -> anyhow::Result<Value> {
+        match name {
+            "listener" => Ok(self.listener.as_str().into()),
+            _ => anyhow::bail!("no field {name}"),
+        }
+    }
+}
+
+let request = ObjectType::new("request").with_field("listener", Type::String);
+let env = Env::new().with_global("request", Type::object(request));
+
+// Parse, resolve names, type check, compile literal regexes.
+let filter = compile(r#"request.listener =~ "^http""#, &env)?;
+assert_eq!(filter.output_type(), &Type::Boolean);
+
+// Per request: globals in declaration order.
+let req = Value::object(Request { listener: "http-in".into() });
+assert_eq!(filter.eval(&[req]).await?, Value::Boolean(true));
+```
+
+- `compile(src, &Env) -> Result<Program, CompileError>`; `CompileError`
+  carries `line()`, `column()`, `message()` and displays as
+  `CompileError at 1:1: "foo" is undefined` (or `SyntaxError at ...`).
+- `Program::output_type()` is the static result type; `Program::eval(&[Value])`
+  and `Program::eval_with_limits(&[Value], EvalLimits)` run it.
+- `Env::with_global(name, Type)` declares a global, `Env::with_function(name,
+  params, ret, impl HostFunction)` a host function.
+- `HostObject` (`get(field)`, optional `value()` for objects that stand for a
+  plain value such as an address string) and `HostFunction` (`call(args)`) are
+  async traits.
+- `Type` describes values: `String`, `Integer`, `Boolean`, `Array`, `Tuple`,
+  `Object(ObjectType)`, `Function`, `Any`, `Never`.
+
+Evaluation is bounded (`MAX_EVAL_DEPTH` nested frames, a step budget of
+`DEFAULT_EVAL_STEP_BUDGET`, `MAX_VALUE_DEPTH`, `MAX_STRING_LEN`), and the
+compiler bounds its own work, so no input can crash or hang the host. See
+[MILU_LANG_GUIDE.md](MILU_LANG_GUIDE.md) §1.9 for what is checked at compile
+time.
+
 ## Builtin operators and precedence
 
 |Precedence|Operator|Associativity|Syntax|

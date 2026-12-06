@@ -1,958 +1,1309 @@
-// Adjust use statements to new module structure
-// super::super::parser::parse will be crate::parser::parse
-// super::* will try to import from crate::script::* (due to re-exports in script/mod.rs)
-use super::test_utils::*;
-use crate::parser::parse;
-use crate::script::*; // This should bring in Value, Type, ScriptContext, etc.
+//! Tests for the compiler and evaluator.
 
-use std::collections::HashSet; // Keep for unresovled_ids test
-use std::fmt::Debug;
-use std::sync::Arc; // Keep for Arc usage in tests
+use std::result::Result as StdResult;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::runtime;
 
-// NativeObject impls and related structs have been moved to test_utils.rs
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use tokio::{runtime, spawn};
 
-macro_rules! eval_test {
-    ($input: expr, $output: expr) => {{
-        let ctx = ScriptContext::default_ref(); // Use helper for ScriptContextRef
-        let parsed_value =
-            parse($input).unwrap_or_else(|e| panic!("Parse error for '{}': {:?}", $input, e));
-        let value = parsed_value
-            .value_of(ctx)
-            .await
-            .unwrap_or_else(|e| panic!("Eval error for '{}': {:?}", $input, e));
-        assert_eq!(value, $output);
-    }};
+use super::*;
+use Want::{E, V};
+
+fn rt() -> runtime::Runtime {
+    runtime::Builder::new_current_thread().build().unwrap()
 }
 
-macro_rules! eval_error_test {
-    ($input: expr, $expected_error_substring: expr) => {{
-        let ctx = ScriptContext::default_ref(); // Use helper for ScriptContextRef
-        let parsed_value =
-            parse($input).unwrap_or_else(|e| panic!("Parse error for '{}': {:?}", $input, e));
-        let result = parsed_value.value_of(ctx).await;
-        assert!(
-            result.is_err(),
-            "Expected error for '{}', but got Ok({:?})",
-            $input,
-            result.as_ref().ok()
-        );
-        let error_message = result.err().unwrap().to_string();
-        assert!(
-            error_message.contains($expected_error_substring),
-            "Error message for '{}' was '{}', expected to contain '{}'",
-            $input,
-            error_message,
-            $expected_error_substring
-        );
-    }};
+/// Compiles and evaluates `src` with no host declarations.
+async fn eval(src: &str) -> StdResult<Value, String> {
+    eval_in(src, &Env::new(), &[]).await
 }
 
-macro_rules! assert_eval_and_type {
-    ($input:expr, $expected_value:expr, $expected_type:expr) => {{
-        async {
-            let ctx = ScriptContext::default_ref();
-            let parsed_script = match parse($input) {
-                Ok(script) => script,
-                Err(e) => panic!("Parse error for '{}': {:?}", $input, e),
-            };
-
-            // Check value
-            match parsed_script.value_of(ctx.clone()).await {
-                Ok(value) => {
-                    assert_eq!(value, $expected_value, "Evaluation failed for '{}'", $input)
-                }
-                Err(e) => panic!("Eval error for '{}': {:?}", $input, e),
-            };
-
-            // Check type
-            match parsed_script.type_of(ctx).await {
-                Ok(value_type) => assert_eq!(
-                    value_type, $expected_type,
-                    "Type check failed for '{}'",
-                    $input
-                ),
-                Err(e) => panic!("Type check error for '{}': {:?}", $input, e),
-            };
-        }
-    }};
+async fn eval_in(src: &str, env: &Env, globals: &[Value]) -> StdResult<Value, String> {
+    let prog = compile(src, env).map_err(|e| e.to_string())?;
+    prog.eval(globals).await.map_err(|e| e.to_string())
 }
 
-async fn type_test(input: &str, output: Type) {
-    let ctx = ScriptContext::default_ref(); // Use helper for ScriptContextRef
-    let parsed_value =
-        parse(input).unwrap_or_else(|e| panic!("Parse error for '{}': {:?}", input, e));
-    let value_type = parsed_value.type_of(ctx).await.unwrap();
-    assert_eq!(value_type, output);
+async fn ok(src: &str) -> Value {
+    eval(src)
+        .await
+        .unwrap_or_else(|e| panic!("`{src}` failed: {e}"))
 }
 
-// Helper for creating default ScriptContextRef, as Default::default() gives ScriptContext
-// This might need to be part of ScriptContext impl if not already.
-// For now, local helper for tests.
-impl ScriptContext {
-    fn default_ref() -> ScriptContextRef {
-        Arc::new(Default::default())
+async fn err(src: &str, want: &str) {
+    match eval(src).await {
+        Ok(v) => panic!("`{src}`: expected error containing {want:?}, got {v:?}"),
+        Err(e) => assert!(
+            e.contains(want),
+            "`{src}`: error {e:?} does not contain {want:?}"
+        ),
     }
 }
 
-// Helper function to create a script context and register a native object.
-fn create_context_with_native_object<T: NativeObject + 'static>(
-    name: &str,
-    object: T,
-) -> ScriptContextRef {
-    let mut ctx_instance = ScriptContext::new(Some(ScriptContext::default_ref()));
-    ctx_instance.set(name.into(), object.into());
-    Arc::new(ctx_instance)
+fn ty(src: &str) -> Type {
+    compile(src, &Env::new())
+        .unwrap_or_else(|e| panic!("`{src}` failed to compile: {e}"))
+        .output_type()
+        .clone()
 }
 
-// Helper function to create a script context and register a variable.
-fn create_context_with_variable(name: &str, value: Value) -> ScriptContextRef {
-    let mut ctx_instance = ScriptContext::new(Some(ScriptContext::default_ref()));
-    ctx_instance.set(name.into(), value);
-    Arc::new(ctx_instance)
+fn compile_err(src: &str) -> CompileError {
+    match compile(src, &Env::new()) {
+        Ok(p) => panic!(
+            "`{src}`: expected a compile error, got {:?}",
+            p.output_type()
+        ),
+        Err(e) => e,
+    }
 }
 
-#[tokio::test]
-async fn one_plus_one() {
-    assert_eval_and_type!("1+1", Value::Integer(2), Type::Integer).await;
+fn arr(v: Vec<Value>) -> Value {
+    Value::array(v)
 }
 
-#[tokio::test]
-async fn to_string() {
-    assert_eval_and_type!(
-        "to_string(100*2)",
-        Value::String("200".to_string()),
-        Type::String
+/// Runs `f` on a thread with a 2 MiB stack (the tokio worker default).
+fn on_small_stack<F: FnOnce() + Send + 'static>(f: F) {
+    thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+// ---- host objects used by the tests ----
+
+#[derive(Debug)]
+struct Addr {
+    host: &'static str,
+    port: i64,
+}
+
+#[async_trait]
+impl HostObject for Addr {
+    async fn get(&self, name: &str) -> Result<Value> {
+        Ok(match name {
+            "host" => self.host.into(),
+            "port" => self.port.into(),
+            _ => bail!("no such field: {name}"),
+        })
+    }
+    async fn value(&self) -> Result<Value> {
+        Ok(format!("{}:{}", self.host, self.port).into())
+    }
+}
+
+#[derive(Debug)]
+struct Request {
+    listener: &'static str,
+    target: Value,
+    gets: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl HostObject for Request {
+    async fn get(&self, name: &str) -> Result<Value> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        Ok(match name {
+            "listener" => self.listener.into(),
+            "target" => self.target.clone(),
+            _ => bail!("no such field: {name}"),
+        })
+    }
+}
+
+struct StartsWith;
+
+#[async_trait]
+impl HostFunction for StartsWith {
+    async fn call(&self, args: Vec<Value>) -> Result<Value> {
+        let s = args[0].as_str()?;
+        let p = args[1].as_str()?;
+        Ok(s.starts_with(p).into())
+    }
+}
+
+fn addr_type() -> Type {
+    Type::object(
+        ObjectType::new("address")
+            .with_field("host", Type::String)
+            .with_field("port", Type::Integer)
+            .with_value(Type::String),
     )
-    .await;
 }
 
-#[test]
-fn unresovled_ids() {
-    let value = parse("let a=1;b=2 in a+b").unwrap();
-    let mut unresovled_ids = HashSet::new();
-    value.unresovled_ids(&mut unresovled_ids);
-    assert!(
-        unresovled_ids.is_empty(),
-        "Test 1 failed: expected empty, got {:?}",
-        unresovled_ids
-    );
+fn request_env() -> Env {
+    let request = ObjectType::new("request")
+        .with_field("listener", Type::String)
+        .with_field("target", addr_type());
+    Env::new()
+        .with_global("request", Type::object(request))
+        .with_function(
+            "has_prefix",
+            vec![Type::String, Type::String],
+            Type::Boolean,
+            StartsWith,
+        )
+}
 
-    let value = parse("let a=1;b=a+1 in a+b+c").unwrap();
-    let mut unresovled_ids = HashSet::new();
-    value.unresovled_ids(&mut unresovled_ids);
+fn request(gets: &Arc<AtomicUsize>) -> Value {
+    Value::object(Request {
+        listener: "http",
+        target: Value::object(Addr {
+            host: "example.com",
+            port: 443,
+        }),
+        gets: gets.clone(),
+    })
+}
+
+// ---- stdlib and operator rows ----
+
+enum Want {
+    /// Evaluates to the value of this source.
+    V(&'static str),
+    /// Fails (at compile or evaluation time) with this substring.
+    E(&'static str),
+}
+
+/// Helpers used by the rows below.
+const PRELUDE: &str = "let add_one(x) = x + 1; to_str(x) = to_string(x); sum(a, b) = a + b; \
+     is_even(x) = x % 2 == 0; always(x) = true; never_(x) = false in ";
+
+#[rustfmt::skip]
+const ROWS: &[(&str, &str, Want)] = &[
+    (r#"plus"#, r#"1234 + 4"#, V(r#"1238"#)),
+    (r#"minus"#, r#"1234 - 4"#, V(r#"1230"#)),
+    (r#"mul"#, r#"1234 * 4"#, V(r#"4936"#)),
+    (r#"div"#, r#"1234 / 4"#, V(r#"308"#)),
+    (r#"imod"#, r#"1234 % 4"#, V(r#"2"#)),
+    (r#"band"#, r#"1234 & 4"#, V(r#"0"#)),
+    (r#"bor"#, r#"1234 | 4"#, V(r#"1238"#)),
+    (r#"bxor"#, r#"1234 ^ 4"#, V(r#"1238"#)),
+    (r#"shl"#, r#"1234 << 4"#, V(r#"19744"#)),
+    (r#"shr"#, r#"1234 >> 4"#, V(r#"77"#)),
+    (r#"and"#, r#"true && false"#, V(r#"false"#)),
+    (r#"or"#, r#"true || false"#, V(r#"true"#)),
+    (r#"xor"#, r#"true ^^ false"#, V(r#"true"#)),
+    (r#"greater"#, r#"1234 > 4567"#, V(r#"false"#)),
+    (r#"lesser"#, r#"1234 < 4567"#, V(r#"true"#)),
+    (r#"greater_or_equal"#, r#"1234 >= 4567"#, V(r#"false"#)),
+    (r#"lesser_or_equal"#, r#"1234 <= 4567"#, V(r#"true"#)),
+    (r#"equal"#, r#"1234 == 4567"#, V(r#"false"#)),
+    (r#"not_equal"#, r#"1234 != 4567"#, V(r#"true"#)),
+    (r#"shru"#, r#"1234 >>> 45"#, V(r#"0"#)),
+    (r#"negative_max"#, r#"-9223372036854775807"#, V(r#"(0 - 9223372036854775807)"#)),
+    (r#"not"#, r#"!false"#, V(r#"true"#)),
+    (r#"bit_not"#, r#"~(~1234)"#, V(r#"1234"#)),
+    (r#"negative"#, r#"-1234"#, V(r#"(-1234)"#)),
+    (r#"shru_negative_shift"#, r#"10 >>> (-1)"#, E(r#"Shift amount for ShiftRightUnsigned must be between 0 and 63"#)),
+    (r#"shru_large_shift"#, r#"10 >>> 64"#, E(r#"Shift amount for ShiftRightUnsigned must be between 0 and 63"#)),
+    (r#"greater_int_string"#, r#"1 > "hello""#, E(r#"Comparison not implemented for these types"#)),
+    (r#"greater_string_int"#, r#""hello" > 1"#, E(r#"Comparison not implemented for these types"#)),
+    (r#"greater_bool_int"#, r#"true > 1"#, E(r#"Comparison not implemented for these types"#)),
+    (r#"lesser_int_string"#, r#"1 < "hello""#, E(r#"Comparison not implemented for these types"#)),
+    (r#"goe_int_string"#, r#"1 >= "hello""#, E(r#"Comparison not implemented for these types"#)),
+    (r#"loe_int_string"#, r#"1 <= "hello""#, E(r#"Comparison not implemented for these types"#)),
+    (r#"like"#, r#"like("abc", "a")"#, V(r#"true"#)),
+    (r#"not_like"#, r#"not_like("abc", "a")"#, V(r#"false"#)),
+    (r#"is_member_of"#, r#"1 _: [1]"#, V(r#"true"#)),
+    (r#"to_string"#, r#"to_string(false)"#, V(r#""false""#)),
+    (r#"to_integer"#, r#"to_integer("1234")"#, V(r#"1234"#)),
+    (r#"split"#, r#"split("1,2", ",")"#, V(r#"["1", "2"]"#)),
+    (r#"string_concat"#, r#"strcat(["1", "2"])"#, V(r#""12""#)),
+    (r#"index_with_non_integer"#, r#"([1])["a"]"#, E(r#"Index not a integer type"#)),
+    (r#"index_on_non_indexable_script_value"#, r#"("abc")[0]"#, E(r#"Object does not implement Indexable"#)),
+    (r#"access_with_non_string_or_int_key_for_tuple"#, r#"((1,)).true"#, E(r#"Can not access a tuple with"#)),
+    (r#"is_member_of_empty_array"#, r#"1 _: []"#, V(r#"false"#)),
+    (r#"is_member_of_array_different_type"#, r#"1 _: ["a"]"#, E(r#"subject must have on same type with array"#)),
+    (r#"divide_by_zero_stdlib"#, r#"1 / 0"#, E(r#"division by zero"#)),
+    (r#"mod_by_zero_stdlib"#, r#"1 % 0"#, E(r#"division by zero"#)),
+    (r#"like_invalid_regex"#, r#"like("abc", "[")"#, E(r#"invalid regex"#)),
+    (r#"to_integer_non_integer_string"#, r#"to_integer("abc")"#, E(r#"failed to parse integer: abc"#)),
+    (r#"to_integer_float_string"#, r#"to_integer("1.0")"#, E(r#"failed to parse integer: 1.0"#)),
+    (r#"to_integer_empty_string"#, r#"to_integer("")"#, E(r#"failed to parse integer: "#)),
+    (r#"split_by_empty_delimiter"#, r#"split("abc", "")"#, V(r#"["", "a", "b", "c", ""]"#)),
+    (r#"split_empty_string"#, r#"split("", ",")"#, V(r#"[""]"#)),
+    (r#"split_by_delimiter_not_present"#, r#"split("abc", "d")"#, V(r#"["abc"]"#)),
+    (r#"strcat_empty_array"#, r#"strcat([])"#, V(r#""""#)),
+    (r#"strcat_array_one_string"#, r#"strcat(["a"])"#, V(r#""a""#)),
+    (r#"strcat_array_with_empty_strings"#, r#"strcat(["a", "", "b"])"#, V(r#""ab""#)),
+    (r#"strcat_array_non_string"#, r#"strcat([1])"#, E(r#"type mismatch"#)),
+    (r#"and_op_true_true"#, r#"true && true"#, V(r#"true"#)),
+    (r#"or_op_false_false"#, r#"false || false"#, V(r#"false"#)),
+    (r#"equal_different_types"#, r#"1 == "1""#, V(r#"false"#)),
+    (r#"not_equal_different_types"#, r#"1 != "1""#, V(r#"true"#)),
+    (r#"map_empty_array"#, r#"map([], add_one)"#, V(r#"[]"#)),
+    (r#"map_integers_add_one"#, r#"map([1, 2, 3], add_one)"#, V(r#"[2, 3, 4]"#)),
+    (r#"map_integers_to_string"#, r#"map([1, 2], to_str)"#, V(r#"["1", "2"]"#)),
+    (r#"reduce_empty_array"#, r#"reduce([], 10, sum)"#, V(r#"10"#)),
+    (r#"reduce_integers_sum"#, r#"reduce([1, 2, 3], 0, sum)"#, V(r#"6"#)),
+    (r#"reduce_integers_sum_with_initial"#, r#"reduce([1, 2, 3], 10, sum)"#, V(r#"16"#)),
+    (r#"filter_empty_array"#, r#"filter([], is_even)"#, V(r#"[]"#)),
+    (r#"filter_integers_is_even"#, r#"filter([1, 2, 3, 4, 5], is_even)"#, V(r#"[2, 4]"#)),
+    (r#"filter_integers_keep_all"#, r#"filter([1, 2], always)"#, V(r#"[1, 2]"#)),
+    (r#"filter_integers_remove_all"#, r#"filter([1, 2], never_)"#, V(r#"[]"#)),
+    (r#"find_empty_array"#, r#"find([], is_even)"#, V(r#"false"#)),
+    (r#"find_integer_is_even_found"#, r#"find([1, 3, 4, 6], is_even)"#, V(r#"4"#)),
+    (r#"find_integer_is_even_not_found"#, r#"find([1, 3, 5], is_even)"#, V(r#"false"#)),
+    (r#"find_index_empty_array"#, r#"find_index([], is_even)"#, V(r#"(-1)"#)),
+    (r#"find_index_integer_is_even_found"#, r#"find_index([1, 3, 4, 6], is_even)"#, V(r#"2"#)),
+    (r#"find_index_integer_is_even_not_found"#, r#"find_index([1, 3, 5], is_even)"#, V(r#"(-1)"#)),
+    (r#"for_each_empty_array"#, r#"for_each([], add_one)"#, V(r#"true"#)),
+    (r#"for_each_integers"#, r#"for_each([1, 2], add_one)"#, V(r#"true"#)),
+    (r#"index_of_empty_array"#, r#"array_index_of([], 1, 0)"#, V(r#"(-1)"#)),
+    (r#"index_of_found"#, r#"array_index_of([10, 20, 30], 20, 0)"#, V(r#"1"#)),
+    (r#"index_of_not_found"#, r#"array_index_of([10, 20, 30], 40, 0)"#, V(r#"(-1)"#)),
+    (r#"index_of_from_index_positive_found"#, r#"array_index_of([10, 20, 30, 20], 20, 2)"#, V(r#"3"#)),
+    (r#"index_of_from_index_positive_not_found"#, r#"array_index_of([10, 20, 30], 20, 2)"#, V(r#"(-1)"#)),
+    (r#"index_of_from_index_negative_found"#, r#"array_index_of([10, 20, 30], 10, (-3))"#, V(r#"0"#)),
+    (r#"index_of_from_index_negative_found_mid"#, r#"array_index_of([10, 20, 30, 40], 30, (-2))"#, V(r#"2"#)),
+    (r#"index_of_from_index_out_of_bounds_positive"#, r#"array_index_of([10, 20], 10, 5)"#, V(r#"(-1)"#)),
+    (r#"index_of_from_index_out_of_bounds_negative"#, r#"array_index_of([10, 20], 10, (-5))"#, V(r#"0"#)),
+    (r#"includes_empty_array"#, r#"array_includes([], 1, 0)"#, V(r#"false"#)),
+    (r#"includes_found"#, r#"array_includes([10, 20, 30], 20, 0)"#, V(r#"true"#)),
+    (r#"includes_not_found"#, r#"array_includes([10, 20, 30], 40, 0)"#, V(r#"false"#)),
+    (r#"includes_from_index_positive_found"#, r#"array_includes([10, 20, 30, 20], 20, 2)"#, V(r#"true"#)),
+    (r#"includes_from_index_positive_not_found"#, r#"array_includes([10, 20, 30], 20, 2)"#, V(r#"false"#)),
+    (r#"includes_from_index_negative_found"#, r#"array_includes([10, 20, 30], 10, (-3))"#, V(r#"true"#)),
+    (r#"includes_from_index_out_of_bounds_positive"#, r#"array_includes([10, 20], 10, 5)"#, V(r#"false"#)),
+    (r#"includes_from_index_out_of_bounds_negative"#, r#"array_includes([10, 20], 10, (-5))"#, V(r#"true"#)),
+    (r#"join_empty_array"#, r#"join([], ",")"#, V(r#""""#)),
+    (r#"join_single_element"#, r#"join(["a"], ",")"#, V(r#""a""#)),
+    (r#"join_multiple_elements"#, r#"join(["a", "b", "c"], ",")"#, V(r#""a,b,c""#)),
+    (r#"join_with_empty_separator"#, r#"join(["a", "b", "c"], "")"#, V(r#""abc""#)),
+    (r#"slice_empty_array"#, r#"array_slice([], 0, 0)"#, V(r#"[]"#)),
+    (r#"slice_basic"#, r#"array_slice([1, 2, 3, 4], 1, 3)"#, V(r#"[2, 3]"#)),
+    (r#"slice_to_end"#, r#"array_slice([1, 2, 3, 4], 2, 4)"#, V(r#"[3, 4]"#)),
+    (r#"slice_from_beginning"#, r#"array_slice([1, 2, 3, 4], 0, 2)"#, V(r#"[1, 2]"#)),
+    (r#"slice_negative_begin"#, r#"array_slice([1, 2, 3, 4], (-2), 4)"#, V(r#"[3, 4]"#)),
+    (r#"slice_negative_end"#, r#"array_slice([1, 2, 3, 4], 1, (-1))"#, V(r#"[2, 3]"#)),
+    (r#"slice_negative_begin_and_end"#, r#"array_slice([1, 2, 3, 4], (-3), (-1))"#, V(r#"[2, 3]"#)),
+    (r#"slice_begin_out_of_bounds_positive"#, r#"array_slice([1, 2], 5, 6)"#, V(r#"[]"#)),
+    (r#"slice_end_out_of_bounds_positive"#, r#"array_slice([1, 2], 0, 5)"#, V(r#"[1, 2]"#)),
+    (r#"slice_begin_greater_than_end"#, r#"array_slice([1, 2], 1, 0)"#, V(r#"[]"#)),
+    (r#"slice_full_array_clone"#, r#"array_slice([1, 2], 0, 2)"#, V(r#"[1, 2]"#)),
+    (r#"slice_begin_equals_end"#, r#"array_slice([1, 2, 3], 1, 1)"#, V(r#"[]"#)),
+    (r#"string_char_at_basic"#, r#"char_at("hello", 1)"#, V(r#""e""#)),
+    (r#"string_char_at_start"#, r#"char_at("hello", 0)"#, V(r#""h""#)),
+    (r#"string_char_at_end"#, r#"char_at("hello", 4)"#, V(r#""o""#)),
+    (r#"string_char_at_out_of_bounds_positive"#, r#"char_at("hello", 10)"#, V(r#""""#)),
+    (r#"string_char_code_at_basic"#, r#"char_code_at("hello", 1)"#, V(r#"101"#)),
+    (r#"string_char_code_at_start"#, r#"char_code_at("hello", 0)"#, V(r#"104"#)),
+    (r#"string_char_code_at_out_of_bounds_positive"#, r#"char_code_at("hello", 10)"#, V(r#"(-1)"#)),
+    (r#"string_ends_with_true"#, r#"ends_with("hello", "lo", 5)"#, V(r#"true"#)),
+    (r#"string_ends_with_false"#, r#"ends_with("hello", "lo", 4)"#, V(r#"false"#)),
+    (r#"string_ends_with_length_param"#, r#"ends_with("hello", "o", 4)"#, V(r#"false"#)),
+    (r#"string_ends_with_full_match_with_len"#, r#"ends_with("hello", "hell", 4)"#, V(r#"true"#)),
+    (r#"string_ends_with_empty_search"#, r#"ends_with("hello", "", 5)"#, V(r#"true"#)),
+    (r#"string_includes_true"#, r#"includes("hello world", "world", 0)"#, V(r#"true"#)),
+    (r#"string_includes_false"#, r#"includes("hello world", "worldz", 0)"#, V(r#"false"#)),
+    (r#"string_includes_position_true"#, r#"includes("hello world", "world", 5)"#, V(r#"true"#)),
+    (r#"string_includes_position_false"#, r#"includes("hello world", "hello", 5)"#, V(r#"false"#)),
+    (r#"string_starts_with_true"#, r#"starts_with("hello", "he", 0)"#, V(r#"true"#)),
+    (r#"string_starts_with_false"#, r#"starts_with("hello", "hi", 0)"#, V(r#"false"#)),
+    (r#"string_starts_with_position_true"#, r#"starts_with("hello", "ll", 2)"#, V(r#"true"#)),
+    (r#"string_starts_with_position_false"#, r#"starts_with("hello", "he", 2)"#, V(r#"false"#)),
+    (r#"string_starts_with_empty_search"#, r#"starts_with("hello", "", 0)"#, V(r#"true"#)),
+    (r#"string_index_of_found"#, r#"index_of("hello", "ll", 0)"#, V(r#"2"#)),
+    (r#"string_index_of_not_found"#, r#"index_of("hello", "x", 0)"#, V(r#"(-1)"#)),
+    (r#"string_index_of_from_index_found"#, r#"index_of("hello hello", "h", 1)"#, V(r#"6"#)),
+    (r#"string_index_of_empty_search"#, r#"index_of("hello", "", 0)"#, V(r#"0"#)),
+    (r#"string_index_of_empty_search_at_len"#, r#"index_of("hello", "", 5)"#, V(r#"5"#)),
+    (r#"string_match_found"#, r#"match_str("hello", "l+")"#, V(r#"["ll"]"#)),
+    (r#"string_match_not_found"#, r#"match_str("hello", "x+")"#, V(r#"[]"#)),
+    (r#"string_match_optional_group_not_matched"#, r#"match_str("hello", "(\\w+)( \\d+)?")"#, V(r#"["hello", "hello", ""]"#)),
+    (r#"string_match_with_groups"#, r#"match_str("hello 123", "(\\w+) (\\d+)")"#, V(r#"["hello 123", "hello", "123"]"#)),
+    (r#"string_replace_literal"#, r#"replace("hello world", "world", "Rust")"#, V(r#""hello Rust""#)),
+    (r#"string_replace_literal_no_match"#, r#"replace("hello", "x", "y")"#, V(r#""hello""#)),
+    (r#"string_replace_unicode_pattern"#, r#"replace("😊😊", "😊", "X")"#, V(r#""X😊""#)),
+    (r#"string_replace_unicode_pattern_no_match"#, r#"replace("ab", "😊", "X")"#, V(r#""ab""#)),
+    (r#"string_replace_unicode_text"#, r#"replace("hello😊world", "😊", "X")"#, V(r#""helloXworld""#)),
+    (r#"string_replace_empty_pattern"#, r#"replace("abc", "", "X")"#, V(r#""abc""#)),
+    (r#"string_replace_regex_first"#, r#"replace_regex("abab", "b", "c")"#, V(r#""acac""#)),
+    (r#"string_replace_regex_all"#, r#"replace_regex("abab", "b", "c")"#, V(r#""acac""#)),
+    (r#"string_replace_regex_groups_not_supported_yet"#, r#"replace_regex("hello 123", "(\\w+) (\\d+)", "$2 $1")"#, V(r#""123 hello""#)),
+    (r#"string_slice_basic"#, r#"slice("hello", 1, 4)"#, V(r#""ell""#)),
+    (r#"string_slice_negative_begin"#, r#"slice("hello", (-3), 4)"#, V(r#""ll""#)),
+    (r#"string_slice_negative_end"#, r#"slice("hello", 1, (-1))"#, V(r#""ell""#)),
+    (r#"string_slice_begin_greater_than_end"#, r#"slice("hello", 3, 1)"#, V(r#""""#)),
+    (r#"string_slice_full"#, r#"slice("hello", 0, 5)"#, V(r#""hello""#)),
+    (r#"string_substring_basic"#, r#"substring("hello", 1, 4)"#, V(r#""ell""#)),
+    (r#"string_substring_start_greater_than_end"#, r#"substring("hello", 4, 1)"#, V(r#""ell""#)),
+    (r#"string_substring_negative_treated_as_zero"#, r#"substring("hello", (-2), 3)"#, V(r#""hel""#)),
+    (r#"string_substring_index_out_of_bounds"#, r#"substring("hello", 0, 10)"#, V(r#""hello""#)),
+    (r#"string_lower_case"#, r#"lower_case("HeLlO")"#, V(r#""hello""#)),
+    (r#"string_upper_case"#, r#"upper_case("HeLlO")"#, V(r#""HELLO""#)),
+    (r#"string_trim_basic"#, r#"trim("  hello  ")"#, V(r#""hello""#)),
+    (r#"string_trim_no_whitespace"#, r#"trim("hello")"#, V(r#""hello""#)),
+    (r#"string_trim_only_whitespace"#, r#"trim("   ")"#, V(r#""""#)),
+    (r#"map_non_array_arg"#, r#"map(1, add_one)"#, E(r#"argument array type mismatch"#)),
+    (r#"map_non_function_callback"#, r#"map([], 1)"#, E(r#"integer is not callable"#)),
+    (r#"reduce_non_array_arg"#, r#"reduce(1, 0, sum)"#, E(r#"argument array type mismatch"#)),
+    (r#"reduce_non_function_callback"#, r#"reduce([], 0, 1)"#, E(r#"integer is not callable"#)),
+    (r#"filter_non_array_arg"#, r#"filter(1, is_even)"#, E(r#"argument array type mismatch"#)),
+    (r#"filter_non_function_callback"#, r#"filter([], 1)"#, E(r#"integer is not callable"#)),
+    (r#"filter_callback_returns_non_boolean"#, r#"filter([1], add_one)"#, E(r#"filter function must return a boolean"#)),
+    (r#"find_non_array_arg"#, r#"find(1, is_even)"#, E(r#"argument array type mismatch"#)),
+    (r#"find_non_function_callback"#, r#"find([], 1)"#, E(r#"integer is not callable"#)),
+    (r#"find_callback_returns_non_boolean"#, r#"find([1], add_one)"#, E(r#"find function must return a boolean"#)),
+    (r#"find_index_non_array_arg"#, r#"find_index(1, is_even)"#, E(r#"argument array type mismatch"#)),
+    (r#"find_index_non_function_callback"#, r#"find_index([], 1)"#, E(r#"integer is not callable"#)),
+    (r#"find_index_callback_returns_non_boolean"#, r#"find_index([1], add_one)"#, E(r#"find_index function must return a boolean"#)),
+    (r#"for_each_non_array_arg"#, r#"for_each(1, add_one)"#, E(r#"argument array type mismatch"#)),
+    (r#"for_each_non_function_callback"#, r#"for_each([], 1)"#, E(r#"integer is not callable"#)),
+    (r#"index_of_non_array_arg"#, r#"array_index_of(1, 1, 0)"#, E(r#"argument array type mismatch"#)),
+    (r#"index_of_non_integer_from_index"#, r#"array_index_of([], 1, "a")"#, E(r#"argument from_index type mismatch"#)),
+    (r#"includes_non_array_arg"#, r#"array_includes(1, 1, 0)"#, E(r#"argument array type mismatch"#)),
+    (r#"includes_non_integer_from_index"#, r#"array_includes([], 1, "a")"#, E(r#"argument from_index type mismatch"#)),
+    (r#"join_non_array_arg"#, r#"join(1, ",")"#, E(r#"argument array type mismatch"#)),
+    (r#"join_non_string_separator"#, r#"join([], 1)"#, E(r#"argument separator type mismatch"#)),
+    (r#"slice_non_array_arg"#, r#"array_slice(1, 0, 1)"#, E(r#"argument array type mismatch"#)),
+    (r#"slice_non_integer_begin"#, r#"array_slice([], "a", 1)"#, E(r#"argument begin_index type mismatch"#)),
+    (r#"slice_non_integer_end"#, r#"array_slice([], 0, "a")"#, E(r#"argument end_index type mismatch"#)),
+    (r#"string_char_at_non_string"#, r#"char_at(1, 0)"#, E(r#"argument text type mismatch"#)),
+    (r#"string_char_at_non_integer_index"#, r#"char_at("hi", "a")"#, E(r#"argument index type mismatch"#)),
+    (r#"string_char_at_negative_index"#, r#"char_at("hello", (-1))"#, E(r#"Index out of bounds: index cannot be negative"#)),
+    (r#"string_char_code_at_non_string"#, r#"char_code_at(1, 0)"#, E(r#"argument text type mismatch"#)),
+    (r#"string_char_code_at_non_integer_index"#, r#"char_code_at("hi", "a")"#, E(r#"argument index type mismatch"#)),
+    (r#"string_char_code_at_negative_index"#, r#"char_code_at("hello", (-1))"#, E(r#"Index out of bounds: index cannot be negative"#)),
+    (r#"string_match_invalid_regex"#, r#"match_str("hello", "[")"#, E(r#"invalid regex"#)),
+    (r#"string_replace_regex_invalid_regex"#, r#"replace_regex("h", "[", "a")"#, E(r#"invalid regex"#)),
+    (r#"plus_overflow"#, r#"9223372036854775807 + 1"#, E(r#"integer overflow in Plus"#)),
+    (r#"minus_overflow"#, r#"(-9223372036854775807 - 1) - 1"#, E(r#"integer overflow in Minus"#)),
+    (r#"mul_overflow"#, r#"(-9223372036854775807 - 1) * (-1)"#, E(r#"integer overflow in Multiply"#)),
+    (r#"mul_overflow_large"#, r#"9223372036854775807 * 2"#, E(r#"integer overflow in Multiply"#)),
+    (r#"div_overflow"#, r#"(-9223372036854775807 - 1) / (-1)"#, E(r#"integer overflow in Divide"#)),
+    (r#"mod_overflow"#, r#"(-9223372036854775807 - 1) % (-1)"#, E(r#"integer overflow in Mod"#)),
+    (r#"negative_overflow"#, r#"-(-9223372036854775807 - 1)"#, E(r#"integer overflow in Negative"#)),
+    (r#"shl_by_64"#, r#"1 << 64"#, E(r#"Shift amount for ShiftLeft must be between 0 and 63"#)),
+    (r#"shl_by_negative"#, r#"1 << (-1)"#, E(r#"Shift amount for ShiftLeft must be between 0 and 63"#)),
+    (r#"shr_by_64"#, r#"1 >> 64"#, E(r#"Shift amount for ShiftRight must be between 0 and 63"#)),
+    (r#"shr_by_negative"#, r#"1 >> (-1)"#, E(r#"Shift amount for ShiftRight must be between 0 and 63"#)),
+    (r#"plus_at_max"#, r#"9223372036854775806 + 1"#, V(r#"9223372036854775807"#)),
+    (r#"minus_at_min"#, r#"(-9223372036854775807) - 1"#, V(r#"(-9223372036854775807 - 1)"#)),
+    (r#"div_min_by_one"#, r#"(-9223372036854775807 - 1) / 1"#, V(r#"(-9223372036854775807 - 1)"#)),
+    (r#"mod_negative"#, r#"(-7) % 2"#, V(r#"(-1)"#)),
+    (r#"shl_by_63"#, r#"1 << 63"#, V(r#"(-9223372036854775807 - 1)"#)),
+    (r#"shr_by_63"#, r#"(-9223372036854775807 - 1) >> 63"#, V(r#"(-1)"#)),
+    (r#"equal_arrays"#, r#"[1, 2] == [1, 2]"#, V(r#"true"#)),
+    (r#"equal_arrays_differ"#, r#"[1, 2] == [2, 1]"#, V(r#"false"#)),
+    (r#"equal_arrays_len"#, r#"[1] == [1, 2]"#, V(r#"false"#)),
+    (r#"equal_empty_arrays"#, r#"[] == []"#, V(r#"true"#)),
+    (r#"not_equal_arrays"#, r#"[1, 2] != [1, 2]"#, V(r#"false"#)),
+    (r#"not_equal_arrays_differ"#, r#"[1] != [2]"#, V(r#"true"#)),
+    (r#"equal_tuples"#, r#"(1, "a") == (1, "a")"#, V(r#"true"#)),
+    (r#"equal_tuples_differ"#, r#"(1, "a") == (1, "b")"#, V(r#"false"#)),
+    (r#"equal_tuple_mixed_types"#, r#"(1,) == ("1",)"#, V(r#"false"#)),
+    (r#"equal_array_vs_tuple"#, r#"[1] == (1,)"#, V(r#"false"#)),
+    (r#"equal_array_vs_int"#, r#"[1] == 1"#, V(r#"false"#)),
+    (r#"equal_nested"#, r#"[(1, [true])] == [(1, [true])]"#, V(r#"true"#)),
+    (r#"equal_nested_differ"#, r#"[(1, [true])] == [(1, [false])]"#, V(r#"false"#)),
+    (r#"equal_unevaluated_elements"#, r#"[(1 + 1)] == [2]"#, V(r#"true"#)),
+    (r#"equal_nested_unevaluated_elements"#, r#"([(2 * 3)],) == ([6],)"#, V(r#"true"#)),
+    (r#"is_member_of_array_of_arrays"#, r#"[1, 2] _: [[0], [1, 2]]"#, V(r#"true"#)),
+    (r#"is_member_of_array_of_arrays_missing"#, r#"[2, 1] _: [[1, 2]]"#, V(r#"false"#)),
+    (r#"is_member_of_unevaluated"#, r#"[2] _: [[(1 + 1)]]"#, V(r#"true"#)),
+    (r#"is_member_of_tuples"#, r#"(1, "a") _: [(1, "a"), (2, "b")]"#, V(r#"true"#)),
+    (r#"index_of_unevaluated_array"#, r#"array_index_of([[0], [(1 + 1)]], [2], 0)"#, V(r#"1"#)),
+    (r#"includes_unevaluated_array"#, r#"array_includes([[(1 + 1)]], [2], 0)"#, V(r#"true"#)),
+];
+
+#[tokio::test]
+async fn stdlib_rows() {
+    let mut failures = Vec::new();
+    for (name, src, want) in ROWS {
+        let src = format!("{PRELUDE}{src}");
+        let got = eval(&src).await;
+        match (want, got) {
+            (V(w), Ok(v)) => {
+                let w = eval(&format!("{PRELUDE}{w}")).await;
+                if w.as_ref() != Ok(&v) {
+                    failures.push(format!("{name}: got {v:?}, want {w:?}"));
+                }
+            }
+            (V(w), Err(e)) => failures.push(format!("{name}: error {e:?}, want value of {w}")),
+            (E(w), Ok(v)) => failures.push(format!("{name}: got {v:?}, want error {w:?}")),
+            (E(w), Err(e)) => {
+                if !e.contains(w) {
+                    failures.push(format!("{name}: error {e:?} does not contain {w:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ---- basics ----
+
+#[tokio::test]
+async fn basics() {
+    assert_eq!(ok("1+1").await, 2.into());
+    assert_eq!(ty("1+1"), Type::Integer);
+    assert_eq!(ok("to_string(100*2)").await, "200".into());
+    assert_eq!(ty("to_string(100*2)"), Type::String);
+    assert_eq!(ok("[1,2,3][1]").await, 2.into());
+    assert_eq!(ok("[1,2,3][-1]").await, 3.into());
+    assert_eq!(ok("(1,\"a\").1").await, "a".into());
+    assert_eq!(ok("let a = 1; b = a + 1 in b * 10").await, 20.into());
+    assert_eq!(ok("`a${to_string(1+1)}b${\"c\"}`").await, "a2bc".into());
     assert_eq!(
-        unresovled_ids.len(),
-        2,
-        "Test 2 failed: Expected 2 unresolved IDs, got {:?} with count {}",
-        unresovled_ids,
-        unresovled_ids.len()
+        ty("(1, \"a\")"),
+        Type::tuple_of(vec![Type::Integer, Type::String])
     );
-    assert!(
-        unresovled_ids.contains(&Value::Identifier("a".into())),
-        "Test 2 failed: expected 'a' to be unresolved"
-    );
-    assert!(
-        unresovled_ids.contains(&Value::Identifier("c".into())),
-        "Test 2 failed: expected 'c' to be unresolved"
-    );
+    assert_eq!(ty("[[1]]"), Type::array_of(Type::array_of(Type::Integer)));
+    assert_eq!(ok("if 1 > 2 then \"a\" else \"b\"").await, "b".into());
+    err("[1][5]", "index out of bounds").await;
+    err("1 / 0", "division by zero").await;
 }
 
 #[tokio::test]
-async fn arrays() {
-    type_test("[1,2,3]", Type::array_of(Type::Integer)).await;
-    eval_test!(
-        "[if 1>2||1==1 then 1*1 else 99,2*2,3*3,to_integer(\"4\")][0]",
+async fn functions_and_closures() {
+    assert_eq!(ok("let f(x) = x * 2 in f(21)").await, 42.into());
+    assert_eq!(
+        ok("let even(n) = if n == 0 then true else odd(n - 1); \
+            odd(n) = if n == 0 then false else even(n - 1) in even(10)")
+        .await,
+        true.into()
+    );
+    // Closures capture their defining scope (BEA-19).
+    assert_eq!(
+        ok("let adder(n) = (let add(x) = x + n in add) in adder(1)(41)").await,
+        42.into()
+    );
+    assert_eq!(
+        ok("let mk(n) = (let f(x) = x + n in f); fs = map([1, 2, 3], mk) in map(fs, (let g(f) = f(10) in g))")
+            .await,
+        arr(vec![11.into(), 12.into(), 13.into()])
+    );
+    // Lexical, not dynamic, scoping.
+    assert_eq!(
+        ok("let n = 1; f(x) = x + n in (let n = 100 in f(0))").await,
         1.into()
-    )
-}
-
-#[tokio::test]
-async fn array_type() {
-    let input = "[1,\"true\",false]";
-    let ctx = ScriptContext::default_ref();
-    let parsed_value = parse(input).unwrap();
-    let value_type_result = parsed_value.type_of(ctx).await;
-    assert!(value_type_result.is_err());
-}
-
-#[tokio::test]
-async fn ctx_chain() {
-    let ctx_arc = create_context_with_variable("a", 1.into());
-    let value = parse("a+1").unwrap().value_of(ctx_arc).await.unwrap();
-    assert_eq!(value, 2.into());
-}
-
-#[tokio::test]
-async fn scope() {
-    assert_eval_and_type!("let a=1;b=2 in a+b", Value::Integer(3), Type::Integer).await;
-}
-
-#[tokio::test]
-async fn access_tuple() {
-    assert_eval_and_type!(
-        "(1,\"2\",false).1",
-        Value::String("2".to_string()),
-        Type::String
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn strcat() {
-    assert_eval_and_type!(
-        r#" strcat(["1","2",to_string(3)]) "#,
-        Value::String("123".to_string()),
-        Type::String
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn template() {
-    assert_eval_and_type!(
-        r#" `x=
-${to_string(1+2)}` "#,
-        Value::String("x=\n3".to_string()),
-        Type::String
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn native_objects() {
-    let ctx_arc = create_context_with_native_object("a", ("xx".to_owned(), 1));
-    let value = parse("a.length+1+a.x")
-        .unwrap()
-        .value_of(ctx_arc.clone())
-        .await
-        .unwrap();
-    assert_eq!(value, 4.into());
-    let value = parse("a[a.x] > 200 ? a : \"yy\"")
-        .unwrap()
-        .value_of(ctx_arc)
-        .await
-        .unwrap();
-    assert_eq!(value, "yy".into());
-}
-
-#[tokio::test]
-async fn eval_simple_function_call() {
-    assert_eval_and_type!("let f(a) = a + 1 in f(5)", Value::Integer(6), Type::Integer).await;
-}
-
-#[tokio::test]
-async fn eval_function_multiple_args() {
-    assert_eval_and_type!(
-        "let add(x, y) = x + y in add(3, 4)",
-        Value::Integer(7),
-        Type::Integer
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn eval_function_no_args() {
-    assert_eval_and_type!(
-        "let get_num() = 42 in get_num()",
-        Value::Integer(42),
-        Type::Integer
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn eval_closure_lexical_scoping() {
-    assert_eval_and_type!(
-        "let x = 10; f(a) = a + x in f(5)",
-        Value::Integer(15),
-        Type::Integer
-    )
-    .await;
-    assert_eval_and_type!(
-        "let x = 10; f() = x * 2 in f()",
-        Value::Integer(20),
-        Type::Integer
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn eval_closure_arg_shadows_outer_scope() {
-    assert_eval_and_type!(
-        "let x = 10; f(x) = x + 1 in f(5)",
-        Value::Integer(6),
-        Type::Integer
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn eval_closure_inner_let_shadows_outer_scope() {
-    assert_eval_and_type!(
-        "let x = 10; f() = (let x = 5 in x + 1) in f()",
-        Value::Integer(6),
-        Type::Integer
-    )
-    .await;
-    assert_eval_and_type!(
-        "let x = 10; f() = (let y = 5 in x + y) in f()",
-        Value::Integer(15),
-        Type::Integer
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn eval_recursive_function_factorial() {
-    assert_eval_and_type!(
-        "let fac(n) = if n == 0 then 1 else n * fac(n - 1) in fac(3)",
-        Value::Integer(6),
-        Type::Integer
-    )
-    .await;
-    assert_eval_and_type!(
-        "let fac(n) = if n == 0 then 1 else n * fac(n - 1) in fac(0)",
-        Value::Integer(1),
-        Type::Integer
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn eval_mutually_recursive_functions() {
-    // Type of the `in` expression for `is_even(4)` is Boolean.
-    // The type_test was Type::Integer, which seems incorrect for the expression result.
-    // Assuming Type::Boolean is the correct expected type for the `in` expression's result.
-    let script_even = "let is_even(n) = if n == 0 then true else is_odd(n - 1); is_odd(n) = if n == 0 then false else is_even(n - 1) in is_even(4)";
-    assert_eval_and_type!(script_even, Value::Boolean(true), Type::Boolean).await;
-
-    // Similarly for `is_odd(3)`
-    let script_odd = "let is_even(n) = if n == 0 then true else is_odd(n - 1); is_odd(n) = if n == 0 then false else is_even(n - 1) in is_odd(3)";
-    assert_eval_and_type!(script_odd, Value::Boolean(true), Type::Boolean).await;
-}
-
-#[tokio::test]
-async fn eval_function_uses_another_in_same_block() {
-    assert_eval_and_type!(
-        "let g() = 10; f(a) = a + g() in f(5)",
-        Value::Integer(15),
-        Type::Integer
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn test_call_non_existent_function() {
-    eval_error_test!("non_existent_func()", "\"non_existent_func\" is undefined");
-}
-
-#[tokio::test]
-async fn test_call_non_callable_value() {
-    eval_error_test!("let x = 10 in x()", "is not a callable function type");
-}
-
-#[tokio::test]
-async fn test_incorrect_arg_count_udf() {
-    eval_error_test!("let f(a) = a in f(1,2)", "expected 1 arguments, got 2");
-}
-
-#[tokio::test]
-async fn test_type_mismatch_binary_op() {
-    eval_error_test!("1 + \"hello\"", "type mismatch");
-}
-
-#[tokio::test]
-async fn test_index_out_of_bounds_array() {
-    eval_error_test!("[1,2][2]", "index out of bounds: 2");
-    eval_error_test!("[1,2][-3]", "index out of bounds");
-}
-
-#[tokio::test]
-async fn test_index_out_of_bounds_tuple() {
-    eval_error_test!("(1,2).2", "index out of bounds: 2");
-    eval_error_test!("(1,2).-3", "index out of bounds");
-}
-
-#[tokio::test]
-async fn test_access_non_existent_property_native() {
-    let ctx_arc = create_context_with_native_object("no_simple", TestNativeSimple);
-    let parsed = parse("no_simple.invalid_prop").unwrap();
-    let res = parsed.value_of(ctx_arc).await;
-    assert!(res.is_err());
-    assert!(
-        res.err()
-            .unwrap()
-            .to_string()
-            .contains("no such property: invalid_prop")
     );
-}
-
-#[tokio::test]
-async fn test_division_by_zero() {
-    eval_error_test!("1 / 0", "division by zero");
-}
-
-#[tokio::test]
-async fn test_modulo_by_zero() {
-    eval_error_test!("1 % 0", "division by zero");
-}
-
-#[tokio::test]
-async fn test_variable_shadowing_and_unshadowing() {
-    eval_test!("let x = 1 in (let x = 2 in x) + x", Value::Integer(3));
-    eval_test!(
-        "let x = 1 in let y = (let x = 2 in x) + x in y",
-        Value::Integer(3)
+    // Array literals inside functions (BEA-22).
+    assert_eq!(
+        ok("let f(x) = [x, x + 1] in f(1)").await,
+        arr(vec![1.into(), 2.into()])
     );
+    // Builtins and user functions are values.
+    assert_eq!(ok("let f = to_string in f(1)").await, "1".into());
 }
 
 #[tokio::test]
-async fn test_variable_redefinition_in_let_block() {
-    eval_test!("let a = 1; a = 2 in a", Value::Integer(2));
+async fn call_errors() {
+    let e = compile_err("let a = 1 in a(1)");
+    assert!(e.message().contains("integer is not callable"), "{e}");
+    let e = compile_err("let f(x) = x in f(1, 2)");
+    assert!(e.message().contains("expected 1 arguments, got 2"), "{e}");
+    let e = compile_err("to_string(1, 2)");
+    assert!(e.message().contains("too many arguments"), "{e}");
+    let e = compile_err("split(\"a\")");
+    assert!(e.message().contains("missing argument"), "{e}");
+    // Also through a function-typed parameter.
+    err(
+        "let f(x) = x; g(h) = h(1, 2) in g(f)",
+        "expected 1 arguments, got 2",
+    )
+    .await;
 }
 
 #[tokio::test]
-async fn test_native_object_failing_get() {
-    let ctx_arc = create_context_with_native_object("native_fail_get", TestNativeFailingAccess);
-    let parsed = parse("native_fail_get.prop_that_fails").unwrap();
-    let res = parsed.value_of(ctx_arc).await;
-    assert!(res.is_err());
-    assert!(
-        res.err()
-            .unwrap()
-            .to_string()
-            .contains("native error on get for prop_that_fails")
+async fn shadowing() {
+    assert_eq!(ok("let a = 1 in let a = 2 in a").await, 2.into());
+    assert_eq!(ok("let a = 1; a = 2 in a").await, 2.into());
+    assert_eq!(
+        ok("let to_string(x) = x + 1 in to_string(1)").await,
+        2.into()
     );
+    assert_eq!(ok("let f(a) = a in let a = 5 in f(1)").await, 1.into());
 }
 
 #[tokio::test]
-async fn test_native_object_failing_call() {
-    let ctx_arc = create_context_with_native_object("native_fail_call", TestNativeFailingCall);
-    let parsed = parse("native_fail_call()").unwrap();
-    let res = parsed.value_of(ctx_arc).await;
-    assert!(res.is_err());
-    assert!(
-        res.err()
-            .unwrap()
-            .to_string()
-            .contains("native error on call")
-    );
+async fn to_string_formatting() {
+    assert_eq!(ok("to_string(\"a\")").await, "\"a\"".into());
+    assert_eq!(ok("to_string(true)").await, "true".into());
+    assert_eq!(ok("to_string([1, 2])").await, "[1,2]".into());
+    assert_eq!(ok("to_string((1, \"a\"))").await, "(1,\"a\")".into());
+    assert_eq!(ok("to_string([\"a\"])").await, "[\"a\"]".into());
 }
 
 #[tokio::test]
-async fn test_to_string_empty_array() {
-    eval_test!("to_string([])", Value::String("[]".to_string()));
-}
-
-#[tokio::test]
-async fn test_to_string_mixed_array() {
-    eval_test!("to_string([1, 2])", Value::String("[1,2]".to_string()));
-    eval_test!(
-        "to_string([\"a\", \"b\"])",
-        Value::String("[\"a\",\"b\"]".to_string())
-    );
-}
-
-#[tokio::test]
-async fn test_to_string_empty_tuple() {
-    eval_test!("to_string(())", Value::String("()".to_string()));
-}
-
-#[tokio::test]
-async fn test_to_string_mixed_tuple() {
-    eval_test!(
-        "to_string((1, \"a\"))",
-        Value::String("(1,\"a\")".to_string())
-    );
-}
-
-#[tokio::test]
-async fn test_to_string_complex_expression_result() {
-    eval_test!("to_string(let x=1 in x+1)", Value::String("2".to_string()));
-    eval_test!(
-        "to_string(if true then \"hello\" else \"world\")",
-        Value::String("\"hello\"".to_string())
-    );
-}
-
-#[tokio::test]
-async fn integer_overflow_is_error() {
-    eval_error_test!("9223372036854775807 + 1", "integer overflow in Plus");
-    eval_error_test!(
-        "(0 - 9223372036854775807 - 1) - 1",
-        "integer overflow in Minus"
-    );
-    eval_error_test!(
-        "(0 - 9223372036854775807 - 1) * (0 - 1)",
-        "integer overflow in Multiply"
-    );
-    eval_error_test!(
+async fn integer_overflow_is_an_error() {
+    err("9223372036854775807 + 1", "integer overflow in Plus").await;
+    err("(0 - 9223372036854775807) - 2", "integer overflow in Minus").await;
+    err("9223372036854775807 * 2", "integer overflow in Multiply").await;
+    err(
         "(0 - 9223372036854775807 - 1) / (0 - 1)",
-        "integer overflow in Divide"
-    );
-    eval_error_test!(
+        "integer overflow in Divide",
+    )
+    .await;
+    err(
         "(0 - 9223372036854775807 - 1) % (0 - 1)",
-        "integer overflow in Mod"
-    );
-    eval_error_test!(
-        "-(0 - 9223372036854775807 - 1)",
-        "integer overflow in Negative"
-    );
-    eval_error_test!("1 << 64", "Shift amount for ShiftLeft");
-    eval_error_test!("1 << (0 - 1)", "Shift amount for ShiftLeft");
-    eval_error_test!("1 >> 64", "Shift amount for ShiftRight");
-    eval_error_test!(
-        "to_integer(\"9223372036854775807\") + 1",
-        "integer overflow in Plus"
-    );
+        "integer overflow in Mod",
+    )
+    .await;
+    err("-(0 - 9223372036854775807 - 1)", "overflow").await;
+    err("1 << 64", "Shift amount").await;
 }
 
 #[tokio::test]
 async fn structural_equality() {
-    eval_test!("[1,2] == [1,2]", Value::Boolean(true));
-    eval_test!("[1,2] != [1,2]", Value::Boolean(false));
-    eval_test!("[1,2] == [2,1]", Value::Boolean(false));
-    eval_test!("(1,2) == (1,2)", Value::Boolean(true));
-    eval_test!("(1,\"a\") != (1,\"b\")", Value::Boolean(true));
-    eval_test!("[1+1] == [2]", Value::Boolean(true));
-    eval_test!("[[1,2],[3]] == [[1,2],[3]]", Value::Boolean(true));
-    eval_test!("[(1,[2])] == [(1,[1+1])]", Value::Boolean(true));
-    eval_test!("[(1,[2])] == [(1,[3])]", Value::Boolean(false));
-    eval_test!("1 == \"a\"", Value::Boolean(false));
-    eval_test!("[1,2] _: [[0],[1,2]]", Value::Boolean(true));
-    eval_test!("[1+1] _: [[2]]", Value::Boolean(true));
-    eval_test!("(1,2) _: [(3,4),(1,2)]", Value::Boolean(true));
-    eval_test!("[3] _: [[1],[2]]", Value::Boolean(false));
-}
-
-async fn eval_both(input: &str) -> (Result<Value>, Result<Type>) {
-    let parsed = parse(input).unwrap_or_else(|e| panic!("Parse error for '{}': {:?}", input, e));
-    let value = parsed.real_value_of(ScriptContext::default_ref()).await;
-    let ty = parsed.real_type_of(ScriptContext::default_ref()).await;
-    (value, ty)
-}
-
-fn assert_err_contains<T: Debug>(input: &str, r: Result<T>, needle: &str) {
-    match r {
-        Ok(v) => panic!("expected error for '{}', got Ok({:?})", input, v),
-        Err(e) => assert!(
-            e.to_string().contains(needle),
-            "error for '{}' was '{}', expected to contain '{}'",
-            input,
-            e,
-            needle
-        ),
-    }
+    assert_eq!(ok("[1, 2] == [1, 2]").await, true.into());
+    assert_eq!(ok("[1, 2] == [2, 1]").await, false.into());
+    assert_eq!(ok("(1, \"a\") == (1, \"a\")").await, true.into());
+    assert_eq!(ok("[[1], [2]] != [[1], [3]]").await, true.into());
+    assert_eq!(ok("\"a\" _: [\"b\", \"a\"]").await, true.into());
+    // Values of different types are never equal.
+    assert_eq!(ok("1 == \"1\"").await, false.into());
+    let e = compile_err("1 < \"1\"");
+    assert!(e.message().contains("Comparison not implemented"), "{e}");
 }
 
 #[tokio::test]
-async fn deep_user_recursion_returns_error() {
-    let input = "let f(n) = if n == 0 then 0 else f(n-1) in f(3000)";
-    let (value, ty) = eval_both(input).await;
-    assert_err_contains(input, value, "recursion limit exceeded");
-    // Calls to user functions are typed as Any without evaluating the body,
-    // so type checking terminates on its own.
-    assert_eq!(ty.unwrap(), Type::Any);
+async fn regexes() {
+    assert_eq!(ok("\"abc\" =~ \"^a\"").await, true.into());
+    assert_eq!(ok("\"abc\" !~ \"^b\"").await, true.into());
+    assert_eq!(
+        ok("replace_regex(\"aaa\", \"a+\", \"b\")").await,
+        "b".into()
+    );
+    let e = compile_err("\"abc\" =~ \"[\"");
+    assert!(e.message().contains("invalid regex"), "{e}");
+    assert_eq!((e.line(), e.column()), (1, 10));
+    // A computed pattern is compiled at run time.
+    err("let p = \"[\" in \"a\" =~ p", "regex").await;
 }
 
 #[tokio::test]
-async fn deep_binding_chain_type_of_returns_error() {
-    let n = MAX_EVAL_DEPTH + 10;
-    let mut input = String::from("let a0 = 1");
-    for i in 1..=n {
-        input.push_str(&format!("; a{} = a{}", i, i - 1));
-    }
-    input.push_str(&format!(" in a{}", n));
-    let (value, ty) = eval_both(&input).await;
-    assert_err_contains(&input, value, "recursion limit exceeded");
-    assert_err_contains(&input, ty, "recursion limit exceeded");
-}
-
-#[tokio::test]
-async fn self_referential_binding_returns_error() {
-    let input = "let a = a in a";
-    let (value, ty) = eval_both(input).await;
-    assert_err_contains(input, value, "cyclic binding: a -> a");
-    assert_err_contains(input, ty, "cyclic binding: a -> a");
-}
-
-#[tokio::test]
-async fn mutually_cyclic_bindings_return_error() {
-    let input = "let a = b; b = a in a";
-    let (value, ty) = eval_both(input).await;
-    assert_err_contains(input, value, "cyclic binding: a -> b -> a");
-    assert_err_contains(input, ty, "cyclic binding: a -> b -> a");
-
-    let input = "let a = b + 1; b = c; c = a in a";
-    let (value, ty) = eval_both(input).await;
-    assert_err_contains(input, value, "cyclic binding: a -> b -> c -> a");
-    assert_err_contains(input, ty, "cyclic binding: a -> b -> c -> a");
-}
-
-#[tokio::test]
-async fn cyclic_binding_through_function_call_returns_error() {
-    let input = "let x = f(1); f(n) = x + n in x";
-    let (value, _ty) = eval_both(input).await;
-    assert_err_contains(input, value, "cyclic binding: x -> x");
-}
-
-#[tokio::test]
-async fn forward_binding_reference_still_works() {
-    assert_eval_and_type!("let a = b; b = 1 in a", Value::Integer(1), Type::Integer).await;
-    assert_eval_and_type!(
-        "let a = b + c; b = c * 2; c = 3 in a",
-        Value::Integer(9),
-        Type::Integer
+async fn regex_cache_is_bounded() {
+    let prog = compile(
+        "let p(i) = `^${to_string(i)}$` in \
+         filter(map([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29], \
+         (let f(i) = to_string(i) =~ p(i) in f)), (let id(b) = b in id))",
+        &Env::new(),
     )
-    .await;
-    // Re-using a binding several times (not cyclic) is fine.
-    assert_eval_and_type!(
-        "let a = 2; b = a * a in b + a",
-        Value::Integer(6),
+    .unwrap();
+    let v = prog.eval(&[]).await.unwrap();
+    assert_eq!(v.as_seq().unwrap().len(), 30);
+    assert_eq!(prog.regex_cache_len(), 16);
+    // Literal patterns never use the cache.
+    let prog = compile(
+        "\"a\" =~ \"a\" && match_str(\"a\", \"a\") == [\"a\"] && replace_regex(\"a\", \"a\", \"b\") == \"b\"",
+        &Env::new(),
+    ).unwrap();
+    prog.eval(&[]).await.unwrap();
+    assert_eq!(prog.regex_cache_len(), 0);
+}
+
+// ---- compile-time checks ----
+
+#[test]
+fn compile_errors_have_positions() {
+    let e = compile_err("1 +\n  foo");
+    assert_eq!(e.to_string(), "CompileError at 2:3: \"foo\" is undefined");
+    assert!(!e.is_syntax_error());
+    let e = compile_err("1 +");
+    assert!(e.is_syntax_error());
+    assert!(e.to_string().starts_with("SyntaxError at 1:"), "{e}");
+    let e = compile_err("a = 1");
+    assert!(
+        e.message().contains("only allowed between `let` and `in`"),
+        "{e}"
+    );
+}
+
+#[test]
+fn cycles_are_compile_errors() {
+    let e = compile_err("let a = b; b = a in a");
+    assert_eq!(e.message(), "cyclic binding: a -> b -> a");
+    let e = compile_err("let a = a + 1 in 1");
+    assert_eq!(e.message(), "cyclic binding: a -> a");
+    let e = compile_err("let x = f(); f() = x in x");
+    assert!(e.message().contains("cyclic binding"), "{e}");
+    // Recursive functions are fine.
+    assert_eq!(
+        ty("let f(n) = if n == 0 then 0 else f(n - 1) in f(3)"),
         Type::Integer
-    )
-    .await;
+    );
 }
 
 #[tokio::test]
-async fn recursive_fib_still_works() {
-    eval_test!(
+async fn let_is_lazy_and_order_independent() {
+    assert_eq!(ok("let a = b; b = 1 in a").await, 1.into());
+    assert_eq!(ok("let x = 1 / 0 in 2").await, 2.into());
+    // Bindings are evaluated once.
+    let prog = compile(
+        "let fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2); x = fib(15) in \
+         x + x + x + x + x + x + x + x + x + x",
+        &Env::new(),
+    )
+    .unwrap();
+    let (once, _) = compile(
         "let fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2) in fib(15)",
-        Value::Integer(610)
+        &Env::new(),
+    )
+    .unwrap()
+    .eval_counting(&[], EvalLimits::default())
+    .await;
+    let _ = once.unwrap();
+    let (v, steps) = prog.eval_counting(&[], EvalLimits::default()).await;
+    assert_eq!(v.unwrap(), 6100.into());
+    let (_, single) = compile(
+        "let fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2) in fib(15)",
+        &Env::new(),
+    )
+    .unwrap()
+    .eval_counting(&[], EvalLimits::default())
+    .await;
+    assert!(steps < single + 100, "memoized: {steps} vs single {single}");
+}
+
+#[test]
+fn static_types() {
+    assert_eq!(ty("split(\"a,b\", \",\")"), Type::array_of(Type::String));
+    assert_eq!(ty("map([1], to_string)"), Type::array_of(Type::String));
+    assert_eq!(
+        ty("reduce([1, 2], 0, (let s(a, b) = a + b in s))"),
+        Type::Integer
+    );
+    assert_eq!(ty("find([true], (let id(b) = b in id))"), Type::Boolean);
+    assert_eq!(ty("find([1], (let e(b) = b == 1 in e))"), Type::Any);
+    assert_eq!(ty("let f(x) = x in f").to_string(), "fn f/1");
+    assert_eq!(ty("to_string").to_string(), "fn to_string");
+    let e = compile_err("if 1 then 2 else 3");
+    assert!(e.message().contains("is not a Boolean"), "{e}");
+    let e = compile_err("if true then 2 else \"a\"");
+    assert!(
+        e.message().contains("Condition return type must be same"),
+        "{e}"
+    );
+    let e = compile_err("[1, \"a\"]");
+    assert!(
+        e.message().contains("array member must have same type"),
+        "{e}"
+    );
+    let e = compile_err("let f(x) = x + 1 in f(\"a\")");
+    assert!(e.message().contains("expected integer, got string"), "{e}");
+}
+
+/// `n` functions, each calling the previous one from inside `d` levels of
+/// nested expressions.
+fn call_chain(n: usize, d: usize) -> String {
+    let mut src = String::from("let f0(x) = x");
+    for i in 1..n {
+        let (open, close) = ("1 - (".repeat(d), ")".repeat(d));
+        src.push_str(&format!("; f{i}(x) = {open}f{}(x){close}", i - 1));
+    }
+    src.push_str(&format!(" in f{}(1)", n - 1));
+    src
+}
+
+#[test]
+fn checker_is_stack_safe() {
+    on_small_stack(|| {
+        for (n, d) in [(64, 0), (64, 7), (30, 16), (10, 50), (3, 250)] {
+            let p = compile(&call_chain(n, d), &Env::new())
+                .unwrap_or_else(|e| panic!("n={n} d={d}: {e}"));
+            assert_eq!(p.output_type(), &Type::Integer);
+        }
+        for (n, d) in [(65, 0), (600, 0), (64, 250)] {
+            let e = compile(&call_chain(n, d), &Env::new()).unwrap_err();
+            assert!(
+                e.message().contains("too complex to type check"),
+                "n={n} d={d}: {e}"
+            );
+        }
+        // Types that grow on each recursive call never reach a fixpoint.
+        for src in [
+            "let f(n, a) = if n == 0 then a else f(n - 1, [a]) in f(600, [])",
+            "let f(n) = if n == 0 then [] else [f(n - 1)] in f(3)",
+        ] {
+            let e = compile(src, &Env::new()).unwrap_err();
+            assert!(
+                e.message().contains("too complex") || e.message().contains("cannot infer"),
+                "{src}: {e}"
+            );
+        }
+    });
+}
+
+// ---- host objects and functions ----
+
+#[tokio::test]
+async fn host_objects() {
+    let env = request_env();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let req = [request(&gets)];
+    let run = |src: &'static str| {
+        let env = env.clone();
+        let req = req.clone();
+        async move { eval_in(src, &env, &req).await }
+    };
+    assert_eq!(run("request.listener").await.unwrap(), "http".into());
+    assert_eq!(run("request.target.port + 1").await.unwrap(), 444.into());
+    // Objects with a value act as that value.
+    assert_eq!(
+        run("request.target == \"example.com:443\"").await.unwrap(),
+        true.into()
+    );
+    assert_eq!(
+        run("request.target =~ \":443$\"").await.unwrap(),
+        true.into()
+    );
+    assert_eq!(
+        run("`to ${request.target}`").await.unwrap(),
+        "to example.com:443".into()
+    );
+    assert_eq!(
+        run("has_prefix(request.target, \"example\")")
+            .await
+            .unwrap(),
+        true.into()
+    );
+    // The output is coerced to the value.
+    assert_eq!(
+        run("request.target").await.unwrap(),
+        "example.com:443".into()
+    );
+    let p = compile("request.target", &env).unwrap();
+    assert_eq!(p.output_type(), &Type::String);
+    let p = compile("[request.target]", &env).unwrap();
+    assert_eq!(p.output_type(), &Type::array_of(Type::String));
+    assert_eq!(
+        p.eval(&req).await.unwrap(),
+        arr(vec!["example.com:443".into()])
+    );
+    // Unknown fields and objects without a value are compile errors.
+    let e = compile("request.nope", &env).unwrap_err();
+    assert!(e.message().contains("has no field `nope`"), "{e}");
+    // An object without a value only equals itself.
+    let e = compile("request == \"x\"", &env).unwrap_err();
+    assert!(e.message().contains("Comparison not implemented"), "{e}");
+    assert_eq!(run("request == request").await.unwrap(), true.into());
+    let e = compile("has_prefix(1, \"a\")", &env).unwrap_err();
+    assert!(
+        e.message()
+            .contains("type mismatch, required: string provided: integer"),
+        "{e}"
+    );
+    // Field reads go to the host each time.
+    gets.store(0, Ordering::Relaxed);
+    run("request.listener == \"http\" && request.listener != \"x\"")
+        .await
+        .unwrap();
+    assert_eq!(gets.load(Ordering::Relaxed), 2);
+    // Wrong number of global values.
+    let p = compile("1", &env).unwrap();
+    let e = p.eval(&[]).await.unwrap_err();
+    assert!(
+        e.to_string().contains("expected 1 global values, got 0"),
+        "{e}"
     );
 }
 
 #[tokio::test]
-async fn recursion_under_limit_works() {
-    // Each level uses two evaluation frames (the call and the `if`).
-    let input = format!(
-        "let f(n) = if n == 0 then 0 else f(n-1) in f({})",
-        MAX_EVAL_DEPTH / 2 - 10
+async fn concurrent_evaluations() {
+    let prog = Arc::new(
+        compile(
+            "let f(n) = if n == 0 then 0 else n + f(n - 1) in f(50)",
+            &Env::new(),
+        )
+        .unwrap(),
     );
-    eval_test!(input.as_str(), Value::Integer(0));
-    eval_test!(
-        "let f(n) = if n == 0 then 0 else 1 + f(n-1) in f(50)",
-        Value::Integer(50)
-    );
-}
-
-#[tokio::test]
-async fn sequential_evaluations_get_fresh_budget() {
-    let ctx = ScriptContext::default_ref();
-    let ok = parse("let f(n) = if n == 0 then 0 else f(n-1) in f(100)").unwrap();
-    let bad = parse("let f(n) = if n == 0 then 0 else f(n-1) in f(1000)").unwrap();
-    for _ in 0..3 {
-        assert_eq!(ok.value_of(ctx.clone()).await.unwrap(), Value::Integer(0));
-        assert!(bad.value_of(ctx.clone()).await.is_err());
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let p = prog.clone();
+        tasks.push(spawn(async move { p.eval(&[]).await.unwrap() }));
+    }
+    for t in tasks {
+        assert_eq!(t.await.unwrap(), 1275.into());
     }
 }
 
-/// Runs inputs that blow past the depth limit on a thread with the same 2 MiB
-/// stack as a tokio worker; a stack overflow would abort the test process.
+// ---- limits ----
+
+#[tokio::test]
+async fn recursion_limit() {
+    err(
+        "let f(n) = if n == 0 then 0 else 1 + f(n - 1) in f(100000)",
+        "recursion limit exceeded",
+    )
+    .await;
+    assert_eq!(
+        ok("let f(n) = if n == 0 then 0 else 1 + f(n - 1) in f(50)").await,
+        50.into()
+    );
+}
+
 #[test]
 fn depth_limit_is_stack_safe_on_2mib_thread() {
-    let inputs = [
-        "let f(n) = if n == 0 then 0 else f(n-1) in f(100000)",
-        "let f(n) = if n == 0 then 0 else 1 + f(n-1) in f(100000)",
-        "let f(n) = if n == 0 then 0 else reduce([1], f(n-1), g); g(a,b) = a in f(100000)",
-        "let f(n) = if n == 0 then 0 else (let x = f(n-1) in x) in f(100000)",
-        "let f(n) = if n == 0 then 0 else ((f(n-1),1).0) in f(100000)",
-        "let f(n) = if n == 0 then 0 else [f(n-1)][0] in f(100000)",
-        "let f(n) = if n == 0 then 0 else to_integer(to_string(f(n-1))) in f(100000)",
-        "let a = a in a",
-        "let a = b; b = a in a",
-        // Structural comparison of a self-referential value: element evaluation
-        // releases its frames before `values_equal` recurses (PR #729 review).
-        "let a = (a, 1) in a == a",
-        "let a = (a, 1) in a != a",
-        "let a = [a] in a == a",
-        "let a = (a, 1) in (a, 2) _: [a]",
-    ];
-    let parsed: Vec<Value> = inputs.iter().map(|i| parse(i).unwrap()).collect();
-    thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || {
-            let rt = runtime::Builder::new_current_thread().build().unwrap();
-            for v in parsed {
-                let ctx = ScriptContext::default_ref();
-                let err = rt
-                    .block_on(v.real_value_of(ctx.clone()))
-                    .expect_err("expected evaluation to fail")
-                    .to_string();
-                assert!(
-                    err.contains("recursion limit exceeded") || err.contains("cyclic binding"),
-                    "unexpected error: {}",
-                    err
-                );
-                // Must terminate without overflowing; the result may be Ok(Any).
-                let _ = rt.block_on(v.real_type_of(ctx));
-            }
+    on_small_stack(|| {
+        rt().block_on(async {
+            err(
+                "let f(n) = if n == 0 then 0 else 1 + f(n - 1) in f(100000)",
+                "recursion limit exceeded",
+            )
+            .await;
+            err(
+                "let f(n) = if n == 0 then [] else [f(n - 1)] in f(10000)",
+                "",
+            )
+            .await;
+            // Each level uses two evaluation frames (the call and the `if`).
+            let deep = format!(
+                "let f(n) = if n == 0 then 0 else f(n - 1) in f({})",
+                MAX_EVAL_DEPTH / 2 - 10
+            );
+            assert_eq!(ok(&deep).await, 0.into());
         })
-        .unwrap()
-        .join()
-        .unwrap();
+    });
 }
 
 #[tokio::test]
-async fn if_with_let_bound_condition_and_branches() {
-    assert_eval_and_type!(
-        "let c = true in if c then 1 else 2",
-        Value::Integer(1),
-        Type::Integer
+async fn step_budget() {
+    let exp = "let f(n) = if n == 0 then 1 else f(n - 1) + f(n - 1) in f(40)";
+    err(exp, "evaluation step budget exceeded").await;
+    // Each evaluation gets a fresh budget.
+    let prog = compile(
+        "let f(n) = if n == 0 then 1 else f(n - 1) + f(n - 1) in f(10)",
+        &Env::new(),
     )
-    .await;
-    assert_eval_and_type!(
-        "let x = 1 in if true then x else 2",
-        Value::Integer(1),
-        Type::Integer
-    )
-    .await;
-    assert_eval_and_type!(
-        "let x = 1; y = 5 in (if false then x else y) + 1",
-        Value::Integer(6),
-        Type::Integer
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn index_and_access_with_let_bound_operands() {
-    assert_eval_and_type!("let a = [1, 2] in a[1]", Value::Integer(2), Type::Integer).await;
-    assert_eval_and_type!("let i = 1 in [1, 2][i]", Value::Integer(2), Type::Integer).await;
-    assert_eval_and_type!("let t = (1, 2) in t.1", Value::Integer(2), Type::Integer).await;
-}
-
-/// Exponential but shallow recursion: depth ~2*54 frames, 2^54 calls.
-const EXPONENTIAL_PROGRAM: &str = "let f(n) = if n == 0 then 0 else f(n-1) + f(n-1) in f(54)";
-
-/// Smallest step budget under which `src` evaluates successfully in `ctx`.
-async fn steps_needed(src: &str, ctx: ScriptContextRef) -> u64 {
-    steps_needed_in(src, ctx, EvalMode::Value).await
-}
-
-/// Smallest step budget under which evaluating (`EvalMode::Value`) or type
-/// checking (`EvalMode::Type`) `src` in `ctx` succeeds.
-async fn steps_needed_in(src: &str, ctx: ScriptContextRef, mode: EvalMode) -> u64 {
-    let parsed = parse(src).unwrap_or_else(|e| panic!("Parse error for '{}': {:?}", src, e));
-    let run = |max_steps: u64| {
-        let parsed = parsed.clone();
-        let ctx = ctx.clone();
-        async move {
-            let limits = EvalLimits {
-                max_steps,
-                ..EvalLimits::default()
-            };
-            let fut: EvalFuture<'_, ()> = match mode {
-                EvalMode::Value => {
-                    Box::pin(async move { parsed.real_value_of(ctx).await.map(|_| ()) })
-                }
-                EvalMode::Type => {
-                    Box::pin(async move { parsed.real_type_of(ctx).await.map(|_| ()) })
-                }
-            };
-            eval_root_with_limits(fut, limits).await
-        }
+    .unwrap();
+    for _ in 0..1000 {
+        assert_eq!(prog.eval(&[]).await.unwrap(), 1024.into());
+    }
+    // Custom limits.
+    let tight = EvalLimits {
+        max_depth: 8,
+        max_steps: 1_000_000,
     };
-    if let Err(e) = run(DEFAULT_EVAL_STEP_BUDGET).await {
-        panic!("'{}' failed under the default budget: {}", src, e);
-    }
-    let (mut lo, mut hi) = (0, DEFAULT_EVAL_STEP_BUDGET);
-    while lo + 1 < hi {
-        let mid = lo + (hi - lo) / 2;
-        if run(mid).await.is_ok() {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    hi
-}
-
-/// A context with a `request` shaped like redproxy's (as nested tuples:
-/// `request.0` = source, `request.1` = target, ...), so that the filters
-/// below exercise the same access/operator structure as real rule filters.
-fn request_ctx() -> ScriptContextRef {
-    let s = |x: &str| Value::String(x.to_string());
-    let addr = |host: &str, port: i64, ty: &str| {
-        Value::Tuple(Arc::new(vec![s(host), Value::Integer(port), s(ty)]))
+    let e = prog.eval_with_limits(&[], tight).await.unwrap_err();
+    assert!(e.to_string().contains("recursion limit exceeded"), "{e}");
+    let tight = EvalLimits {
+        max_depth: 256,
+        max_steps: 100,
     };
-    let request = Value::Tuple(Arc::new(vec![
-        addr("127.0.0.1", 51234, "ipv4"),
-        addr("www.google.com", 443, "domain"),
-        s("TcpForward"),
-        s("socks-internal-bind"),
-        s("direct"),
-    ]));
-    let mut ctx = ScriptContext::new(Some(ScriptContext::default_ref()));
-    ctx.set("request".to_string(), request);
-    Arc::new(ctx)
-}
-
-/// Filters from config.yaml / CONFIG_GUIDE.md, plus a few heavier but still
-/// realistic ones, rewritten for [`request_ctx`] (`.source`=`.0`,
-/// `.target`=`.1`, `.host`=`.0`, `.port`=`.1`, `.type`=`.2`,
-/// `.feature`=`.2`, `.listener`=`.3`, `.connector`=`.4`).
-const REALISTIC_FILTERS: &[&str] = &[
-    "true",
-    r#"request.2 == "UdpForward""#,
-    r#"request.0.0 == "127.0.0.1""#,
-    r#"request.0.0 =~ "127.0.0.1" and request.1.0 =~ "google.com""#,
-    r#"request.1.2 == "ipv6""#,
-    r#"request.1.0 =~ "deny-me.com""#,
-    r#"request.3 == "socks-internal-bind""#,
-    r#"request.1.2 == "domain" || request.1.0 == "localhost""#,
-    r#"request.1.1 == 443 && (request.1.0 =~ "\\.google\\.com$" || request.1.0 =~ "\\.youtube\\.com$" || request.1.0 == "google.com")"#,
-    r#"array_includes(["a.com", "b.com", "c.com", "d.com", "www.google.com"], request.1.0, 0) && request.1.1 >= 443 && request.0.0 =~ "^127\\." "#,
-    r#"let h = request.1.0; p = request.1.1 in (h =~ "\\.cn$" || h =~ "\\.local$" || index_of(h, "google", 0) >= 0) && (p == 80 || p == 443 || p == 8080)"#,
-    r#"`src=${request.0.0} dst=${request.1.0} listener=${request.3} connector=${request.4}`"#,
-];
-
-#[tokio::test]
-async fn step_budget_has_headroom_for_realistic_filters() {
-    let ctx = request_ctx();
-    let mut max = 0;
-    for f in REALISTIC_FILTERS {
-        let v = steps_needed_in(f, ctx.clone(), EvalMode::Value).await;
-        let t = steps_needed_in(f, ctx.clone(), EvalMode::Type).await;
-        eprintln!("steps: value={:>4} type={:>4}  {}", v, t, f);
-        max = max.max(v).max(t);
-    }
-    let fib = steps_needed(
-        "let fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2) in fib(15)",
-        ScriptContext::default_ref(),
-    )
-    .await;
-    eprintln!("steps={:>6}  fib(15)", fib);
-    eprintln!("max realistic filter steps = {}", max);
+    let e = prog.eval_with_limits(&[], tight).await.unwrap_err();
     assert!(
-        max * 100 <= DEFAULT_EVAL_STEP_BUDGET,
-        "default step budget {} is less than 100x the largest realistic filter ({} steps)",
-        DEFAULT_EVAL_STEP_BUDGET,
-        max
+        e.to_string().contains("step budget exceeded: 100 steps"),
+        "{e}"
     );
 }
 
 #[tokio::test]
-async fn step_budget_stops_exponential_recursion() {
-    let start = Instant::now();
-    let (value, ty) = eval_both(EXPONENTIAL_PROGRAM).await;
-    let elapsed = start.elapsed();
-    eprintln!("exhausting the default step budget took {:?}", elapsed);
-    assert_err_contains(
-        EXPONENTIAL_PROGRAM,
-        value,
-        &format!(
-            "evaluation step budget exceeded: {} steps",
-            DEFAULT_EVAL_STEP_BUDGET
-        ),
-    );
-    assert_eq!(ty.unwrap(), Type::Any);
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "step budget took {:?} to trigger",
-        elapsed
-    );
-}
-
-#[tokio::test]
-async fn custom_step_budget() {
-    let src = "let f(n) = if n == 0 then 0 else 1 + f(n-1) in f(10)";
-    let needed = steps_needed(src, ScriptContext::default_ref()).await;
-    let parsed = parse(src).unwrap();
-    let run = |max_steps: u64| {
-        let parsed = parsed.clone();
-        eval_root_with_limits(
-            Box::pin(async move { parsed.real_value_of(ScriptContext::default_ref()).await }),
-            EvalLimits {
-                max_depth: MAX_EVAL_DEPTH,
-                max_steps,
-            },
-        )
-    };
-    let err = run(10).await.unwrap_err().to_string();
-    assert!(
-        err.contains("evaluation step budget exceeded: 10 steps"),
-        "{}",
-        err
-    );
-    assert!(run(needed - 1).await.is_err());
-    assert_eq!(run(needed).await.unwrap(), Value::Integer(10));
-    assert_eq!(run(1000).await.unwrap(), Value::Integer(10));
-}
-
-#[tokio::test]
-async fn custom_depth_limit() {
-    let src = "let f(n) = if n == 0 then 0 else f(n-1) in f(20)";
-    let parsed = parse(src).unwrap();
-    let run = |max_depth: usize| {
-        let parsed = parsed.clone();
-        eval_root_with_limits(
-            Box::pin(async move { parsed.real_value_of(ScriptContext::default_ref()).await }),
-            EvalLimits {
-                max_depth,
-                ..EvalLimits::default()
-            },
-        )
-    };
-    let err = run(10).await.unwrap_err().to_string();
-    assert!(
-        err.contains("recursion limit exceeded: evaluation depth reached 10"),
-        "{}",
-        err
-    );
-    assert_eq!(run(100).await.unwrap(), Value::Integer(0));
-}
-
-#[tokio::test]
-async fn type_of_and_value_of_get_separate_step_budgets() {
-    let src = "let a = 1 + 2 * 3; b = [a, a, a] in b[0] + b[2]";
-    let parsed = parse(src).unwrap();
-    let ctx = ScriptContext::default_ref();
-    let v = steps_needed_in(src, ctx.clone(), EvalMode::Value).await;
-    let t = steps_needed_in(src, ctx.clone(), EvalMode::Type).await;
-    // Tight enough that the combined cost of several runs would not fit.
-    let limits = EvalLimits {
-        max_steps: v.max(t),
-        ..EvalLimits::default()
-    };
-    // Each root starts from zero, so repeated and mixed evaluations under the
-    // same limits all succeed.
-    for _ in 0..3 {
-        let p = parsed.clone();
-        let c = ctx.clone();
-        let ty = eval_root_with_limits(Box::pin(async move { p.real_type_of(c).await }), limits);
-        assert_eq!(ty.await.unwrap(), Type::Integer);
-        let p = parsed.clone();
-        let c = ctx.clone();
-        let v = eval_root_with_limits(Box::pin(async move { p.real_value_of(c).await }), limits);
-        assert_eq!(v.await.unwrap(), Value::Integer(14));
+async fn realistic_filters_use_few_steps() {
+    let env = request_env();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let req = [request(&gets)];
+    let filter = "request.listener == \"http\" && (request.target.host =~ \"\\\\.com$\" || \
+                  request.target.port _: [80, 443, 8080]) && !has_prefix(request.target.host, \"internal.\")";
+    let prog = compile(filter, &env).unwrap();
+    assert_eq!(prog.output_type(), &Type::Boolean);
+    let (v, steps) = prog.eval_counting(&req, EvalLimits::default()).await;
+    assert_eq!(v.unwrap(), true.into());
+    assert!(steps < 50, "{steps} steps");
+    // A 1000-term `||` chain (BEA-24) is far within the budget.
+    let mut src = String::from("request.listener == \"x0\"");
+    for i in 1..1000 {
+        src.push_str(&format!(" || request.listener == \"x{i}\""));
     }
-    // Default roots: each top-level call has its own budget too.
-    for _ in 0..3 {
-        let (value, ty) = eval_both(EXPONENTIAL_PROGRAM).await;
-        assert!(value.is_err());
-        assert_eq!(ty.unwrap(), Type::Any);
-    }
+    let prog = compile(&src, &env).unwrap();
+    let (v, steps) = prog.eval_counting(&req, EvalLimits::default()).await;
+    assert_eq!(v.unwrap(), false.into());
+    assert!(steps < 5_000, "{steps} steps");
 }
 
-/// The step budget error must also be stack-safe on a tokio-sized stack.
 #[test]
-fn step_budget_is_stack_safe_on_2mib_thread() {
-    let parsed = parse(EXPONENTIAL_PROGRAM).unwrap();
-    thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || {
-            let rt = runtime::Builder::new_current_thread().build().unwrap();
-            let err = rt
-                .block_on(parsed.real_value_of(ScriptContext::default_ref()))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("evaluation step budget exceeded"), "{}", err);
+fn value_depth_is_limited() {
+    on_small_stack(|| {
+        rt().block_on(async {
+            // `find` returns `any` here, so the type does not grow while the
+            // value nests 7 levels deeper on each call (`find` returns the element).
+            let src = "let f(n, a) = if n == 0 then a else \
+                       f(n - 1, find([[[[[[[[a]]]]]]]], (let t(x) = true in t))) in f(100, 1)";
+            err(src, "value nested too deeply").await;
+            let src = src.replace("f(100, 1)", "f(20, 1)");
+            assert_eq!(eval(&src).await.unwrap().depth(), 140);
         })
-        .unwrap()
-        .join()
-        .unwrap();
+    });
+}
+
+#[tokio::test]
+async fn string_length_is_limited() {
+    err(
+        "let d(s, n) = if n == 0 then s else d(`${s}${s}`, n - 1) in d(\"a\", 30)",
+        "string too long",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn guide_examples() {
+    assert_eq!(ok("false && 1 / 0 == 1").await, false.into());
+    assert_eq!(ok("true || 1 / 0 == 1").await, true.into());
+    err("true ^^ 1 / 0 == 1", "division by zero").await;
+    assert_eq!(
+        ok("let id(x) = x in (id(1), id(\"a\"))").await,
+        Value::tuple(vec![1.into(), "a".into()])
+    );
+    assert_eq!(
+        ok("let double(x) = x * 2 in map([1, 2, 3], double)").await,
+        arr(vec![2.into(), 4.into(), 6.into()])
+    );
+    let e = compile("request.target.hots", &request_env()).unwrap_err();
+    assert!(e.message().contains("has no field `hots`"), "{e}");
+    let e = compile_err("1 + \"a\"");
+    assert!(
+        e.message()
+            .contains("operand of `+`: expected integer, got string"),
+        "{e}"
+    );
+    let e = compile_err("if 1 then 2 else 3");
+    assert!(
+        e.message()
+            .contains("Condition type integer is not a Boolean"),
+        "{e}"
+    );
+    let e = compile_err("split(\"a\")");
+    assert_eq!(e.message(), "missing argument: b");
+}
+
+// ---- review fixes (PR #732) ----
+
+/// Describes the kinds of its arguments, e.g. `"object,string"`.
+struct Kinds;
+
+#[async_trait]
+impl HostFunction for Kinds {
+    async fn call(&self, args: Vec<Value>) -> Result<Value> {
+        let kinds: Vec<String> = args
+            .iter()
+            .map(|a| match a {
+                Value::Array(items) => {
+                    let inner: Vec<&str> = items.iter().map(Value::kind).collect();
+                    format!("[{}]", inner.join(","))
+                }
+                v => v.kind().to_string(),
+            })
+            .collect();
+        Ok(kinds.join(",").into())
+    }
+}
+
+fn kinds_env() -> Env {
+    let request = ObjectType::new("request")
+        .with_field("listener", Type::String)
+        .with_field("target", addr_type());
+    let request = Type::object(request);
+    Env::new()
+        .with_global("request", request.clone())
+        .with_function("of_request", vec![request], Type::String, Kinds)
+        .with_function("of_address", vec![addr_type()], Type::String, Kinds)
+        .with_function("of_string", vec![Type::String], Type::String, Kinds)
+        .with_function("of_any", vec![Type::Any], Type::String, Kinds)
+        .with_function(
+            "of_strings",
+            vec![Type::array_of(Type::String)],
+            Type::String,
+            Kinds,
+        )
+}
+
+/// Review comment 1: object parameters of host functions get the object.
+#[tokio::test]
+async fn host_functions_receive_declared_objects() {
+    let env = kinds_env();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let req = [request(&gets)];
+    for (src, want) in [
+        ("of_request(request)", "object"),
+        ("of_address(request.target)", "object"),
+        // a parameter of a plain type gets the object's value
+        ("of_string(request.target)", "string"),
+        ("of_strings([request.target])", "[string]"),
+        // also after joining with a string in an `if` or array
+        ("of_string(if true then request.target else \"\")", "string"),
+        (
+            "of_strings([if true then request.target else \"\"])",
+            "[string]",
+        ),
+        // `any` passes the argument unchanged
+        ("of_any(request)", "object"),
+        ("of_any(request.target)", "object"),
+        ("of_any(1)", "integer"),
+        // also when called through a function value
+        ("let f = of_request in f(request)", "object"),
+        ("map([request.target], of_string)", "[string]"),
+    ] {
+        let got = eval_in(src, &env, &req)
+            .await
+            .unwrap_or_else(|e| panic!("{src}: {e}"));
+        let want: Value = if want == "[string]" && src.starts_with("map") {
+            arr(vec!["string".into()])
+        } else {
+            want.into()
+        };
+        assert_eq!(got, want, "{src}");
+    }
+}
+
+/// Review comment 2: calls made by higher-order builtins are charged.
+#[tokio::test]
+async fn higher_order_calls_use_steps() {
+    let long = "x".repeat(10_000);
+    let limits = EvalLimits {
+        max_depth: MAX_EVAL_DEPTH,
+        max_steps: 1_000,
+    };
+    for src in [
+        format!("let id(c) = c in map(split(\"{long}\", \"\"), id)"),
+        format!("let t(c) = true in filter(split(\"{long}\", \"\"), t)"),
+        format!("let t(c) = false in find_index(split(\"{long}\", \"\"), t)"),
+        format!("let t(c) = 1 in for_each(split(\"{long}\", \"\"), t)"),
+        format!("let s(a, c) = a in reduce(split(\"{long}\", \"\"), \"\", s)"),
+        format!("map(split(\"{long}\", \"\"), to_string)"),
+    ] {
+        let prog = compile(&src, &Env::new()).unwrap();
+        match prog.eval_with_limits(&[], limits).await {
+            Ok(_) => panic!("{}...: expected the step budget error", &src[..30]),
+            Err(e) => assert!(
+                e.to_string().contains("step budget exceeded"),
+                "{}: {e}",
+                &src[..30]
+            ),
+        }
+    }
+    let env = request_env();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let src = format!("map(split(\"{long}\", \"\"), (let p(c) = has_prefix(c, \"x\") in p))");
+    let prog = compile(&src, &env).unwrap();
+    match prog.eval_with_limits(&[request(&gets)], limits).await {
+        Ok(_) => panic!("host function calls: expected the step budget error"),
+        Err(e) => assert!(e.to_string().contains("step budget exceeded"), "{e}"),
+    }
+}
+
+/// Review comment 3: a local function is equal to itself.
+#[tokio::test]
+async fn local_function_identity() {
+    assert_eq!(
+        ok("let f(x) = x in array_includes([f], f, 0)").await,
+        true.into()
+    );
+    assert_eq!(
+        ok("let f(x) = x in array_index_of([f], f, 0)").await,
+        0.into()
+    );
+    assert_eq!(ok("let f(x) = x in f == f").await, true.into());
+    assert_eq!(ok("let f(x) = x in f _: [f]").await, true.into());
+    assert_eq!(ok("let f(x) = x; g(x) = x in f == g").await, false.into());
+    // the same definition in different scope instances are different closures
+    assert_eq!(
+        ok("let mk(n) = (let f(x) = x + n in f) in mk(1) == mk(2)").await,
+        false.into()
+    );
+}
+
+/// Review comment 4: bindings inside function bodies are per call.
+#[tokio::test]
+async fn per_call_bindings_are_not_cycles() {
+    for (src, want) in [
+        (
+            "let f(n) = (let x = if n == 0 then 0 else f(n - 1) in x) in f(3)",
+            0,
+        ),
+        (
+            "let f(n) = (let x = if n == 0 then 0 else f(n - 1) + 1 in x) in f(5)",
+            5,
+        ),
+        (
+            "let even(n) = (let r = if n == 0 then 1 else odd(n - 1) in r); \
+             odd(n) = (let r = if n == 0 then 0 else even(n - 1) in r) in even(10)",
+            1,
+        ),
+        (
+            "let f(n) = (let a = b; b = if n == 0 then 7 else f(n - 1) in a) in f(4)",
+            7,
+        ),
+    ] {
+        assert_eq!(ok(src).await, want.into(), "{src}");
+    }
+    for (src, want) in [
+        ("let a = b; b = a in a", "cyclic binding: a -> b -> a"),
+        ("let x = f(1); f(n) = x + n in x", "cyclic binding: x -> x"),
+        ("let a = (a, 1) in a", "cyclic binding: a -> a"),
+        (
+            "let f(n) = (let x = x in x) in f(1)",
+            "cyclic binding: x -> x",
+        ),
+        (
+            "let f(n) = (let a = b; b = a in a) in f(1)",
+            "cyclic binding: a -> b -> a",
+        ),
+        // a cycle through a function called inside the body of a let in
+        // a function is still within one invocation
+        (
+            "let f(n) = (let x = g(); g() = x in x) in f(1)",
+            "cyclic binding: x -> x",
+        ),
+    ] {
+        let e = compile_err(src);
+        assert_eq!(e.message(), want, "{src}");
+    }
+}
+
+/// Function types belong to the program they were compiled in.
+#[test]
+fn foreign_closure_types_are_rejected() {
+    let first = compile("let f(x) = x + 1 in f", &Env::new()).unwrap();
+    let env = Env::new().with_global("f", first.output_type().clone());
+    for src in ["f(1)", "map([1], f)", "let g(h) = h(1) in g(f)"] {
+        let e = compile(src, &env).unwrap_err();
+        assert!(
+            e.message().contains("belongs to another program"),
+            "{src}: {e}"
+        );
+    }
+    // merely passing it around is fine
+    assert!(compile("[f]", &env).is_ok());
+}
+
+// ---- review fixes, third pass (PR #732) ----
+
+/// Arrays and tuples share their parts; walking one (printing, comparing,
+/// forcing, returning it) must not expand the sharing without limit.
+#[test]
+fn shared_values_are_bounded() {
+    on_small_stack(|| {
+        rt().block_on(async {
+            let build = "let yes(x) = true; f(n, a) = if n == 0 then a else \
+                         f(n - 1, find([[a, a]], yes)) in";
+            let quick = Duration::from_secs(5);
+            for (src, want) in [
+                // 2^31 parts: too large to build
+                (
+                    format!("{build} to_string(f(30, 0)) == \"\""),
+                    "value too large",
+                ),
+                (format!("{build} f(30, 0) == f(30, 0)"), "value too large"),
+                (format!("{build} f(30, 0)"), "value too large"),
+                // 2^19 parts: walking them takes more steps than the budget
+                (
+                    format!("{build} to_string(f(18, 0)) == \"\""),
+                    "step budget",
+                ),
+                (
+                    format!("{build} join([f(18, 0)], \",\") == \"\""),
+                    "step budget",
+                ),
+                (format!("{build} f(18, 0) == f(18, 0)"), "step budget"),
+                (format!("{build} [f(18, 0)] == [f(18, 0)]"), "step budget"),
+                (format!("{build} f(18, 0) != f(18, 0)"), "step budget"),
+            ] {
+                let started = Instant::now();
+                match eval(&src).await {
+                    Ok(_) => panic!("{src}: expected an error"),
+                    Err(e) => assert!(e.contains(want), "{src}: {e}"),
+                }
+                assert!(started.elapsed() < quick, "{src}: slow");
+            }
+            // returning one and comparing it with itself are cheap
+            for (src, want) in [
+                (format!("{build} let x = f(18, 0) in x == x"), true),
+                (
+                    format!("{build} let x = f(18, 0) in [x, 1] == [x, 1]"),
+                    true,
+                ),
+                (format!("{build} array_includes([f(18, 0)], 1, 0)"), false),
+            ] {
+                let started = Instant::now();
+                assert_eq!(eval(&src).await, Ok(want.into()), "{src}");
+                assert!(started.elapsed() < quick, "{src}: slow");
+            }
+            let started = Instant::now();
+            let v = eval(&format!("{build} f(18, 0)")).await.unwrap();
+            assert_eq!(v.size(), (1 << 19) - 1);
+            assert!(started.elapsed() < quick, "returning: slow");
+            // strings count by length
+            let s = "x".repeat(STRING_SIZE_UNIT * 100);
+            assert_eq!(Value::array(vec![s.into(), 1.into()]).size(), 1 + 101 + 1);
+        })
+    });
+}
+
+/// Types are bounded in size, so exponential types fail fast.
+#[test]
+fn large_types_are_rejected_quickly() {
+    on_small_stack(|| {
+        let chain_to = |n: usize, first: &str, step: &str| {
+            let mut src = format!("let a0 = {first}");
+            for i in 1..=n {
+                let prev = format!("a{}", i - 1);
+                src.push_str(&format!("; a{i} = {}", step.replace('a', &prev)));
+            }
+            src + &format!(" in a{n} == a{n}")
+        };
+        let chain = |first: &str, step: &str| chain_to(30, first, step);
+        let mut calls = String::from("let d(x) = (x, x) in ");
+        calls.push_str(&"d(".repeat(30));
+        calls.push('0');
+        calls.push_str(&")".repeat(30));
+        calls.push_str(" == 0");
+        for src in [chain("(0, 0)", "(a, a)"), chain("[0]", "[(a, a)]"), calls] {
+            let started = Instant::now();
+            let r = compile(&src, &Env::new());
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{}: slow",
+                &src[..30]
+            );
+            let e = r.expect_err(&src[..30]);
+            assert!(e.message().contains("type too large"), "{e}");
+        }
+        // arrays of equal elements do not grow
+        let started = Instant::now();
+        compile(&chain("[0, 0]", "[a, a]"), &Env::new()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // messages print large types abbreviated
+        let src = chain_to(8, "(0, 0)", "(a, a)").replace(" == a8", " + 1");
+        let e = compile(&src, &Env::new()).unwrap_err();
+        assert!(e.message().contains('…') && e.message().len() < 600, "{e}");
+    });
+}
+
+#[derive(Debug)]
+struct Opaque;
+
+#[async_trait]
+impl HostObject for Opaque {
+    async fn get(&self, _name: &str) -> Result<Value> {
+        Ok(1.into())
+    }
+}
+
+/// Objects without a value compare by identity.
+#[tokio::test]
+async fn opaque_objects_compare_by_identity() {
+    let t = Type::object(ObjectType::new("opaque").with_field("x", Type::Integer));
+    let env = Env::new().with_global("a", t.clone()).with_global("b", t);
+    let a = Value::object(Opaque);
+    let b = Value::object(Opaque);
+    let globals = [a.clone(), b];
+    for (src, want) in [
+        ("a == b", false),
+        ("a != b", true),
+        ("a == a", true),
+        ("array_includes([a], b, 0)", false),
+        ("array_includes([b, a], a, 0)", true),
+        ("array_index_of([a], b, 0) == -1", true),
+        ("b _: [a]", false),
+        ("[a] == [b]", false),
+        ("(a, 1) == (a, 1)", true),
+    ] {
+        assert_eq!(eval_in(src, &env, &globals).await, Ok(want.into()), "{src}");
+    }
 }

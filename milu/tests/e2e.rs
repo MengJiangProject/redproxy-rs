@@ -1,14 +1,9 @@
 //! End-to-end tests for the Milu language (BEA-12).
 //!
-//! Every row goes through the full pipeline: `parser::parse` -> `real_type_of`
-//! -> `real_value_of` on a fresh `ScriptContext::default()`. Most unit tests
-//! in `src/` call stdlib functions directly and never touch the parser, which
-//! is how the P0 parser bugs (`>=`, `<=`, `>>>`, keyword boundaries) slipped
-//! through. New language features should add rows here.
-//!
-//! `real_*` variants are used because `let ... in` evaluates to a lazy native
-//! scope object; the `real_*` helpers force it to the underlying value/type,
-//! which is what embedders observe.
+//! Every row goes through the full pipeline: `script::compile` (parse, name
+//! resolution, type check; the "type" phase checks `Program::output_type`)
+//! -> `Program::eval` with an empty `Env`. New language features should add
+//! rows here.
 //!
 //! Known bugs that are out of scope are kept as `#[ignore = "BEA-xx: ..."]`
 //! tests at the bottom so they are tracked and can be un-ignored when fixed.
@@ -16,13 +11,12 @@
 use std::fmt::Debug;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 
 use milu::parser::parse;
-use milu::script::{ScriptContext, Type, Value};
+use milu::script::{Env, Type, Value, compile};
 
 /// Expected outcome of one phase (type check or evaluation).
 enum Expect<T> {
@@ -52,13 +46,13 @@ fn b(x: bool) -> Value {
     Value::Boolean(x)
 }
 fn s(x: &str) -> Value {
-    Value::String(x.to_string())
+    Value::from(x)
 }
 fn arr(v: Vec<Value>) -> Value {
-    Value::Array(Arc::new(v))
+    Value::array(v)
 }
 fn tup(v: Vec<Value>) -> Value {
-    Value::Tuple(Arc::new(v))
+    Value::tuple(v)
 }
 
 const TI: Expect<Type> = V(Type::Integer);
@@ -444,17 +438,18 @@ fn check<T: Debug + PartialEq>(
     }
 }
 
-/// Runs a single source through parse + type_of + value_of.
+/// Runs a single source through compile + eval. A compile error fails both
+/// phases.
 async fn run(src: &str) -> (Result<Type>, Result<Value>) {
-    let parsed = match parse(src) {
-        Ok(v) => v,
+    let program = match compile(src, &Env::new()) {
+        Ok(p) => p,
         Err(e) => {
             let msg = e.to_string();
             return (Err(anyhow!("{msg}")), Err(anyhow!("{msg}")));
         }
     };
-    let ty = parsed.real_type_of(ScriptContext::default().into()).await;
-    let val = parsed.real_value_of(ScriptContext::default().into()).await;
+    let ty = Ok(program.output_type().clone());
+    let val = program.eval(&[]).await;
     (ty, val)
 }
 
@@ -539,8 +534,9 @@ fn e2e_syntax_errors() {
 /// Parsing is linear (BEA-15): the previous nom parser was exponential in
 /// `(`/`[` nesting (depth 14 took ~1.5s in debug, ~x6 per level when
 /// unclosed). Depth 200 of every bracket kind, closed or not, must finish
-/// well under 100ms in a debug build. Long operator chains are rejected
-/// quickly too (tree depth limit, `parser::MAX_AST_DEPTH`).
+/// well under 100ms in a debug build. Long chains of a non-associative
+/// operator are rejected quickly too (tree depth limit,
+/// `parser::MAX_AST_DEPTH`); associative chains are flat and parse.
 #[test]
 fn e2e_parser_nesting_perf_guard() {
     const DEPTH: usize = 200;
@@ -576,8 +572,10 @@ fn e2e_parser_nesting_perf_guard() {
     for src in &unclosed {
         assert!(timed(src).is_err(), "`{}...` parsed", &src[..10]);
     }
+    let chain = format!("1{}", " - 1".repeat(100_000));
+    assert!(timed(&chain).is_err(), "100k-term `-` chain parsed");
     let chain = format!("1{}", " + 1".repeat(100_000));
-    assert!(timed(&chain).is_err(), "100k-term chain parsed");
+    assert!(timed(&chain).is_ok(), "100k-term `+` chain failed to parse");
 }
 
 /// BEA-15 regression, found by fuzzing: unclosed `(` made the nom parser
@@ -677,10 +675,6 @@ fn dump_fuzz_seeds() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Known bugs, tracked but out of scope for BEA-12. Un-ignore when fixed.
-// ---------------------------------------------------------------------------
-
 async fn assert_value(src: &str, want: Value) {
     let (_, val) = run(src).await;
     match val {
@@ -688,6 +682,135 @@ async fn assert_value(src: &str, want: Value) {
         Err(e) => panic!("value_of `{src}` failed: {e:#}"),
     }
 }
+
+async fn assert_compile_error(src: &str, needle: &str) {
+    match compile(src, &Env::new()) {
+        Ok(p) => panic!("`{src}` compiled to {:?}", p.output_type()),
+        Err(e) => assert!(
+            e.to_string().contains(needle),
+            "`{src}`: error `{e}` does not contain `{needle}`"
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixed by the compile stage (BEA-13/14/24): values are fully evaluated
+// data, closures capture their scope, and associative chains are flat.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn closure_call_chain() {
+    // BEA-19
+    assert_value("let f(x) = let g(y) = x + y in g in f(1)(2)", i(3)).await;
+    assert_value(
+        "let adder(n) = (let add(x) = x + n in add) in map([1, 2], adder(10))",
+        arr(vec![i(11), i(12)]),
+    )
+    .await;
+    assert_value(
+        "let twice(f, x) = f(f(x)); inc(x) = x + 1 in twice(inc, 5)",
+        i(7),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn array_literal_in_udf() {
+    // BEA-22
+    assert_value(
+        "let f(n) = if n == 0 then [0] else [f(n-1)[0]] in f(2)",
+        arr(vec![i(0)]),
+    )
+    .await;
+    assert_value("[1 + 1, 2 * 2]", arr(vec![i(2), i(4)])).await;
+    assert_value("[1+1]", arr(vec![i(2)])).await;
+    assert_value("let f(x) = [x, x + 1] in f(1)[1] + f(10)[0]", i(12)).await;
+    assert_value("let pair(x) = (x, [x, x * 2]) in pair(3).1[1]", i(6)).await;
+}
+
+/// BEA-24: long chains of associative operators are flat, so they parse,
+/// type check and evaluate however long they are.
+#[tokio::test]
+async fn long_chains() {
+    let ors = format!("false{}", " || false".repeat(999)) + " || true";
+    let (ty, val) = run(&ors).await;
+    assert_eq!(ty.unwrap(), Type::Boolean);
+    assert_eq!(val.unwrap(), b(true));
+    let ands = format!("true{}", " && true".repeat(999));
+    assert_eq!(run(&ands).await.1.unwrap(), b(true));
+    let hosts = (0..1000)
+        .map(|n| format!("h == \"host{n}.example\""))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let src = format!("let h = \"host999.example\" in {hosts}");
+    assert_eq!(run(&src).await.1.unwrap(), b(true));
+    let sum = format!("1{}", " + 1".repeat(9_999));
+    assert_eq!(run(&sum).await.1.unwrap(), i(10_000));
+    // && and || short-circuit at any position of the chain
+    let src = format!("true{} || 1 / 0 == 1", " && true".repeat(10));
+    assert_eq!(run(&src).await.1.unwrap(), b(true));
+    let src = format!("false{} && 1 / 0 == 1", " || false".repeat(10));
+    assert_eq!(run(&src).await.1.unwrap(), b(false));
+}
+
+#[tokio::test]
+async fn chain_overflow_is_left_to_right() {
+    let (_, val) = run("9223372036854775807 + 1 + -1").await;
+    let e = val.unwrap_err().to_string();
+    assert!(e.contains("integer overflow in Plus"), "{e}");
+    assert_value("9223372036854775807 + -1 + 1", i(i64::MAX)).await;
+}
+
+/// Errors that used to surface only when (and if) evaluation reached the
+/// faulty part are now reported when the program is compiled.
+#[tokio::test]
+async fn compile_time_errors() {
+    assert_compile_error("let x = 1 in y", "CompileError at 1:14: \"y\" is undefined").await;
+    assert_compile_error("if false then nope else 1", "\"nope\" is undefined").await;
+    assert_compile_error("let a = b; b = a in 1", "cyclic binding: a -> b -> a").await;
+    assert_compile_error("let a = (a, 1) in a == a", "cyclic binding: a -> a").await;
+    assert_compile_error("let x = f(1); f(n) = x + n in x", "cyclic binding: x -> x").await;
+    assert_compile_error(r#""a" =~ "(""#, "invalid regex").await;
+    assert_compile_error(r#"replace_regex("a", "(", "b")"#, "invalid regex").await;
+    assert_compile_error("to_string(1, 2)", "too many arguments").await;
+    assert_compile_error("let f(x) = x in f(1, 2)", "expected 1 arguments, got 2").await;
+    assert_compile_error("let f(x) = x + \"a\" in 1", "operand of `+`").await;
+    assert_compile_error("(a = 1)", "only allowed between `let` and `in`").await;
+    assert_compile_error(
+        "if true then 1 else [1]",
+        "Condition return type must be same",
+    )
+    .await;
+}
+
+/// `let` bindings stay lazy: unused bindings are not evaluated, and a
+/// binding used several times is evaluated once.
+#[tokio::test]
+async fn let_is_lazy_and_memoized() {
+    assert_value("let x = 1 / 0 in 2", i(2)).await;
+    assert_value("let x = 1 / 0 in if true then 2 else x", i(2)).await;
+    assert_value("let a = b; b = 1 in a", i(1)).await;
+    // `fib(17)` takes ~23k steps: evaluating it 20 times would exceed the
+    // 250k step budget, evaluating it once does not.
+    let fib = "let fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2)";
+    assert_value(
+        &format!(
+            "{fib}; x = fib(17) in \
+             x + x + x + x + x + x + x + x + x + x + x + x + x + x + x + x + x + x + x + x"
+        ),
+        i(1597 * 20),
+    )
+    .await;
+    let unshared = format!("{fib} in {}", vec!["fib(17)"; 20].join(" + "));
+    let e = run(&unshared).await.1.unwrap_err().to_string();
+    assert!(e.contains("step budget exceeded"), "{e}");
+    // recursive functions stay legal
+    assert_value("let f(n) = if n == 0 then 0 else f(n - 1) in f(10)", i(0)).await;
+}
+
+// ---------------------------------------------------------------------------
+// Known bugs, tracked but out of scope. Un-ignore when fixed.
+// ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "BEA-20: template interpolation of non-string values"]
@@ -699,40 +822,4 @@ async fn known_bug_template_integer_interpolation() {
 #[ignore = "BEA-20: template interpolation of non-string values"]
 async fn known_bug_template_boolean_interpolation() {
     assert_value("`ok=${1 < 2}`", s("ok=true")).await;
-}
-
-#[tokio::test]
-#[ignore = "BEA-19: closures / higher-order calls"]
-async fn known_bug_closure_call_chain() {
-    assert_value("let f(x) = let g(y) = x + y in g in f(1)(2)", i(3)).await;
-}
-
-#[tokio::test]
-#[ignore = "BEA-22: lazy array literal in UDF body"]
-async fn known_bug_lazy_array_literal_in_udf() {
-    assert_value(
-        "let f(n) = if n == 0 then [0] else [f(n-1)[0]] in f(2)",
-        arr(vec![i(0)]),
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "BEA-22: lazy array literal in UDF body"]
-async fn known_bug_array_literal_value_not_forced() {
-    // Top-level array literal elements come back as unevaluated OpCalls.
-    assert_value("[1 + 1, 2 * 2]", arr(vec![i(2), i(4)])).await;
-}
-
-#[tokio::test]
-#[ignore = "BEA-22: lazy array literal in UDF body"]
-async fn known_bug_index_into_udf_returned_array() {
-    // value_of: "x" is undefined; type_of: call result is not Indexable.
-    assert_value("let f(x) = [x, x + 1] in f(1)[1] + f(10)[0]", i(12)).await;
-}
-
-#[tokio::test]
-#[ignore = "BEA-22: lazy array literal in UDF body"]
-async fn known_bug_access_into_udf_returned_tuple() {
-    assert_value("let pair(x) = (x, [x, x * 2]) in pair(3).1[1]", i(6)).await;
 }

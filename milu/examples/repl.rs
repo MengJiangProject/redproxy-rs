@@ -12,9 +12,7 @@ use rustyline_derive::Helper;
 use std::borrow::Cow::{self, Borrowed, Owned};
 use std::path::PathBuf;
 
-use milu::parser;
-use milu::script::Evaluatable;
-use milu::script::ScriptContextRef;
+use milu::script::{Env, compile};
 
 #[derive(Helper)]
 struct MyHelper {
@@ -101,15 +99,14 @@ async fn main() -> Result<()> {
     if let Some(i) = input {
         let buf = std::fs::read(i)?;
         let buf = String::from_utf8(buf)?;
-        eval(Default::default(), &buf).await; // Added await
+        eval(&Env::new(), &buf).await;
     } else {
-        repl().await.with_context(|| "repl")?; // Added await
+        repl().await.with_context(|| "repl")?;
     }
     Ok(())
 }
 
 async fn repl() -> rustyline::Result<()> {
-    // Added async
     #[cfg(target_os = "windows")]
     let is_tty = false;
     #[cfg(not(target_os = "windows"))]
@@ -148,7 +145,7 @@ async fn repl() -> rustyline::Result<()> {
     println!();
     let mut count = 1;
     let mut buf = vec![];
-    let global: ScriptContextRef = Default::default();
+    let env = Env::new();
     loop {
         let p = format!("{}> ", count);
         rl.helper_mut().expect("No helper").colored_prompt = format!("\x1b[1;32m{}\x1b[0m", p);
@@ -158,10 +155,10 @@ async fn repl() -> rustyline::Result<()> {
                 let line = line.trim_end();
                 buf.push(line.to_owned());
                 if line.ends_with(";;") {
-                    let ctx = global.clone();
                     let sbuf = buf.join(" ");
-                    eval(ctx, &sbuf).await; // Added await
-                    if let Err(e) = rl.add_history_entry(&sbuf) {
+                    let sbuf = sbuf.trim_end_matches(";;");
+                    eval(&env, sbuf).await;
+                    if let Err(e) = rl.add_history_entry(sbuf) {
                         eprintln!("Failed to add history entry: {}", e);
                     }
                     count += 1;
@@ -186,26 +183,22 @@ async fn repl() -> rustyline::Result<()> {
     rl.append_history("history.txt")
 }
 
-async fn eval(ctx: ScriptContextRef, str: &str) -> bool {
-    // Added async
-    let val_parse_result = parser::parse(str); // Renamed to avoid conflict
-    if let Err(e) = val_parse_result {
-        eprintln!("parser error: {}", e);
-        return false;
+async fn eval(env: &Env, src: &str) -> bool {
+    let program = match compile(src, env) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return false;
+        }
+    };
+    match program.eval(&[]).await {
+        Ok(v) => {
+            println!("{} : {}", v, program.output_type());
+            true
+        }
+        Err(e) => {
+            eprintln!("eval error: {e}");
+            false
+        }
     }
-    let parsed_val = val_parse_result.unwrap(); // Renamed to avoid conflict
-    let typ_result = parsed_val.type_of(ctx.clone()).await; // Renamed to avoid conflict
-    if let Err(e) = typ_result {
-        eprintln!("type inference error: {}", e);
-        return false;
-    }
-    let eval_result = parsed_val.value_of(ctx).await; // Added await, renamed
-    if let Err(e) = eval_result {
-        eprintln!("eval error: {}", e);
-        return false;
-    }
-    let final_val = eval_result.unwrap(); // Renamed to avoid conflict
-    let final_typ = typ_result.unwrap(); // Renamed to avoid conflict
-    println!("{} : {}", final_val, final_typ);
-    true
 }
