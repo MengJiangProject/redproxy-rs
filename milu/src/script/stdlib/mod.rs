@@ -45,11 +45,23 @@ macro_rules! function_head {
     };
 }
 
+/// Takes the next argument or returns an error (instead of panicking) when a
+/// builtin is called with too few arguments, e.g. `split(1)`.
+#[macro_export]
+macro_rules! next_arg {
+    ($iter:ident, $aname:ident) => {
+        match $iter.next() {
+            Some(v) => v,
+            None => anyhow::bail!("missing argument: {}", stringify!($aname)),
+        }
+    };
+}
+
 #[macro_export]
 macro_rules! args {
     ($args:ident, $($aname:ident),+) => {
         let mut iter = $args.into_iter();
-        $(let $aname = iter.next().unwrap();)+
+        $(let $aname = $crate::next_arg!(iter, $aname);)+
     };
     ($args:ident, ctx=$ctx:ident, $($aname:ident),+) => {
         $crate::args!($args, ctx=$ctx, opts=expand, $($aname),+); // Used crate::args
@@ -57,13 +69,13 @@ macro_rules! args {
     ($args:ident, ctx=$ctx:ident, opts=expand, $($aname:ident),+) => {
         let mut iter = $args.into_iter();
         $(
-            let $aname = iter.next().unwrap().real_value_of($ctx.clone()).await?;
+            let $aname = $crate::next_arg!(iter, $aname).real_value_of($ctx.clone()).await?;
         )+
     };
     ($args:ident, ctx=$ctx:ident, opts=raw, $($aname:ident),+) => {
         let mut iter = $args.into_iter();
         $(
-            let $aname = iter.next().unwrap();
+            let $aname = $crate::next_arg!(iter, $aname);
         )+
     };
 }

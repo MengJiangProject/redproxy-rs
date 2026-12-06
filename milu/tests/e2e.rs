@@ -404,6 +404,14 @@ fn rows() -> Vec<Row> {
         string(r#"strcat(split("a,b", ","))"#, "ab"),
         eval_err("1(2)", Skip, ""),
         eval_err("nope(1)", Skip, "\"nope\" is undefined"),
+        // builtins called with too few arguments (found by fuzzing; used to panic)
+        row("split( 2)", E("missing argument"), E("missing argument")),
+        row(
+            r#"split("a")"#,
+            E("missing argument"),
+            E("missing argument"),
+        ),
+        row("map([1])", E("missing argument"), E("missing argument")),
     ]
 }
 
@@ -545,6 +553,18 @@ fn e2e_parser_nesting_perf_guard() {
     }
 }
 
+/// Regenerates the fuzz seed corpus (`milu/fuzz/seeds/`) from the e2e
+/// sources. Run with `cargo test -p milu --test e2e dump_fuzz_seeds -- --ignored`.
+#[test]
+#[ignore = "generator, not a test"]
+fn dump_fuzz_seeds() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (n, r) in rows().iter().enumerate() {
+        std::fs::write(dir.join(format!("e2e_{n:03}.milu")), r.src).unwrap();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Known bugs, tracked but out of scope for BEA-12. Un-ignore when fixed.
 // ---------------------------------------------------------------------------
@@ -603,4 +623,23 @@ async fn known_bug_index_into_udf_returned_array() {
 #[ignore = "BEA-22: lazy array literal in UDF body"]
 async fn known_bug_access_into_udf_returned_tuple() {
     assert_value("let pair(x) = (x, [x, x * 2]) in pair(3).1[1]", i(6)).await;
+}
+
+#[test]
+#[ignore = "BEA-15: parser is ~x6 per nesting level on unbalanced input"]
+fn known_bug_parser_unbalanced_nesting_is_exponential() {
+    // Found by fuzzing. Unclosed `(` make the nom parser re-try every
+    // alternative at every level: depth 4 ~0.1s, 5 ~0.5s, 6 ~3s, 7 ~50s,
+    // 8 ~2min in a debug build (also on origin/master). Fuzzer's minimized
+    // input was `(((((i((((if)f))`. Well-formed input is "only" ~x2 per level
+    // (see e2e_parser_nesting_perf_guard).
+    for src in ["((((((x)", "((((((if)"] {
+        let start = Instant::now();
+        assert!(parse(src).is_err());
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_secs(1),
+            "parsing `{src}` took {took:?}"
+        );
+    }
 }
