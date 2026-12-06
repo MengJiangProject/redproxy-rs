@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
 use crate::common::http_proxy::decode_basic_auth;
@@ -350,8 +350,8 @@ pub async fn send_request(stream: &mut IOBufStream, request: &HttpRequest) -> Re
 pub async fn read_response(stream: &mut IOBufStream) -> Result<HttpResponse> {
     let mut line = String::new();
 
-    // Read status line
-    let bytes_read = stream.read_line(&mut line).await?;
+    // Read status line, size-limited like request lines: the peer may be untrusted
+    let bytes_read = stream.read_line_limited(&mut line, 16384).await?;
     if bytes_read == 0 {
         bail!("Unexpected end of stream");
     }
@@ -1273,5 +1273,24 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[test(tokio::test)]
+    async fn oversized_response_status_line_is_rejected() {
+        let mut line = b"HTTP/1.1 200 ".to_vec();
+        line.extend(std::iter::repeat_n(b'x', 64 * 1024));
+        line.extend_from_slice(b"\r\n\r\n");
+        let (ours, mut peer) = tokio::io::duplex(128 * 1024);
+        tokio::io::AsyncWriteExt::write_all(&mut peer, &line)
+            .await
+            .unwrap();
+        let mut stream = make_buffered_stream(ours);
+        let err = read_response(&mut stream).await.unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("too long")
+                || err.to_string().to_lowercase().contains("exceed")
+                || err.to_string().to_lowercase().contains("limit"),
+            "{err}"
+        );
     }
 }
