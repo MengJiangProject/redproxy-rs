@@ -891,7 +891,8 @@ bind: "{}"
                 .await
                 .unwrap();
             client_stream.flush().await.unwrap();
-            client_stream.shutdown().await.unwrap();
+            // No half-close: it reaches the origin, and hyper treats a client that closes
+            // its sending side as gone. `Connection: close` ends the exchange instead.
             let mut response_buf = Vec::new();
             match tokio::time::timeout(
                 Duration::from_secs(5),
@@ -1052,7 +1053,7 @@ bind: "{}"
             .await
             .unwrap();
         client_stream.flush().await.unwrap();
-        client_stream.shutdown().await.unwrap();
+        // No half-close: hyper would take it as the client going away (see above)
         let mut response_buf = Vec::new();
         match tokio::time::timeout(
             Duration::from_secs(5),
