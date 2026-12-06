@@ -27,7 +27,9 @@ pub use compile::{
 pub use env::Env;
 pub use eval::{DEFAULT_EVAL_STEP_BUDGET, EvalLimits, MAX_EVAL_DEPTH, MAX_STRING_LEN};
 pub use types::{FunctionType, ObjectType, Type};
-pub use value::{Closure, Function, HostFn, HostFunction, HostObject, MAX_VALUE_DEPTH, Seq, Value};
+pub use value::{
+    Closure, Function, HostFn, HostFunction, HostObject, MAX_VALUE_DEPTH, NoValue, Seq, Value,
+};
 
 /// Names of the builtin functions, which every program can use.
 pub fn builtin_names() -> impl Iterator<Item = &'static str> {

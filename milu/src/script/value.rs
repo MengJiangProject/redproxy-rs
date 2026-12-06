@@ -1,5 +1,6 @@
 //! Runtime values and the traits host objects and functions implement.
 
+use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
@@ -49,9 +50,22 @@ pub trait HostObject: Send + Sync + fmt::Debug {
     /// objects whose type declares one
     /// ([`ObjectType::with_value`](super::ObjectType::with_value)).
     async fn value(&self) -> Result<Value> {
-        bail!("{self:?} has no value")
+        Err(NoValue(format!("{self:?}")).into())
     }
 }
+
+/// The error [`HostObject::value`] returns for an object without a value
+/// (the default). Such objects only equal themselves.
+#[derive(Debug)]
+pub struct NoValue(pub String);
+
+impl fmt::Display for NoValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} has no value", self.0)
+    }
+}
+
+impl Error for NoValue {}
 
 /// A function provided by the host, with the signature declared in the
 /// [`Env`](super::Env). Arguments are already evaluated, and host objects

@@ -1170,3 +1170,38 @@ fn foreign_closure_types_are_rejected() {
     // merely passing it around is fine
     assert!(compile("[f]", &env).is_ok());
 }
+
+// ---- review fixes, third pass (PR #732) ----
+
+#[derive(Debug)]
+struct Opaque;
+
+#[async_trait]
+impl HostObject for Opaque {
+    async fn get(&self, _name: &str) -> Result<Value> {
+        Ok(1.into())
+    }
+}
+
+/// Objects without a value compare by identity.
+#[tokio::test]
+async fn opaque_objects_compare_by_identity() {
+    let t = Type::object(ObjectType::new("opaque").with_field("x", Type::Integer));
+    let env = Env::new().with_global("a", t.clone()).with_global("b", t);
+    let a = Value::object(Opaque);
+    let b = Value::object(Opaque);
+    let globals = [a.clone(), b];
+    for (src, want) in [
+        ("a == b", false),
+        ("a != b", true),
+        ("a == a", true),
+        ("array_includes([a], b, 0)", false),
+        ("array_includes([b, a], a, 0)", true),
+        ("array_index_of([a], b, 0) == -1", true),
+        ("b _: [a]", false),
+        ("[a] == [b]", false),
+        ("(a, 1) == (a, 1)", true),
+    ] {
+        assert_eq!(eval_in(src, &env, &globals).await, Ok(want.into()), "{src}");
+    }
+}

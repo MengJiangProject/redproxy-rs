@@ -28,7 +28,7 @@ use regex::Regex;
 use super::builtins::{self, Builtin};
 use super::ir::{FnDef, LetDef, Node, NodeKind, Pattern};
 use super::types::Type;
-use super::value::{Closure, Function, HostFn, MAX_VALUE_DEPTH, Seq, Value};
+use super::value::{Closure, Function, HostFn, MAX_VALUE_DEPTH, NoValue, Seq, Value};
 use crate::parser::{BinOp, UnOp};
 
 /// Default maximum nesting of evaluation frames (compound expressions being
@@ -242,6 +242,18 @@ async fn scalar(code: &Arc<Code>, node: &Node, env: &Env, cx: &mut Cx<'_>) -> Re
 pub(crate) async fn force(v: Value) -> Result<Value> {
     match v {
         Value::Object(o) => o.value().await,
+        v => Ok(v),
+    }
+}
+
+/// Like [`force`], but keeps an object without a value
+/// ([`NoValue`]): such objects are compared by identity.
+pub(crate) async fn force_valued(v: Value) -> Result<Value> {
+    match v {
+        Value::Object(o) => match o.value().await {
+            Err(e) if e.is::<NoValue>() => Ok(Value::Object(o)),
+            r => r,
+        },
         v => Ok(v),
     }
 }
@@ -985,8 +997,8 @@ async fn values_equal_inner(a: &Value, b: &Value, cx: &mut Cx<'_>) -> Result<boo
             Ok(true)
         }
         (Value::Object(_), _) | (_, Value::Object(_)) => {
-            let a = force(a.clone()).await?;
-            let b = force(b.clone()).await?;
+            let a = force_valued(a.clone()).await?;
+            let b = force_valued(b.clone()).await?;
             if matches!(a, Value::Object(_)) || matches!(b, Value::Object(_)) {
                 return Ok(a == b);
             }
