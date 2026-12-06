@@ -150,73 +150,69 @@ impl CopyOperation {
         // Use source's read buffer as our transfer buffer to avoid allocation
         let mut buffer = vec![0u8; self.buffer_size];
 
+        let max_bytes = self.max_bytes;
+        let idle_timeout = self.idle_timeout;
+        let cancellation_token = self.cancellation_token.clone();
+
         loop {
-            tokio::select! {
-                // Main copy operation using raw streams
-                copy_result = async {
-                    // Calculate how much we can read
-                    let remaining = self.max_bytes.map(|max| max.saturating_sub(total_copied as usize));
-                    let to_read = match remaining {
-                        Some(0) => return Ok(0), // Reached limit
-                        Some(r) => std::cmp::min(r, buffer.len()),
-                        None => buffer.len(),
-                    };
-
-                    // Read directly from raw source stream (no double buffering)
-                    let bytes_read = raw_src.read(&mut buffer[..to_read]).await?;
-                    if bytes_read == 0 {
-                        return Ok(0); // EOF
-                    }
-
-                    // Write directly to raw destination stream (no double buffering)
+            // One read-then-write step. It is created once and polled until it finishes:
+            // the timeout and cancellation branches below must not drop it half way, or the
+            // bytes it already read would be lost.
+            let already = total_copied;
+            let step = async {
+                let remaining = max_bytes.map(|max| max.saturating_sub(already as usize));
+                let to_read = match remaining {
+                    Some(0) => return Ok::<usize, IoError>(0), // Reached limit
+                    Some(r) => std::cmp::min(r, buffer.len()),
+                    None => buffer.len(),
+                };
+                // Raw streams avoid double buffering
+                let bytes_read = raw_src.read(&mut buffer[..to_read]).await?;
+                if bytes_read > 0 {
                     raw_dst.write_all(&buffer[..bytes_read]).await?;
-                    total_copied += bytes_read as u64;
+                }
+                Ok(bytes_read)
+            };
+            tokio::pin!(step);
 
-                    // Real-time stats callback
-                    if let Some(ref mut callback) = self.stats_callback {
-                        callback(bytes_read);
-                    }
-
-                    Ok::<u64, IoError>(bytes_read as u64)
-                } => {
-                    match copy_result? {
-                        0 => break, // EOF or limit reached
-                        _ => {
-                            last_activity = std::time::Instant::now();
+            let bytes = loop {
+                tokio::select! {
+                    result = &mut step => break result?,
+                    _ = async {
+                        match &cancellation_token {
+                            Some(token) => token.cancelled().await,
+                            None => std::future::pending().await,
                         }
+                    } => {
+                        return Err(IoError::new(
+                            IoErrorKind::Interrupted,
+                            "Copy operation was cancelled"
+                        ));
                     }
-                }
-
-                // Check for cancellation
-                _ = async {
-                    if let Some(ref token) = self.cancellation_token {
-                        token.cancelled().await
-                    } else {
-                        std::future::pending().await // Never resolves if no token
-                    }
-                } => {
-                    return Err(IoError::new(
-                        IoErrorKind::Interrupted,
-                        "Copy operation was cancelled"
-                    ));
-                }
-
-                // Check for idle timeout
-                _ = async {
-                    if let Some(ref mut timer) = interval {
-                        timer.tick().await
-                    } else {
-                        std::future::pending().await // Never resolves if no timeout
-                    }
-                } => {
-                    if let Some(idle_timeout) = self.idle_timeout
-                        && last_activity.elapsed() > idle_timeout {
-                            return Err(IoError::new(
-                                IoErrorKind::TimedOut,
-                                "Copy operation idle timeout"
-                            ));
+                    _ = async {
+                        match interval.as_mut() {
+                            Some(timer) => { timer.tick().await; }
+                            None => std::future::pending::<()>().await,
                         }
+                    } => {
+                        if let Some(idle_timeout) = idle_timeout
+                            && last_activity.elapsed() > idle_timeout {
+                                return Err(IoError::new(
+                                    IoErrorKind::TimedOut,
+                                    "Copy operation idle timeout"
+                                ));
+                            }
+                    }
                 }
+            };
+
+            if bytes == 0 {
+                break; // EOF or limit reached
+            }
+            total_copied += bytes as u64;
+            last_activity = std::time::Instant::now();
+            if let Some(ref mut callback) = self.stats_callback {
+                callback(bytes);
             }
         }
 
@@ -314,74 +310,73 @@ impl CopyOperation {
             None
         };
 
+        let buffer_size = self.buffer_size;
+        let idle_timeout = self.idle_timeout;
+        let cancellation_token = self.cancellation_token.clone();
+
         while bytes_left > 0 {
-            tokio::select! {
-                // Main splice operation
-                splice_result = async {
-                    // Splice from src to pipe
-                    let to_transfer = bytes_left.min(self.buffer_size);
-                    let bytes_read = async_splice(&mut src_async_fd, &pipe_write, to_transfer, bytes_left > to_transfer)
-                        .await.map_err(|e| {
-                            IoError::other(format!("Splice read failed: {}", e))
-                        })?;
+            // One splice-in/splice-out step, polled until it finishes so a timer tick cannot
+            // abandon data that is already in the pipe.
+            let left = bytes_left;
+            let step = async {
+                let to_transfer = left.min(buffer_size);
+                let bytes_read = async_splice(
+                    &mut src_async_fd,
+                    &pipe_write,
+                    to_transfer,
+                    left > to_transfer,
+                )
+                .await
+                .map_err(|e| IoError::other(format!("Splice read failed: {}", e)))?;
+                if bytes_read == 0 {
+                    return Ok::<u64, IoError>(0); // EOF
+                }
+                async_splice(&mut pipe_read, &dst_async_fd, bytes_read, false)
+                    .await
+                    .map_err(|e| IoError::other(format!("Splice write failed: {}", e)))?;
+                Ok(bytes_read as u64)
+            };
+            tokio::pin!(step);
 
-                    if bytes_read == 0 {
-                        return Ok::<u64, IoError>(0); // EOF
+            let bytes_transferred = loop {
+                tokio::select! {
+                    result = &mut step => break result?,
+                    _ = async {
+                        match &cancellation_token {
+                            Some(token) => token.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        return Err(IoError::new(
+                            IoErrorKind::Interrupted,
+                            "Splice operation was cancelled"
+                        ));
                     }
-
-                    // Splice from pipe to dst
-                    async_splice(&mut pipe_read, &dst_async_fd, bytes_read, false)
-                        .await.map_err(|e| {
-                            IoError::other(format!("Splice write failed: {}", e))
-                        })?;
-
-                    Ok(bytes_read as u64)
-                } => {
-                    match splice_result? {
-                        0 => break, // EOF
-                        bytes_transferred => {
-                            total_copied += bytes_transferred;
-                            bytes_left = bytes_left.saturating_sub(bytes_transferred as usize);
-                            last_activity = std::time::Instant::now();
-
-                            // Real-time stats callback
-                            if let Some(ref mut callback) = self.stats_callback {
-                                callback(bytes_transferred as usize);
+                    _ = async {
+                        match interval.as_mut() {
+                            Some(timer) => { timer.tick().await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        if let Some(idle_timeout) = idle_timeout
+                            && last_activity.elapsed() > idle_timeout {
+                                return Err(IoError::new(
+                                    IoErrorKind::TimedOut,
+                                    "Splice operation idle timeout"
+                                ));
                             }
-                        }
                     }
                 }
+            };
 
-                // Check for cancellation
-                _ = async {
-                    if let Some(ref token) = self.cancellation_token {
-                        token.cancelled().await
-                    } else {
-                        std::future::pending().await
-                    }
-                } => {
-                    return Err(IoError::new(
-                        IoErrorKind::Interrupted,
-                        "Splice operation was cancelled"
-                    ));
-                }
-
-                // Check for idle timeout
-                _ = async {
-                    if let Some(ref mut timer) = interval {
-                        timer.tick().await
-                    } else {
-                        std::future::pending().await
-                    }
-                } => {
-                    if let Some(idle_timeout) = self.idle_timeout
-                        && last_activity.elapsed() > idle_timeout {
-                            return Err(IoError::new(
-                                IoErrorKind::TimedOut,
-                                "Splice operation idle timeout"
-                            ));
-                        }
-                }
+            if bytes_transferred == 0 {
+                break; // EOF
+            }
+            total_copied += bytes_transferred;
+            bytes_left = bytes_left.saturating_sub(bytes_transferred as usize);
+            last_activity = std::time::Instant::now();
+            if let Some(ref mut callback) = self.stats_callback {
+                callback(bytes_transferred as usize);
             }
         }
 
@@ -995,5 +990,56 @@ mod tests {
 
         assert_eq!(bytes_copied, test_data.len() as u64);
         assert_eq!(&*dst_data_ref.lock().unwrap(), &test_data);
+    }
+
+    /// A timer tick while a write is blocked on a slow receiver must not drop the bytes
+    /// that were already read from the source.
+    #[tokio::test]
+    async fn timeout_checks_do_not_drop_pending_writes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let payload: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
+
+        let (src_inner, mut src_feed) = tokio::io::duplex(64 * 1024);
+        // A tiny pipe towards the receiver, so each write blocks until it reads
+        let (dst_inner, mut receiver) = tokio::io::duplex(512);
+        src_feed.write_all(&payload).await.unwrap();
+        drop(src_feed);
+
+        let copy = tokio::spawn(
+            CopyOperation::new(
+                crate::io::make_buffered_stream(src_inner),
+                crate::io::make_buffered_stream(dst_inner),
+            )
+            .disable_splice()
+            .max_bytes(payload.len())
+            .idle_timeout(std::time::Duration::from_secs(30))
+            .execute(),
+        );
+
+        // Stay idle long enough for timer ticks to fire while a write is pending
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let mut received = Vec::new();
+        let read = async {
+            let mut buf = [0u8; 4096];
+            while received.len() < payload.len() {
+                let n = receiver.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), read).await;
+        let (copied, _, _) = tokio::time::timeout(std::time::Duration::from_secs(3), copy)
+            .await
+            .expect("copy did not finish")
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied as usize, payload.len());
+        assert!(
+            received == payload,
+            "received {} bytes, content differs",
+            received.len()
+        );
     }
 }
