@@ -727,26 +727,25 @@ If using `format: {script: "..."}` for `accessLog` in `config.yaml`.
     *Output Example:*
     `src=192.168.1.50:12345 dst=example.com:80 listener=http_listener connector=direct_connector`
 
-2.  **Custom structured log using `strcat`:**
+2.  **Integers, booleans and optional parts:**
     ```milu
     # Milu script for accessLog format:
     let
-        timestamp_placeholder = "TODO_GET_TIMESTAMP_FUNCTION"; # Assuming a timestamp function isn't available yet
-        log_parts = [
-            "[", timestamp_placeholder, "] ",
-            "Source: ", request.source, ", ",
-            "Target: ", request.target, ", ",
-            "TargetType: ", request.target.type, ", ",
-            "Listener: ", request.listener,
-            if request.connector != "" then `, Connector: ${request.connector}` else ""
-        ]
+        via = if request.connector != "" then ` via ${request.connector}` else ""
     in
-        strcat(log_parts)
+        `${request.source.host} -> ${request.target.host}:${request.target.port} tls=${request.target.port == 443}${via}`
     ```
     *Output Example (if `request.connector` is set):*
-    `[TODO_GET_TIMESTAMP_FUNCTION] Source: 10.1.1.10:54321, Target: api.example.com:443, TargetType: domain, Listener: https_listener, Connector: upstream_proxy`
+    `10.1.1.10 -> api.example.com:443 tls=true via upstream_proxy`
 
     *Output Example (if `request.connector` is empty):*
-    `[TODO_GET_TIMESTAMP_FUNCTION] Source: 10.1.1.10:54321, Target: api.example.com:443, TargetType: domain, Listener: https_listener`
+    `10.1.1.10 -> api.example.com:443 tls=true`
+
+3.  **Concatenating parts with `strcat`:**
+    ```milu
+    strcat(["Source: ", request.source, ", Target: ", request.target, ", TargetType: ", request.target.type])
+    ```
+    *Output Example:*
+    `Source: 10.1.1.10:54321, Target: api.example.com:443, TargetType: domain`
 
 *(Note: The availability of specific fields like `request.connector` might depend on when the log entry is generated in the proxy's lifecycle.)*

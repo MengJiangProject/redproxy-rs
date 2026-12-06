@@ -364,4 +364,21 @@ mod tests {
             assert!(e.message().contains(want), "{src}: {e}");
         }
     }
+
+    /// The access-log examples of MILU_LANG_GUIDE.md §3.2.
+    #[tokio::test]
+    async fn guide_access_log_examples() {
+        let via = "let via = if request.connector != \"\" then ` via ${request.connector}` else \"\" in \
+                   `${request.source.host} -> ${request.target.host}:${request.target.port} \
+                   tls=${request.target.port == 443}${via}`";
+        assert_eq!(
+            eval(via).await,
+            "192.168.1.23 -> example.com:443 tls=true".into()
+        );
+        let parts = r#"strcat(["Source: ", request.source, ", Target: ", request.target, ", TargetType: ", request.target.type])"#;
+        assert_eq!(
+            eval(parts).await,
+            "Source: 192.168.1.23:51234, Target: example.com:443, TargetType: domain".into()
+        );
+    }
 }
