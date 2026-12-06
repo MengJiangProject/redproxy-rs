@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`httpx` listener and connector**: unified HTTP/1.1 implementation with keep-alive, CONNECT tunnels, forward proxying, WebSocket upgrade handling and proxy authentication.
 - **HTTP/2 on the `httpx` listener**: ALPN `h2` on TLS and h2c prior knowledge on cleartext, on the same port as HTTP/1.1. Each HTTP/2 stream is its own request context (rules, connectors, statistics, access log). `CONNECT` streams become tunnels; other requests are forwarded to the next hop as HTTP/1.1, with `100 Continue` relayed. `maxConcurrentStreams` and `initialWindowSize` apply.
 - **HTTP/3 on the `httpx` listener** (`h3` cargo feature, on by default): QUIC on a UDP socket, by default on the same port number as the TCP listener, with the listener's TLS configuration. HTTP/3 requests are handled like HTTP/2 ones (tunnels, forwarding as HTTP/1.1, 100 Continue).
+- **HTTP/2 on the `httpx` connector** (`protocol.type: h2`): every request is a `CONNECT` stream on a connection to the upstream proxy that is shared by concurrent tunnels, over TLS with ALPN `h2` or cleartext with prior knowledge. Connections are opened as needed up to `pool.max_connections`, respect the server's stream limit and `max_concurrent_streams`, are pinged to detect dead peers, and are closed after `pool.idle_timeout_secs` without tunnels. `enable_forward_proxy` is not supported with `h2`.
 
 ### Changed
 - `httpx` listener: `http3.bind` defaults to the TCP `bind` address, and may use the same port number; `udp.enable` no longer gates HTTP/3.
@@ -20,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/1.1 forwarding also removes `Keep-Alive`, `Proxy-Connection` and fields named in `Connection`, and keeps `Trailer`. `Via` records the received version.
 
 ### Fixed
+- Tunnels and other copied connections pass a half-close on: when one side ends its stream, the other side's sending half is closed (TCP `FIN`, HTTP/2 `END_STREAM`). The other direction keeps flowing until it ends too. Before, the far side was not told, and the connection stayed open until the idle timeout. This broke with the I/O rewrite in 0.8.0 (#423).
 - `http` connector: CONNECT requests from an `httpx` listener are sent upstream as CONNECT instead of taking the forward-proxy path (HTTPS through this combination failed).
 
 ## [0.10.0] - 2025-09-07

@@ -8,6 +8,9 @@ use crate::{
     connectors::{Connector, ConnectorRef},
     context::{ContextRef, IOBufStream, make_buffered_stream},
     protocols::http::context_ext::HttpContextExt,
+    protocols::http::http2::client::{
+        ClientSettings, Http2Upstream, PoolSettings as Http2PoolSettings,
+    },
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -15,11 +18,10 @@ use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use tracing::{debug, info};
 
-/// HTTP/2 settings configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// HTTP/2 settings sent to the upstream proxy. Server push is always disabled.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Http2Settings {
     pub header_table_size: Option<u32>,
-    pub enable_push: Option<bool>,
     pub max_frame_size: Option<u32>,
     pub initial_window_size: Option<u32>,
 }
@@ -115,7 +117,8 @@ impl HttpProtocolConfig {
     pub fn requires_tls(&self) -> bool {
         match self {
             HttpProtocolConfig::Http1 { .. } => false,
-            HttpProtocolConfig::Http2 { .. } => true,
+            // Without TLS, HTTP/2 is spoken with prior knowledge (h2c)
+            HttpProtocolConfig::Http2 { .. } => false,
             HttpProtocolConfig::Http3 { .. } => true,
             HttpProtocolConfig::Http1OverQuic { .. } => true,
         }
@@ -203,7 +206,8 @@ where
     socket_ops: Arc<S>,
     // Connection pools for different protocols
     h1_pool: Option<Arc<DefaultConnectionPool<Http1ConnectionManager>>>,
-    h2_pool: Option<Arc<DefaultConnectionPool<Http2ConnectionManager>>>,
+    /// Connections to an HTTP/2 upstream, which carry the tunnels as streams
+    h2: Option<Arc<Http2Upstream>>,
 }
 
 impl<S: SocketOps> std::fmt::Debug for HttpxConnector<S> {
@@ -211,7 +215,7 @@ impl<S: SocketOps> std::fmt::Debug for HttpxConnector<S> {
         f.debug_struct("HttpxConnector")
             .field("config", &self.config)
             .field("h1_pool", &self.h1_pool.as_ref().map(|_| "<pool>"))
-            .field("h2_pool", &self.h2_pool.as_ref().map(|_| "<pool>"))
+            .field("h2", &self.h2.as_ref().map(|_| "<connections>"))
             .finish()
     }
 }
@@ -241,40 +245,56 @@ impl<S: SocketOps> HttpxConnector<S> {
             None
         };
 
-        let h2_pool =
-            if matches!(config.protocol, HttpProtocolConfig::Http2 { .. }) && config.pool.enable {
-                let pool_config = crate::common::connection_pool::PoolConfig {
-                    max_connections_per_host: config.pool.max_connections as u32,
-                    max_total_connections: (config.pool.max_connections * 10) as u32,
-                    max_idle_time: Duration::from_secs(config.pool.idle_timeout_secs),
-                    max_lifetime: Duration::from_secs(300),
-                    cleanup_interval: Duration::from_secs(30),
-                    max_requests_per_connection: None, // HTTP/2 uses multiplexing
-                };
-                Some(Arc::new(DefaultConnectionPool::new(
-                    pool_config,
-                    Http2ConnectionManager::new(config.clone()),
+        let h2 = match &config.protocol {
+            HttpProtocolConfig::Http2 {
+                max_concurrent_streams,
+                settings,
+            } => {
+                let settings = settings.clone().unwrap_or_default();
+                Some(Arc::new(Http2Upstream::new(
+                    config.name.clone(),
+                    ClientSettings {
+                        header_table_size: settings.header_table_size,
+                        max_frame_size: settings.max_frame_size,
+                        initial_window_size: settings.initial_window_size,
+                        max_concurrent_streams: *max_concurrent_streams,
+                    },
+                    Http2PoolSettings {
+                        enable: config.pool.enable,
+                        max_connections: config.pool.max_connections,
+                        idle_timeout: config.pool.idle_timeout(),
+                    },
                 )))
-            } else {
-                None
-            };
+            }
+            _ => None,
+        };
 
         Self {
             config,
             socket_ops,
             h1_pool,
-            h2_pool,
+            h2,
         }
     }
 
     /// Validate configuration
     pub fn validate(&self) -> Result<()> {
-        if !matches!(self.config.protocol, HttpProtocolConfig::Http1 { .. }) {
-            bail!(
-                "{}: protocol '{}' is not implemented yet; only HTTP/1.1 is supported",
+        match &self.config.protocol {
+            HttpProtocolConfig::Http1 { .. } => {}
+            HttpProtocolConfig::Http2 { .. } => {
+                if self.config.enable_forward_proxy {
+                    bail!(
+                        "{}: enable_forward_proxy is not supported with protocol 'h2' yet; \
+                         requests are sent through CONNECT tunnels",
+                        self.config.name
+                    );
+                }
+            }
+            other => bail!(
+                "{}: protocol '{}' is not implemented yet; only http/1.1 and h2 are supported",
                 self.config.name,
-                self.config.protocol.protocol_id()
-            );
+                other.protocol_id()
+            ),
         }
         // Check if TLS is required but not configured
         if self.config.protocol.requires_tls() && self.config.tls.is_none() {
@@ -284,6 +304,40 @@ impl<S: SocketOps> HttpxConnector<S> {
             );
         }
         Ok(())
+    }
+
+    /// Open a transport to the upstream proxy: TCP, then TLS if configured
+    async fn dial(&self) -> Result<Box<dyn crate::context::IOStream>> {
+        let socket_ops = self.socket_ops.as_ref();
+        let addrs = resolve_with_timeout(
+            socket_ops,
+            &self.config.server,
+            self.config.resolve_timeout_secs,
+        )
+        .await?;
+        let server_addr = addrs
+            .first()
+            .ok_or_else(|| anyhow!("No address found for proxy server {}", self.config.server))?;
+        let proxy_addr = std::net::SocketAddr::new(*server_addr, self.config.port);
+
+        debug!(
+            "{}: Connecting to proxy server at {}",
+            self.config.name, proxy_addr
+        );
+        let (stream, _local_addr, _peer_addr) = socket_ops.tcp_connect(proxy_addr, None).await?;
+
+        match &self.config.tls {
+            Some(tls_config) => {
+                debug!(
+                    "{}: Performing TLS handshake with the proxy",
+                    self.config.name
+                );
+                socket_ops
+                    .tls_handshake_client(stream, &self.config.server, tls_config)
+                    .await
+            }
+            None => Ok(stream),
+        }
     }
 
     /// Connect using HTTP/1.1 protocol
@@ -371,35 +425,7 @@ impl<S: SocketOps> HttpxConnector<S> {
         }
 
         // Direct connection to proxy server (not target!)
-        let socket_ops = self.socket_ops.as_ref();
-        let addrs = resolve_with_timeout(
-            socket_ops,
-            &self.config.server,
-            self.config.resolve_timeout_secs,
-        )
-        .await?;
-        let server_addr = addrs
-            .first()
-            .ok_or_else(|| anyhow!("No address found for proxy server {}", self.config.server))?;
-        let proxy_addr = std::net::SocketAddr::new(*server_addr, self.config.port);
-
-        debug!(
-            "{}: Connecting to proxy server at {}",
-            self.config.name, proxy_addr
-        );
-        let (stream, _local_addr, _peer_addr) = socket_ops.tcp_connect(proxy_addr, None).await?;
-
-        let stream = if let Some(tls_config) = &self.config.tls {
-            debug!(
-                "{}: Performing TLS handshake for HTTP/1.1 proxy connection",
-                self.config.name
-            );
-            self.socket_ops
-                .tls_handshake_client(stream, &self.config.server, tls_config)
-                .await?
-        } else {
-            stream
-        };
+        let stream = self.dial().await?;
 
         // Handle CONNECT tunneling through proxy
         if is_connect {
@@ -506,35 +532,33 @@ impl<S: SocketOps> HttpxConnector<S> {
         Ok(())
     }
 
-    /// Connect using HTTP/2 protocol
+    /// Connect using HTTP/2: a `CONNECT` stream on a shared connection to the proxy.
+    /// Every request goes through the tunnel, as with HTTP/1.1 and forwarding disabled.
     async fn connect_http2(&self, ctx: ContextRef, target: &TargetAddress) -> Result<()> {
-        debug!("{}: Connecting via HTTP/2 to {}", self.config.name, target);
+        let upstream = self
+            .h2
+            .as_ref()
+            .ok_or_else(|| anyhow!("{}: HTTP/2 is not configured", self.config.name))?;
+        debug!(
+            "{}: Opening HTTP/2 CONNECT tunnel to {} through {}:{}",
+            self.config.name, target, self.config.server, self.config.port
+        );
+        let credentials = self
+            .config
+            .auth
+            .as_ref()
+            .map(|auth| format!("{}:{}", auth.username, auth.password));
+        let stream = upstream
+            .connect(&target.to_string(), credentials.as_deref(), || self.dial())
+            .await?;
 
-        // Set HTTP/2 context properties for when implementation is complete
-        {
-            let mut ctx_write = ctx.write().await;
-            ctx_write
-                .set_http_protocol(self.config.protocol.protocol_id())
-                .set_http_forward_proxy(self.config.enable_forward_proxy)
-                .set_http_keep_alive(self.config.protocol.supports_keep_alive());
-
-            // Set HTTP/2 specific properties from protocol config
-            if let HttpProtocolConfig::Http2 {
-                max_concurrent_streams,
-                ..
-            } = &self.config.protocol
-                && let Some(max_streams) = max_concurrent_streams
-            {
-                ctx_write.set_http2_max_concurrent_streams(*max_streams);
-            }
-
-            // Set connection pool key
-            let pool_key = format!("h2://{}", target);
-            ctx_write.set_http_pool_key(&pool_key);
-        }
-
-        // TODO: Implement HTTP/2 connection with h2 crate
-        todo!("HTTP/2 connector implementation with h2 crate and connection pooling");
+        let mut ctx_write = ctx.write().await;
+        ctx_write.set_server_stream(stream);
+        ctx_write
+            .set_http_protocol(self.config.protocol.protocol_id())
+            .set_http_forward_proxy(false)
+            .set_http_keep_alive(false);
+        Ok(())
     }
 
     /// Connect using HTTP/3 protocol
@@ -599,6 +623,9 @@ impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
 
     async fn init(&mut self) -> Result<()> {
         if let Some(tls) = self.config.tls.as_mut() {
+            if matches!(self.config.protocol, HttpProtocolConfig::Http2 { .. }) {
+                tls.set_alpn_protocols(vec![b"h2".to_vec()]);
+            }
             tls.init()?;
             // The connection pools were built with a copy of the uninitialized config
             *self = Self::new(self.config.clone(), self.socket_ops.clone());
@@ -624,10 +651,26 @@ impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
         // Everything up to a usable upstream stream (DNS, TCP, TLS, CONNECT handshake, pool)
         // is bounded by connect_timeout_secs and stops when the context is cancelled.
         let establish = async {
+            let connect = async {
+                match &self.config.protocol {
+                    HttpProtocolConfig::Http1 { .. } => {
+                        self.connect_http1(ctx.clone(), &target).await
+                    }
+                    HttpProtocolConfig::Http2 { .. } => {
+                        self.connect_http2(ctx.clone(), &target).await
+                    }
+                    HttpProtocolConfig::Http3 { .. } => {
+                        self.connect_http3(ctx.clone(), &target).await
+                    }
+                    HttpProtocolConfig::Http1OverQuic { .. } => {
+                        self.connect_h1_over_quic(ctx.clone(), &target).await
+                    }
+                }
+            };
             if connect_timeout.is_zero() {
-                self.connect_http1(ctx.clone(), &target).await
+                connect.await
             } else {
-                tokio::time::timeout(connect_timeout, self.connect_http1(ctx.clone(), &target))
+                tokio::time::timeout(connect_timeout, connect)
                     .await
                     .map_err(|_| {
                         anyhow!(
@@ -640,20 +683,12 @@ impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
             }
         };
 
-        // Route to appropriate protocol handler
-        match &self.config.protocol {
-            HttpProtocolConfig::Http1 { .. } => tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => {
-                    bail!("cancelled while connecting to upstream proxy");
-                }
-                result = establish => result?,
-            },
-            HttpProtocolConfig::Http2 { .. } => self.connect_http2(ctx.clone(), &target).await?,
-            HttpProtocolConfig::Http3 { .. } => self.connect_http3(ctx.clone(), &target).await?,
-            HttpProtocolConfig::Http1OverQuic { .. } => {
-                self.connect_h1_over_quic(ctx.clone(), &target).await?
+        tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => {
+                bail!("cancelled while connecting to upstream proxy");
             }
+            result = establish => result?,
         }
 
         // Note: ctx.on_connect() is called by server.rs:460, not here
@@ -756,63 +791,6 @@ impl Clone for Http1ConnectionManager {
     }
 }
 
-#[derive(Debug)]
-struct Http2ConnectionManager {
-    config: HttpxConnectorConfig,
-}
-
-impl Http2ConnectionManager {
-    fn new(config: HttpxConnectorConfig) -> Self {
-        Self { config }
-    }
-}
-
-#[async_trait]
-impl ConnectionManager for Http2ConnectionManager {
-    type Connection = IOBufStream;
-    type Key = TargetAddress;
-
-    async fn create(&self, _key: &Self::Key, _ctx: ContextRef) -> Result<Self::Connection> {
-        todo!("HTTP/2 connection manager implementation")
-    }
-
-    async fn is_valid(&self, _conn: &mut Self::Connection) -> Result<bool> {
-        // For HTTP/2, we could send a PING frame to check
-        Ok(true)
-    }
-
-    async fn recycle(&self, _conn: &mut Self::Connection) -> Result<()> {
-        // For HTTP/2, no special recycling needed (streams are independent)
-        Ok(())
-    }
-
-    fn is_reusable(&self, _conn: &Self::Connection) -> bool {
-        // HTTP/2 connections are highly reusable through multiplexing
-        true
-    }
-
-    fn max_requests_per_connection(&self, _conn: &Self::Connection) -> Option<u32> {
-        // HTTP/2 can handle many concurrent streams
-        if let HttpProtocolConfig::Http2 {
-            max_concurrent_streams,
-            ..
-        } = &self.config.protocol
-        {
-            *max_concurrent_streams
-        } else {
-            None
-        }
-    }
-}
-
-impl Clone for Http2ConnectionManager {
-    fn clone(&self) -> Self {
-        Self {
-            config: self.config.clone(),
-        }
-    }
-}
-
 // Helper functions for defaults
 fn default_true() -> bool {
     true
@@ -887,7 +865,7 @@ mod tests {
         };
         assert_eq!(h2_config.protocol_id(), "h2");
         assert!(h2_config.supports_keep_alive());
-        assert!(h2_config.requires_tls());
+        assert!(!h2_config.requires_tls(), "h2c with prior knowledge");
 
         // Test H3 config
         let h3_config = HttpProtocolConfig::Http3 { quic: None };
@@ -915,12 +893,24 @@ mod tests {
 
     #[test]
     fn test_unimplemented_protocols_rejected_at_config_load() {
-        for proto in ["h2", "h3", "http1-over-quic"] {
+        for proto in ["h3", "http1-over-quic"] {
             let yaml = format!("name: t\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: {proto}\n");
             let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
             // Must fail with an error, never reach a todo!() at connect time.
             assert!(from_value(&value).is_err(), "{proto} should be rejected");
         }
+    }
+
+    #[test]
+    fn h2_is_accepted_but_only_for_connect_tunnels() {
+        let load = |extra: &str| {
+            let yaml =
+                format!("name: t\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: h2\n{extra}");
+            from_value(&serde_yaml_ng::from_str(&yaml).unwrap())
+        };
+        assert!(load("").is_ok());
+        let err = load("enable_forward_proxy: true\n").err().unwrap();
+        assert!(err.to_string().contains("enable_forward_proxy"), "{err}");
     }
 
     fn connector_from_yaml<S: SocketOps>(yaml: &str, ops: Arc<S>) -> HttpxConnector<S> {
