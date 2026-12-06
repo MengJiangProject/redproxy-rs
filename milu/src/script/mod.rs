@@ -21,9 +21,6 @@ mod ir;
 mod types;
 mod value;
 
-#[cfg(test)]
-mod tests;
-
 pub use compile::{
     CompileError, MAX_CHECK_DEPTH, MAX_INSTANTIATIONS, Program, compile, compile_expr,
 };
@@ -36,3 +33,6 @@ pub use value::{Closure, Function, HostFn, HostFunction, HostObject, MAX_VALUE_D
 pub fn builtin_names() -> impl Iterator<Item = &'static str> {
     builtins::Builtin::names()
 }
+
+#[cfg(test)]
+mod tests;

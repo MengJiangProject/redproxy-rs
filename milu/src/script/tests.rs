@@ -7,9 +7,10 @@ use std::thread;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use tokio::runtime;
+use tokio::{runtime, spawn};
 
 use super::*;
+use Want::{E, V};
 
 fn rt() -> runtime::Runtime {
     runtime::Builder::new_current_thread().build().unwrap()
@@ -166,8 +167,6 @@ enum Want {
     /// Fails (at compile or evaluation time) with this substring.
     E(&'static str),
 }
-
-use Want::{E, V};
 
 /// Helpers used by the rows below.
 const PRELUDE: &str = "let add_one(x) = x + 1; to_str(x) = to_string(x); sum(a, b) = a + b; \
@@ -817,7 +816,7 @@ async fn concurrent_evaluations() {
     let mut tasks = Vec::new();
     for _ in 0..8 {
         let p = prog.clone();
-        tasks.push(tokio::spawn(async move { p.eval(&[]).await.unwrap() }));
+        tasks.push(spawn(async move { p.eval(&[]).await.unwrap() }));
     }
     for t in tasks {
         assert_eq!(t.await.unwrap(), 1275.into());

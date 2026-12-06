@@ -8,9 +8,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use regex::Regex;
+use regex::{Regex, escape};
 
-use super::compile::{TyErr, Typer};
+use super::compile::{TyErr, Typer, compatible, join};
 use super::eval::{Cx, RegexCache, call_value, force, new_seq, push_str, values_equal};
 use super::types::Type;
 use super::value::Value;
@@ -264,7 +264,7 @@ fn elem(name: &str, t: &Type) -> Result<Type, TyErr> {
 }
 
 fn expect_bool(what: &str, t: &Type) -> Result<(), TyErr> {
-    if !super::compile::compatible(t, &Type::Boolean) {
+    if !compatible(t, &Type::Boolean) {
         return msg(format!("{what} function must return a boolean, got {t}"));
     }
     Ok(())
@@ -278,7 +278,7 @@ pub fn type_of(b: Builtin, args: &[Type], typer: &mut dyn Typer) -> Result<Type,
         if matches!(p, P::Any | P::Func | P::Arr) {
             continue;
         }
-        if !super::compile::compatible(t, &param_type(*p)) {
+        if !compatible(t, &param_type(*p)) {
             return msg(format!(
                 "argument {name} type mismatch, required: {} provided: {t}",
                 param_type(*p)
@@ -351,7 +351,7 @@ pub fn type_of(b: Builtin, args: &[Type], typer: &mut dyn Typer) -> Result<Type,
             let mut acc = args[1].clone();
             for _ in 0..8 {
                 let r = typer.call_type(&args[2], vec![acc.clone(), e.clone()])?;
-                let Some(j) = super::compile::join(&acc, &r) else {
+                let Some(j) = join(&acc, &r) else {
                     return msg(format!(
                         "reduce function returns {r}, but the accumulator is {acc}"
                     ));
@@ -508,7 +508,7 @@ async fn call_inner(
             if p.is_empty() {
                 return Ok(a[0].clone());
             }
-            let r = cache.get(&regex::escape(p))?;
+            let r = cache.get(&escape(p))?;
             let out = r.replacen(s, 1, a[2].as_str()?);
             limit(out.into_owned())?
         }
