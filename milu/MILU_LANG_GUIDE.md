@@ -30,6 +30,7 @@ Milu supports the following fundamental data types:
 
 -   **Integer**: Represents 64-bit signed integers.
     -   **Decimal**: `123`, `0`, `-42`
+    -   Arithmetic is checked: any result outside the 64-bit signed range is a runtime error (`integer overflow in Plus`, ...), never a silent wrap-around.
     -   **Hexadecimal**: `0xFF`, `0xcafe` (case-insensitive prefix)
     -   **Octal**: `0o77`, `0o123` (case-insensitive prefix)
     -   **Binary**: `0b1010`, `0b11110000` (case-insensitive prefix)
@@ -147,6 +148,8 @@ Milu uses `let ... in ...` expressions to introduce local bindings (variables or
     ```milu
     let x = 10 in (let x = 20 in x) # Evaluates to 20
     ```
+-   Bindings in the same `let` block may refer to each other in any order (`let a = b; b = 1 in a` is `1`); they are evaluated lazily on first use.
+-   A binding that (directly or through other bindings) needs its own value is a runtime error naming the cycle, e.g. `let a = a in a` fails with `cyclic binding: a -> a`, and `let a = b; b = a in a` with `cyclic binding: a -> b -> a`. Type checking reports the same error.
 -   Bindings are resolved lexically. An expression on the right-hand side of a binding (e.g., `let a = 1; b = a + 1 in ...`) refers to names defined in outer scopes or earlier in the *same* `let` block *if the language were eagerly evaluating or had specific support for sequential dependency within the block*. However, Milu's `let` block bindings are typically resolved against the outer scope *at the time of definition for the RHS expressions*, unless function closures are involved. For simple variable bindings, it's best to assume RHS expressions see the outer scope or previously fully defined variables in the same block.
     *Example:*
     ```milu
@@ -193,13 +196,14 @@ Milu provides conditional evaluation through `if-then-else` expressions.
         in
             add(5, 3) # Evaluates to 8
         ```
-    -   Functions are first-class citizens and capture their lexical environment (closures).
+    -   Functions are first-class citizens and capture their lexical environment (closures). *(Known limitation: returning a nested function and calling it later, e.g. `f(1)(2)`, does not work yet — BEA-19.)*
     -   Recursive functions are supported:
         ```milu
         let factorial(n) = if n == 0 then 1 else n * factorial(n - 1)
         in
             factorial(5) # Evaluates to 120
         ```
+    -   **Recursion limit**: evaluation is bounded to 256 nested evaluation frames per script (`MAX_EVAL_DEPTH`). Each level of user recursion typically uses about two frames (the call plus the `if`), so recursion depth tops out around 120. Exceeding the limit is a runtime error (`recursion limit exceeded`) rather than a crash; the same applies to very long chains of bindings during type checking.
     -   Currently, explicit type annotations for parameters or return types in function definitions are not supported in the syntax. Type inference is used.
 
 -   **Function Calls**:
@@ -269,6 +273,7 @@ These operators work on Integer operands.
         -   `15 % 4` evaluates to `3`.
         -   `5 + 3` evaluates to `8`.
         -   `5 - 3` evaluates to `2`.
+    -   Errors: division or remainder by zero, and any result that does not fit in a signed 64-bit integer (e.g. `9223372036854775807 + 1`, `(-9223372036854775807 - 1) / -1`, `-(-9223372036854775807 - 1)`), are runtime errors such as `integer overflow in Plus`. Unary negation is checked the same way.
     -   *(Internal functions: `Multiply`, `Divide`, `Mod`, `Plus`, `Minus`)*
 
 ### 2.3. Bitwise Shift Operators
@@ -283,13 +288,14 @@ These operators work on Integer operands.
     -   Examples:
         -   `1 << 2` evaluates to `4`.
         -   `-8 >> 1` evaluates to `-4`.
-        -   `ShiftRightUnsigned(-8, 1)` (evaluates to `(-8 as u64) >> 1`, a large positive number).
+        -   `-8 >>> 1` evaluates to `9223372036854775804` (`(-8 as u64) >> 1`).
         -   `8 >>> 1` evaluates to `4`. (Same as `8 >> 1` for positive numbers).
+    -   Errors: a shift amount outside `0..=63` is a runtime error (`Shift amount for ShiftLeft ...`). Shifting bits out of the value is not an overflow error.
     -   *(Internal functions: `ShiftLeft`, `ShiftRight`, `ShiftRightUnsigned`)*
 
 ### 2.4. Comparison Operators
 
-These operators compare two values. For `==` and `!=`, if types are different, they return `false` and `true` respectively. For other comparison operators, operands are typically expected to be of the same compatible type (Integer, String).
+These operators compare two values. For `==` and `!=`, if types are different, they return `false` and `true` respectively. Arrays and tuples compare structurally (element by element, recursively): `[1, 2] == [1, 2]` and `(1, "a") == (1, "a")` are `true`, `[1, 2] == [2, 1]` is `false`. For other comparison operators, operands are typically expected to be of the same compatible type (Integer, String).
 
 -   **Less Than (`<`)**: `a < b`
 -   **Less Than Or Equal (`<=`)**: `a <= b`
@@ -328,6 +334,7 @@ These operators compare two values. For `==` and `!=`, if types are different, t
     -   Operands: `element` (Any) and `list` (Array).
     -   Description: Checks if `element` is present in the `list`. Requires `element` to be of the same type as the elements in `list`.
     -   Example: `2 _: [1, 2, 3]` evaluates to `true`.
+    -   Membership uses the same structural equality as `==`, so `[1, 2] _: [[0], [1, 2]]` and `(1, 2) _: [(3, 4), (1, 2)]` are `true`.
     -   *(Internal function: `IsMemberOf`)*
 
 ### 2.7. Bitwise Logical Operators
