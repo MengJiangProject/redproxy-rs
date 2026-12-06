@@ -49,7 +49,7 @@ async fn start_origin() -> SocketAddr {
                             }
                         };
                         let line = format!(
-                            "method={} target={} version={:?} host={} via={} xff={} proxy-auth={} cookie-fields={} cookie={} expect={}",
+                            "method={} target={} version={:?} host={} via={} xff={} proxy-auth={} cookie-fields={} cookie={} expect={} cl={} te={}",
                             req.method(),
                             req.uri(),
                             req.version(),
@@ -60,6 +60,8 @@ async fn start_origin() -> SocketAddr {
                             req.headers().get_all("cookie").iter().count(),
                             header("cookie"),
                             header("expect"),
+                            header("content-length"),
+                            header("transfer-encoding"),
                         );
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         let text = format!("{}\nbody-bytes={}\n", line, body.len());
@@ -776,4 +778,36 @@ async fn h2c_slow_but_steady_reader_is_not_cut_off() {
         let _ = body.flow_control().release_capacity(chunk.len());
     }
     assert_eq!(received, SIZE);
+}
+
+#[tokio::test]
+async fn h2c_known_lengths_are_kept_for_uploads_and_head_responses() {
+    let origin = start_origin().await;
+    let sized = start_sized_origin(1234).await;
+    let proxy = start_proxy().await;
+    let mut client = h2_client(proxy.addr).await;
+
+    // An upload with content-length is not turned into a chunked upload
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{origin}/upload"))
+        .header("content-length", "7")
+        .body(body(b"payload"))
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    let text = text(resp).await;
+    assert!(
+        text.contains("cl=7 te=-") && text.contains("body-bytes=7"),
+        "{text}"
+    );
+
+    // A HEAD response keeps the representation's length
+    let req = Request::builder()
+        .method(Method::HEAD)
+        .uri(format!("http://{sized}/head"))
+        .body(body(b""))
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("content-length").unwrap(), "1234");
 }

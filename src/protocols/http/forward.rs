@@ -38,8 +38,10 @@ pub enum NextHop<'a> {
 /// What the outgoing message keeps that the HTTP/1.1 wire format carries
 #[derive(Debug, Clone, Copy)]
 pub struct WireOptions {
-    /// Keep `Transfer-Encoding` / `Content-Length`: the body is passed through unchanged.
-    /// False when the body is re-framed (HTTP/2 or HTTP/3 on one side).
+    /// Keep `Transfer-Encoding`: the body is passed through unchanged. False when the
+    /// body is re-framed (HTTP/2 or HTTP/3 on one side); `Content-Length` stays then,
+    /// because it is end-to-end (it gives the length of an upload, or of a HEAD
+    /// response's representation), unless `Transfer-Encoding` overrode it.
     pub keep_framing: bool,
     /// Keep `Upgrade` and its `Connection: upgrade` token (HTTP/1.1 WebSocket handshakes)
     pub keep_upgrade: bool,
@@ -92,7 +94,12 @@ fn strip_hop_by_hop<H: HeaderFields>(head: &mut H, options: WireOptions) {
         .collect();
     named.extend(HOP_BY_HOP.iter().map(|h| h.to_string()));
     if !options.keep_framing {
-        named.extend(FRAMING.iter().map(|h| h.to_string()));
+        // With Transfer-Encoding present, Content-Length was ignored (RFC 9112 6.3) and
+        // must not be passed on as the length
+        if !head.values("transfer-encoding").is_empty() {
+            named.push("content-length".to_string());
+        }
+        named.push("transfer-encoding".to_string());
     }
     for name in named {
         // Framing fields are never hop-by-hop on a pass-through, even if a peer lists them
@@ -450,6 +457,11 @@ mod tests {
         prepare_request(&mut r, &hop(NextHop::Origin), WireOptions::REFRAMED);
         assert!(r.values("transfer-encoding").is_empty());
         assert!(r.values("content-length").is_empty());
+
+        // A known length is end-to-end and stays when re-framing
+        let mut r = h1("http://example.com/", &[("Content-Length", "3")]);
+        prepare_request(&mut r, &hop(NextHop::Origin), WireOptions::REFRAMED);
+        assert_eq!(r.values("content-length"), ["3"]);
     }
 
     #[test]
