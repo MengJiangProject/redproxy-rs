@@ -286,4 +286,39 @@ mod tests {
         assert!(CidrMatch.call(vec![]).await.is_err());
         assert!(CidrMatch.call(vec![1.into(), 2.into()]).await.is_err());
     }
+
+    /// Array builtins keep object element types, so callbacks and results
+    /// can read fields.
+    #[tokio::test]
+    async fn array_builtins_keep_object_elements() {
+        for (src, want) in [
+            (
+                "let port(x) = x.port in map([request.target], port)",
+                Value::array(vec![443.into()]),
+            ),
+            (
+                "let p(x) = x.port == 443 in filter([request.target], p)[0].host",
+                "example.com".into(),
+            ),
+            ("array_slice([request.target], 0, 1)[0].port", 443.into()),
+            (
+                "let p(x) = x.port == 443 in find([request.target, request.source], p) == request.target",
+                true.into(),
+            ),
+            (
+                "let s(acc, x) = acc + x.port in reduce([request.target, request.source], 0, s)",
+                (443 + 51234).into(),
+            ),
+            (
+                "let s(acc, x) = acc in reduce([1], request.target, s).port",
+                443.into(),
+            ),
+            (
+                "let h(x) = x.host in map(filter([request.target], (let t(x) = true in t)), h)",
+                Value::array(vec!["example.com".into()]),
+            ),
+        ] {
+            assert_eq!(eval(src).await, want, "{src}");
+        }
+    }
 }

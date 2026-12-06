@@ -251,10 +251,17 @@ fn param_type(p: P) -> Type {
     }
 }
 
-/// Element type of an array argument.
+/// Element type of an array argument. Only an object standing for the
+/// array itself is replaced by its value (as `force` does at run time);
+/// elements are passed to callbacks and returned unchanged, so they keep
+/// their own (object) types.
 fn elem(name: &str, t: &Type) -> Result<Type, TyErr> {
-    match t.coerced() {
-        Type::Array(e) => Ok(*e),
+    let t = match t {
+        Type::Object(o) => o.value().unwrap_or(t),
+        t => t,
+    };
+    match t {
+        Type::Array(e) => Ok((**e).clone()),
         Type::Any => Ok(Type::Any),
         Type::Never => Ok(Type::Never),
         t => msg(format!(
@@ -395,9 +402,11 @@ async fn call_inner(
     let mut a = Vec::with_capacity(args.len());
     for (v, (_, p)) in args.into_iter().zip(params.iter()) {
         a.push(match p {
-            P::Func => v,
             // `to_string` prints nested values too
             P::Any if b == B::ToString => force_deep(v).await?,
+            // typed as given: a `reduce` accumulator keeps its fields, and
+            // searched values are compared like `==` does
+            P::Func | P::Any => v,
             _ => force(v).await?,
         });
     }
