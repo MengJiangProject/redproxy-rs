@@ -75,6 +75,17 @@ Milu supports the following fundamental data types:
 
 *(Note: There is no explicit `Null` or `undefined` type in Milu. Fields like `request.connector` might return an empty string if not set.)*
 
+#### Identifiers and Reserved Words
+
+Identifiers start with a letter or `_` and continue with letters, digits or `_` (`[A-Za-z_][A-Za-z0-9_]*`).
+
+The following words are reserved and cannot be used as variable, function or parameter names:
+
+-   `if`, `then`, `else`, `let`, `in`, `true`, `false` (case-sensitive: `True` is an ordinary identifier)
+-   `and`, `or`, `xor` in **any** letter case (`AND`, `Or`, ...), because the operator words are matched case-insensitively
+
+Keywords only match as whole words, so identifiers that merely *start* with a keyword are fine: `true_flag`, `iffy`, `letter`, `index`, `order`, `android`, `inside` are all valid names. Reserved words are allowed after `.` in member access (e.g. `obj.in`).
+
 ### 1.3. Operators
 
 Milu supports a rich set of operators with defined precedence and associativity.
@@ -340,7 +351,7 @@ These operators work on Boolean operands. They also have keyword aliases (`and`,
 *(Note: The standard library implementations currently evaluate both operands before performing the logical operation, so they do not short-circuit.)*
 
 -   **Logical AND (`&&` or `and`)**: `a && b` or `a and b`
--   **Logical XOR (`^^` or `xor`)**: `a ^^ b` or `a xor b` (Note: `xor` alias might not be standard, `^^` is primary)
+-   **Logical XOR (`^^` or `xor`)**: `a ^^ b` or `a xor b`
 -   **Logical OR (`||` or `or`)**: `a || b` or `a or b`
     -   Operands: `a` and `b` must be Booleans.
     -   Return Type: Boolean.
