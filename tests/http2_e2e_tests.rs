@@ -32,8 +32,8 @@ async fn start_origin() -> SocketAddr {
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(async move {
-                let service =
-                    hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
+                let service = hyper::service::service_fn(
+                    |req: Request<hyper::body::Incoming>| async move {
                         // All values of a header, joined, so repeated fields are visible
                         let header = |name: &str| {
                             let values: Vec<&str> = req
@@ -49,7 +49,7 @@ async fn start_origin() -> SocketAddr {
                             }
                         };
                         let line = format!(
-                            "method={} target={} version={:?} host={} via={} xff={} proxy-auth={}",
+                            "method={} target={} version={:?} host={} via={} xff={} proxy-auth={} cookie-fields={} cookie={} expect={}",
                             req.method(),
                             req.uri(),
                             req.version(),
@@ -57,11 +57,15 @@ async fn start_origin() -> SocketAddr {
                             header("via"),
                             header("x-forwarded-for"),
                             header("proxy-authorization"),
+                            req.headers().get_all("cookie").iter().count(),
+                            header("cookie"),
+                            header("expect"),
                         );
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         let text = format!("{}\nbody-bytes={}\n", line, body.len());
                         Ok::<_, Infallible>(hyper::Response::new(Full::new(Bytes::from(text))))
-                    });
+                    },
+                );
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
                     .await;
@@ -558,4 +562,49 @@ async fn h2c_context_is_not_locked_while_a_request_uploads() {
     );
 
     assert_eq!(upload.await.unwrap().unwrap(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn h2c_split_cookies_are_joined_and_expect_is_not_forwarded() {
+    let origin = start_origin().await;
+    let proxy = start_proxy().await;
+    let mut client = h2_client(proxy.addr).await;
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{origin}/cookies"))
+        .header("cookie", "a=1")
+        .header("cookie", "b=2")
+        .header("expect", "100-continue")
+        .body(body(b"payload"))
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = text(resp).await;
+    assert!(text.contains("cookie-fields=1 cookie=a=1; b=2"), "{text}");
+    assert!(text.contains("expect=-"), "{text}");
+    assert!(text.contains("body-bytes=7"), "{text}");
+}
+
+#[tokio::test]
+async fn h2c_connection_without_a_request_is_closed_after_the_timeout() {
+    let proxy = start_proxy_cfg("", 1).await;
+    // The preface only: the HTTP/2 handshake never completes and no request arrives
+    let mut stream = TcpStream::connect(proxy.addr).await.unwrap();
+    stream
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    })
+    .await
+    .expect("connection without a request was kept open");
 }

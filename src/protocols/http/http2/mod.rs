@@ -119,14 +119,39 @@ where
         builder.initial_stream_window_size(n);
     }
 
-    let service = hyper::service::service_fn(move |req| {
-        let shared = shared.clone();
-        async move { Ok::<_, Infallible>(handle_request(shared, req).await) }
-    });
-    builder
-        .serve_connection(TokioIo::new(stream), service)
-        .await
-        .map_err(|e| anyhow!("HTTP/2 connection from {}: {}", source, e))
+    // Set by the first request. Until then nothing bounds the connection: hyper's
+    // keepalive pings start only after the HTTP/2 handshake, so a client that withholds
+    // the preface or its SETTINGS would hold the connection forever.
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let service = {
+        let started = started.clone();
+        hyper::service::service_fn(move |req| {
+            started.store(true, std::sync::atomic::Ordering::Relaxed);
+            let shared = shared.clone();
+            async move { Ok::<_, Infallible>(handle_request(shared, req).await) }
+        })
+    };
+    let connection = builder.serve_connection(TokioIo::new(stream), service);
+    let first_request_deadline = async {
+        if request_timeout.is_zero() {
+            return std::future::pending().await;
+        }
+        tokio::time::sleep(request_timeout).await;
+        if started.load(std::sync::atomic::Ordering::Relaxed) {
+            // Requests have arrived; established connections are kept alive by pings
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        result = connection => {
+            result.map_err(|e| anyhow!("HTTP/2 connection from {}: {}", source, e))
+        }
+        _ = first_request_deadline => Err(anyhow!(
+            "HTTP/2 connection from {}: no request within {:?}",
+            source,
+            request_timeout
+        )),
+    }
 }
 
 async fn handle_request(
@@ -576,6 +601,25 @@ fn upstream_request(
 ) -> Request<ProxyBody> {
     let (mut parts, body) = request.into_parts();
     strip_connection_headers(&mut parts.headers);
+
+    // HTTP/2 may split cookies over several fields; HTTP/1.1 needs one field joined with
+    // "; " (RFC 9113 section 8.2.3)
+    let cookies: Vec<String> = parts
+        .headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    if cookies.len() > 1
+        && let Ok(joined) = HeaderValue::from_str(&cookies.join("; "))
+    {
+        parts.headers.insert(header::COOKIE, joined);
+    }
+
+    // The body is sent as soon as the client provides it, so the next hop must not wait
+    // to send 100 Continue. (hyper cannot send 1xx responses on the HTTP/2 side, so a
+    // client expecting 100 proceeds after its own wait, as RFC 9110 section 10.1.1 allows.)
+    parts.headers.remove(header::EXPECT);
 
     if let Some(authority) = parts.uri.authority().map(|a| a.to_string())
         && let Ok(host) = HeaderValue::from_str(&authority)
