@@ -1,8 +1,8 @@
 # milu benchmarks
 
-Criterion baseline for the Milu parser and tree-walking interpreter (BEA-17).
-Use it to judge the parser rewrite (BEA-15) and the compile stage / AST split
-(BEA-13/14).
+Criterion benchmarks for the Milu parser, compiler and evaluator (BEA-17).
+Used to judge the parser rewrite (BEA-15) and the compile stage / AST split
+(BEA-13/14/24); results of each are recorded below.
 
 ```sh
 cargo bench -p milu                    # full run (~3 min)
@@ -10,28 +10,28 @@ cargo bench -p milu -- eval_filter     # one group
 cargo bench -p milu -- --test          # smoke-run every bench once
 ```
 
-`milu.rs` defines a request object that mirrors redproxy's
+`milu.rs` defines host objects that mirror redproxy's
 `src/rules/script_ext.rs` (`request.listener`, `request.connector`,
 `request.feature`, `request.source{,.host,.port,.type}`,
-`request.target{,.host,.port,.type}`) and a `create_context` that builds the
-context the same way redproxy does per request: a fresh
-`ScriptContext::default()` (all stdlib stubs) as parent plus `request`.
+`request.target{,.host,.port,.type}`) and the same `Env` redproxy compiles
+rules against. Per request, redproxy only wraps the request in a host object
+(`Value::object(...)`) and calls `Program::eval`.
 
-Groups:
+Groups (current):
 
 | group | what it measures |
 |---|---|
-| `parse/*` | `parser::parse` on typical filters, the access-log template and a 300-term sum (chains deeper than `parser::MAX_AST_DEPTH` = 320 are rejected) |
+| `parse/*` | `parser::parse` on typical filters, the access-log template and a 300-term sum |
 | `parse_nested/{parens,arrays}/N` | `((((1))))` / `[[[[1]]]]` at depth N (4, 6, 8, 64, 200) |
-| `context/*` | building `ScriptContext::default()` and redproxy-style `create_context` |
-| `eval_filter/shared_ctx/*` | parse once, evaluate many against one reused context |
-| `eval_filter/fresh_ctx/*` | redproxy's per-connection path: `create_context` + evaluate |
-| `eval_template/*` | access-log template (7 interpolated fields) |
-| `regex/*` | `=~` as evaluated today vs the same expression with `==`, and raw `regex` crate compile+match vs precompiled match |
+| `compile/*` | `script::compile` (parse + resolve + type check + regex compile) of the filters, the template and a 1000-term `\|\|` chain |
+| `eval_filter/*` | redproxy's per-request path: wrap the request, evaluate the compiled filter |
+| `eval_template/access_log` | access-log template (7 interpolated fields), per request |
+| `regex/*` | `=~` with a literal pattern, with a computed pattern (LRU cache), the same expression with `==`, and raw `regex` crate compile+match vs precompiled match |
 
-Evaluation goes through `Value::real_value_of` driven by a current-thread
-tokio runtime with one `block_on` per iteration, so eval numbers include that
-overhead.
+Evaluation is driven by a current-thread tokio runtime with one `block_on`
+per iteration, so eval numbers include that overhead. Before the compile
+stage the groups were `context/*` and `eval_filter/{shared,fresh}_ctx/*`
+(see the tables below).
 
 Filters used:
 
@@ -127,3 +127,52 @@ stdlib context construction) are untouched and are the targets of BEA-14.
    and grows ~4x per two extra nesting levels (parens: 185 µs -> 748 µs ->
    3.06 ms at depth 4/6/8). It only runs at config load, so this matters for
    startup/validation and for adversarial inputs, not the per-connection path.
+
+## Compile stage (BEA-13/14/24)
+
+- Date: 2026-12-06, same machine, `rustc 1.98.0`, release profile.
+- Before: `00ea872` (master, Pratt parser, tree-walking `Value` AST), re-run
+  in the same session. After: this branch.
+- Before, redproxy built a fresh stdlib context per request (`fresh_ctx`)
+  and evaluated the parsed AST, compiling regexes on every `=~`. After, a
+  filter is compiled once at config load and each request only evaluates it.
+  So the comparable per-request numbers are `fresh_ctx` before vs
+  `eval_filter/*` after.
+
+| benchmark | before (`00ea872`) | after | change |
+|---|---:|---:|---:|
+| eval_filter/eq (per request) | 3.97 µs (`fresh_ctx`; 0.88 µs `shared_ctx`) | 310 ns | ~13x |
+| eval_filter/regex | 24.9 µs (20.7 µs `shared_ctx`) | 313 ns | ~80x |
+| eval_filter/in_list20 | 4.70 µs (1.98 µs `shared_ctx`) | 782 ns | ~6x |
+| eval_filter/let_fn | 12.3 µs (9.30 µs `shared_ctx`) | 766 ns | ~16x |
+| eval_filter/or_1000 (1000-term `\|\|`, BEA-24) | rejected at parse (>320 levels) | 175 µs | n/a |
+| eval_template/access_log | 5.61 µs (2.63 µs `shared_ctx`) | 1.52 µs | ~3.7x |
+| regex/milu_like (literal pattern) | 23.0 µs | 121 ns | ~190x |
+| regex/milu_like_dynamic (computed pattern, cached) | (same as above) | 541 ns | ~40x |
+| regex/milu_eq_same_shape | 271 ns | 121 ns | ~2.2x |
+| context/create_context | 6.68 µs | (gone: no per-request context) | n/a |
+| parse/filter_eq | 860 ns | 469 ns | ~1.8x |
+| parse/filter_in_list20 | 4.09 µs | 1.91 µs | ~2.1x |
+| parse/filter_let_fn | 1.47 µs | 999 ns | ~1.5x |
+| parse/access_log_template | 1.89 µs | 1.44 µs | ~1.3x |
+| parse/sum_300_terms | 31.7 µs | 16.8 µs | ~1.9x (flat chain) |
+| parse_nested/parens/200 | 11.3 µs | 10.7 µs | ~same |
+| parse_nested/arrays/200 | 17.1 µs | 14.7 µs | ~same |
+
+One-time compile cost (config load), new in this stage:
+
+| benchmark | time |
+|---|---:|
+| compile/filter_eq | 977 ns |
+| compile/filter_regex | 22.6 µs (two regex compiles) |
+| compile/filter_in_list20 | 2.88 µs |
+| compile/filter_let_fn | 7.11 µs (one regex compile) |
+| compile/access_log_template | 2.25 µs |
+| compile/or_1000_terms | 323 µs |
+
+Hotspots 1 and 2 above are gone: literal regexes are compiled by `compile`
+(computed patterns hit a 16-entry LRU cache), and there is no per-request
+context — the stdlib is a static table and names are resolved at compile
+time. The remaining per-request cost is mostly host-object field access and
+the `block_on` round trip. Short-lived parse numbers (sub-µs) are noisy on
+this machine; treat ±20% as noise.
