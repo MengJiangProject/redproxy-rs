@@ -38,6 +38,11 @@ listeners:
     type: httpx
     bind: "0.0.0.0:8804"
 
+  # Legacy HTTP listener forwarding through the HttpX connector to an auth-required upstream
+  - name: http-listener-upstream-auth
+    type: http
+    bind: "0.0.0.0:8805"
+
   # Tier 3: Reverse Listener + HttpX Connector
   - name: reverse-listener-tier3
     type: reverse
@@ -137,6 +142,9 @@ rules:
 
   - filter: 'request.listener == "httpx-listener-connect-only"'
     target: httpx-connect-only
+
+  - filter: 'request.listener == "http-listener-upstream-auth"'
+    target: httpx-valid-auth
 
   # Tier 3 routing: Reverse listener → HttpX connector  
   - filter: 'request.listener == "reverse-listener-tier3"'

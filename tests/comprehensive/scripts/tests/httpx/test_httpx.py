@@ -1632,6 +1632,20 @@ class TestHttpXUpstreamProxy:
     @pytest.mark.httpx_integration
     @pytest.mark.httpx
     @pytest.mark.auth
+    async def test_legacy_listener_forward_carries_upstream_credentials(self):
+        """The legacy http listener also sends the connector's upstream credentials"""
+        async with httpx.AsyncClient(proxy="http://redproxy:8805", timeout=10.0) as client:
+            response = await client.get("http://http-echo:8080/legacy-upstream-auth")
+        assert response.status_code == 200, f"upstream rejected credentials: {response.status_code}"
+        body = response.json()
+        assert self._squid_via(body), "request should be forwarded by squid"
+        assert "proxy-authorization" not in body["headers"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(15)
+    @pytest.mark.httpx_integration
+    @pytest.mark.httpx
+    @pytest.mark.auth
     async def test_forward_proxy_disabled_tunnels_requests_with_connect(self):
         """With enable_forward_proxy: false, plain HTTP goes through a CONNECT tunnel"""
         async with httpx.AsyncClient(proxy="http://redproxy:8804", timeout=10.0) as client:

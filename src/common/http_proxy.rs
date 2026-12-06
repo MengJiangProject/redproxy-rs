@@ -940,6 +940,22 @@ impl ContextCallback for HttpForwardCallback {
             request = request.with_header("Connection", "close");
         }
 
+        // The client's Proxy-Authorization is addressed to this proxy; never pass it on.
+        // When the next hop is an upstream proxy, send the configured credentials instead.
+        request
+            .headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("Proxy-Authorization"));
+        if crate::protocols::http::context_ext::HttpContextExt::http_forward_proxy(ctx)
+            && let Some((username, password)) =
+                crate::protocols::http::context_ext::HttpContextExt::http_proxy_auth(ctx)
+                    .and_then(|c| c.split_once(':'))
+        {
+            request = request.with_header(
+                "Proxy-Authorization",
+                format!("Basic {}", encode_basic_auth(username, password)),
+            );
+        }
+
         if let Err(e) = request.write_to(&mut server_stream).await {
             warn!("Failed to write request to server: {}", e);
             let _ =
@@ -1450,5 +1466,57 @@ mod tests {
         // Test credentials without colon
         let no_colon = decode_basic_auth("Basic dGVzdA=="); // "test" in base64
         assert_eq!(no_colon, None);
+    }
+
+    /// Run HttpForwardCallback::on_connect and return what it wrote to the server
+    async fn forwarded_request(to_proxy: bool, upstream_auth: Option<&str>) -> String {
+        use crate::protocols::http::context_ext::HttpContextExt;
+        use tokio::io::AsyncReadExt;
+        let contexts = std::sync::Arc::new(crate::context::ContextManager::default());
+        let ctx = contexts
+            .create_context("t".to_string(), "127.0.0.1:1".parse().unwrap())
+            .await;
+        let (client_ours, _client_peer) = tokio::io::duplex(4096);
+        let (server_ours, mut server_peer) = tokio::io::duplex(4096);
+        {
+            let mut c = ctx.write().await;
+            c.set_http_request_v1(
+                HttpRequestV1::new("GET", "http://example.com/")
+                    .with_header("Host", "example.com")
+                    .with_header("Proxy-Authorization", "Basic Y2xpZW50OnNlY3JldA=="),
+            );
+            c.set_client_stream(crate::context::make_buffered_stream(client_ours));
+            c.set_server_stream(crate::context::make_buffered_stream(server_ours));
+            c.set_http_forward_proxy(to_proxy);
+            if let Some(creds) = upstream_auth {
+                c.set_http_proxy_auth(creds);
+            }
+            HttpForwardCallback.on_connect(&mut c).await;
+        }
+        drop(ctx);
+        let mut out = String::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            server_peer.read_to_string(&mut out),
+        )
+        .await;
+        out
+    }
+
+    #[tokio::test]
+    async fn legacy_forward_sends_upstream_credentials_not_the_clients() {
+        let out = forwarded_request(true, Some("u:p")).await;
+        assert!(out.contains("Proxy-Authorization: Basic dTpw"), "{out}");
+        assert!(
+            !out.contains("Y2xpZW50"),
+            "client credentials leaked: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_forward_to_origin_drops_proxy_credentials() {
+        let out = forwarded_request(false, None).await;
+        assert!(out.starts_with("GET "), "{out}");
+        assert!(!out.contains("Proxy-Authorization"), "{out}");
     }
 }
