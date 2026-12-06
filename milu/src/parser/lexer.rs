@@ -175,7 +175,7 @@ fn word_at(src: &str, pos: usize) -> &str {
 }
 
 /// 1-based line and column (in characters) of byte offset `pos`.
-fn line_col(src: &str, pos: usize) -> (usize, usize) {
+pub fn line_col(src: &str, pos: usize) -> (usize, usize) {
     let before = &src[..pos.min(src.len())];
     let line = before.matches('\n').count() + 1;
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);

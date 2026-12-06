@@ -1,22 +1,23 @@
 //! Milu parser: a hand-written scanner ([`lexer`]) and Pratt parser
-//! ([`pratt`]). Parsing is linear in the input size and nesting is capped at
-//! [`MAX_DEPTH`].
+//! ([`pratt`]) producing an [`Expr`] syntax tree. Parsing is linear in the
+//! input size and nesting is capped at [`MAX_DEPTH`].
+//!
+//! The parser only checks syntax; names, types and the like are checked by
+//! [`crate::script::compile`].
 
 use std::error::Error;
 use std::fmt;
 
-use super::script::Value;
-
+pub mod ast;
 mod lexer;
 mod pratt;
-#[macro_use]
-mod test_utils;
 
-pub use lexer::is_reserved_word;
+pub use ast::{AccessKey, BinOp, Binding, Expr, ExprKind, Span, UnOp};
+pub use lexer::{is_reserved_word, line_col};
 pub use pratt::{MAX_AST_DEPTH, MAX_DEPTH};
 
-/// Parses a Milu expression.
-pub fn parse(input: &str) -> Result<Value, SyntaxError> {
+/// Parses a Milu expression into its syntax tree.
+pub fn parse(input: &str) -> Result<Expr, SyntaxError> {
     pratt::parse(input)
 }
 
