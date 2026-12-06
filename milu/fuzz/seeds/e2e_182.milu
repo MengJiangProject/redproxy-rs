@@ -1,0 +1,1 @@
+let c = true in c ? 1 : 2
