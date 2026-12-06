@@ -1,1 +1,1 @@
-!true
+let x = /* inside */ 10 in x

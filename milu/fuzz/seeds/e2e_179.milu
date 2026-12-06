@@ -1,1 +1,1 @@
-let x = 5 in let a = x + 1; b = a * 2 in a + b
+let x = 10 in (let x = 20 in x) + x

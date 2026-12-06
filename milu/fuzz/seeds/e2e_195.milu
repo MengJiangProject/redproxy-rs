@@ -1,1 +1,1 @@
-let a = a in a
+let f(n) = f(n + 1) in f(0)

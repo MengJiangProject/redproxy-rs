@@ -259,12 +259,13 @@ Milu provides conditional evaluation through `if-then-else` expressions.
     SyntaxError at 2:3: expected expression, found '*'
     SyntaxError at 1:12: expected 'else', found end of input
     ```
+    A binding outside `let ... in` is a syntax error: `x = 1` (and `a = 1; b = 2`) fails with ``unexpected assignment `x = ...`: bindings are only allowed between `let` and `in`, as in `let x = ... in ...` ``.
     Unterminated strings, templates, block comments and brackets are reported at the position where they were opened:
     ```text
     SyntaxError at 1:1: unterminated template literal
     SyntaxError at 1:2: unclosed '(': expected ',' or ')', found end of input
     ```
--   Parsing takes time linear in the input size. Nesting (brackets, template `${}`, `if`/`let`/`?:` operands, assignments and unary operators) is limited to 256 levels (`parser::MAX_DEPTH`); deeper input is the error `expression nested too deeply (limit 256)`.
+-   Parsing takes time linear in the input size. Nesting (brackets, template `${}`, `if`/`let`/`?:` operands, binding values and unary operators) is limited to 256 levels (`parser::MAX_DEPTH`); deeper input is the error `expression nested too deeply (limit 256)`.
 -   Chains of the associative operators `&&`, `||`, `^^`, `+`, `*`, `&`, `|` and `^` are flattened into one n-ary node and evaluated iteratively, left to right, so they can be arbitrarily long: a filter of 1000 `... || ...` alternatives is fine and `&&`/`||` stop at the first operand that decides the result. Other operators (`-`, `/`, `==`, `<`, ...) nest one level per operator; the expression tree is limited to 320 levels (`parser::MAX_AST_DEPTH`), so a chain like `a - b - c - ...` with more than ~320 operators is rejected with `expression nested too deeply (limit 320)`. For long lists of alternatives, `host _: ["a", "b", ...]` is still the most readable.
 
 ### 1.9. Compile-Time Checks
@@ -275,7 +276,6 @@ Before a program runs it is compiled against the names its host provides (for re
 -   **Type errors**, e.g. `if 1 then 2 else 3` (`Condition type integer is not a Boolean`), `[1, "a"]`, `1 + "a"` (``operand of `+`: expected integer, got string``), `1 < "a"` (`Comparison not implemented for these types: ...`), calling a non-function (`integer is not callable`) or a function with the wrong number of arguments (`expected 1 arguments, got 2`; for builtins `missing argument: ...` and ``too many arguments for `split` ``), passing a non-array to `map`, a callback to `filter`/`find`/`find_index` that does not return a boolean.
 -   **Cyclic value bindings**: `cyclic binding: a -> b -> a` (§1.4).
 -   **Invalid literal regexes** in `=~`, `!~`, `like`, `not_like`, `match_str` and `replace_regex`: `invalid regex: ...`. Literal patterns are compiled once; patterns computed at run time are compiled when used (with a small cache) and an invalid one is a runtime error.
--   **Assignments outside `let`**: ``binding `a` is only allowed between `let` and `in` ``.
 
 Syntax errors keep their own prefix: `SyntaxError at 1:6: ...`.
 

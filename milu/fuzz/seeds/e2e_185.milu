@@ -1,1 +1,1 @@
-let k() = 42 in k()
+let sq(x) = x * x in sq(sq(3))

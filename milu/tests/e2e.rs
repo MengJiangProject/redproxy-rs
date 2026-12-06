@@ -4,9 +4,6 @@
 //! resolution, type check; the "type" phase checks `Program::output_type`)
 //! -> `Program::eval` with an empty `Env`. New language features should add
 //! rows here.
-//!
-//! Known bugs that are out of scope are kept as `#[ignore = "BEA-xx: ..."]`
-//! tests at the bottom so they are tracked and can be un-ignored when fixed.
 
 use std::fmt::Debug;
 use std::fs;
@@ -116,6 +113,7 @@ fn rows() -> Vec<Row> {
         string(r#"`a${"b"}c`"#, "abc"),
         string(r#"`${"x"}${"y"}`"#, "xy"),
         string(r#"`a${1+1}`"#, "a2"),
+        string(r#"`ok=${1 < 2}`"#, "ok=true"),
         string(r#"let n = "w" in `hello ${n}!`"#, "hello w!"),
         string(r#"`$5 and \${x} and \``"#, "$5 and ${x} and `"),
         string(r#"`tab\there`"#, "tab\there"),
@@ -775,7 +773,11 @@ async fn compile_time_errors() {
     assert_compile_error("to_string(1, 2)", "too many arguments").await;
     assert_compile_error("let f(x) = x in f(1, 2)", "expected 1 arguments, got 2").await;
     assert_compile_error("let f(x) = x + \"a\" in 1", "operand of `+`").await;
-    assert_compile_error("(a = 1)", "only allowed between `let` and `in`").await;
+    assert_compile_error(
+        "(a = 1)",
+        "SyntaxError at 1:2: unexpected assignment `a = ...`",
+    )
+    .await;
     assert_compile_error(
         "if true then 1 else [1]",
         "Condition return type must be same",
@@ -806,20 +808,4 @@ async fn let_is_lazy_and_memoized() {
     assert!(e.contains("step budget exceeded"), "{e}");
     // recursive functions stay legal
     assert_value("let f(n) = if n == 0 then 0 else f(n - 1) in f(10)", i(0)).await;
-}
-
-// ---------------------------------------------------------------------------
-// Known bugs, tracked but out of scope. Un-ignore when fixed.
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-#[ignore = "BEA-20: template interpolation of non-string values"]
-async fn known_bug_template_integer_interpolation() {
-    assert_value("`x${1+1}`", s("x2")).await;
-}
-
-#[tokio::test]
-#[ignore = "BEA-20: template interpolation of non-string values"]
-async fn known_bug_template_boolean_interpolation() {
-    assert_value("`ok=${1 < 2}`", s("ok=true")).await;
 }

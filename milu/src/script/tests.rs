@@ -610,6 +610,7 @@ fn compile_errors_have_positions() {
     assert!(e.is_syntax_error());
     assert!(e.to_string().starts_with("SyntaxError at 1:"), "{e}");
     let e = compile_err("a = 1");
+    assert!(e.is_syntax_error());
     assert!(
         e.message().contains("only allowed between `let` and `in`"),
         "{e}"

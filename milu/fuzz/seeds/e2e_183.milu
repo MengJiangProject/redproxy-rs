@@ -1,1 +1,1 @@
-let add(x, y) = x + y in add(5, 3)
+let c = true in c ? 1 : 2

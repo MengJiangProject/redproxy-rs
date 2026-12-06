@@ -1,1 +1,1 @@
-1(2)
+strcat(split("a,b", ","))

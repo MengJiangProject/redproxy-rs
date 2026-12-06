@@ -408,7 +408,6 @@ impl Lowerer<'_> {
             ExprKind::Call(f, args) => self.lower_call(f, args, span)?,
             ExprKind::If(c, a, b) => self.lower_if(c, a, b)?,
             ExprKind::Let(bindings, body) => self.lower_let(bindings, body)?,
-            ExprKind::Binding(b) => return Err(self.stray_binding(b)),
         };
         Ok(Node::new(kind, span))
     }
@@ -429,17 +428,6 @@ impl Lowerer<'_> {
             });
         }
         Ok(NodeKind::Template(out))
-    }
-
-    #[inline(never)]
-    fn stray_binding(&self, b: &Binding) -> CompileError {
-        self.err(
-            b.span,
-            format!(
-                "binding `{}` is only allowed between `let` and `in`",
-                b.name
-            ),
-        )
     }
 
     #[inline(never)]

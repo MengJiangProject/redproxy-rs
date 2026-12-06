@@ -1,1 +1,1 @@
-let n = 3; f(x) = x * n in f(4)
+let f(x) = x + 1; g(x) = f(x) * 2 in g(3)

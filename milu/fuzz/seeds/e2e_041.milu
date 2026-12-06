@@ -1,1 +1,2 @@
-let x = /* inside */ 10 in x
+/* multi
+line */ 7

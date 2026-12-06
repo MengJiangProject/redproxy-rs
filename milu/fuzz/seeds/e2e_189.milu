@@ -1,1 +1,1 @@
-let f(x) = x + 1; g(x) = f(x) * 2 in g(3)
+let even(n) = if n == 0 then true else odd(n - 1); odd(n) = if n == 0 then false else even(n - 1) in even(10)
