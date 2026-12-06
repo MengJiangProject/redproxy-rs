@@ -722,3 +722,237 @@ async fn index_and_access_with_let_bound_operands() {
     assert_eval_and_type!("let i = 1 in [1, 2][i]", Value::Integer(2), Type::Integer).await;
     assert_eval_and_type!("let t = (1, 2) in t.1", Value::Integer(2), Type::Integer).await;
 }
+
+/// Exponential but shallow recursion: depth ~2*54 frames, 2^54 calls.
+const EXPONENTIAL_PROGRAM: &str = "let f(n) = if n == 0 then 0 else f(n-1) + f(n-1) in f(54)";
+
+/// Smallest step budget under which `src` evaluates successfully in `ctx`.
+async fn steps_needed(src: &str, ctx: ScriptContextRef) -> u64 {
+    steps_needed_in(src, ctx, EvalMode::Value).await
+}
+
+/// Smallest step budget under which evaluating (`EvalMode::Value`) or type
+/// checking (`EvalMode::Type`) `src` in `ctx` succeeds.
+async fn steps_needed_in(src: &str, ctx: ScriptContextRef, mode: EvalMode) -> u64 {
+    let parsed = parse(src).unwrap_or_else(|e| panic!("Parse error for '{}': {:?}", src, e));
+    let run = |max_steps: u64| {
+        let parsed = parsed.clone();
+        let ctx = ctx.clone();
+        async move {
+            let limits = EvalLimits {
+                max_steps,
+                ..EvalLimits::default()
+            };
+            let fut: EvalFuture<'_, ()> = match mode {
+                EvalMode::Value => {
+                    Box::pin(async move { parsed.real_value_of(ctx).await.map(|_| ()) })
+                }
+                EvalMode::Type => {
+                    Box::pin(async move { parsed.real_type_of(ctx).await.map(|_| ()) })
+                }
+            };
+            eval_root_with_limits(fut, limits).await
+        }
+    };
+    if let Err(e) = run(DEFAULT_EVAL_STEP_BUDGET).await {
+        panic!("'{}' failed under the default budget: {}", src, e);
+    }
+    let (mut lo, mut hi) = (0, DEFAULT_EVAL_STEP_BUDGET);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if run(mid).await.is_ok() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// A context with a `request` shaped like redproxy's (as nested tuples:
+/// `request.0` = source, `request.1` = target, ...), so that the filters
+/// below exercise the same access/operator structure as real rule filters.
+fn request_ctx() -> ScriptContextRef {
+    let s = |x: &str| Value::String(x.to_string());
+    let addr = |host: &str, port: i64, ty: &str| {
+        Value::Tuple(Arc::new(vec![s(host), Value::Integer(port), s(ty)]))
+    };
+    let request = Value::Tuple(Arc::new(vec![
+        addr("127.0.0.1", 51234, "ipv4"),
+        addr("www.google.com", 443, "domain"),
+        s("TcpForward"),
+        s("socks-internal-bind"),
+        s("direct"),
+    ]));
+    let mut ctx = ScriptContext::new(Some(ScriptContext::default_ref()));
+    ctx.set("request".to_string(), request);
+    Arc::new(ctx)
+}
+
+/// Filters from config.yaml / CONFIG_GUIDE.md, plus a few heavier but still
+/// realistic ones, rewritten for [`request_ctx`] (`.source`=`.0`,
+/// `.target`=`.1`, `.host`=`.0`, `.port`=`.1`, `.type`=`.2`,
+/// `.feature`=`.2`, `.listener`=`.3`, `.connector`=`.4`).
+const REALISTIC_FILTERS: &[&str] = &[
+    "true",
+    r#"request.2 == "UdpForward""#,
+    r#"request.0.0 == "127.0.0.1""#,
+    r#"request.0.0 =~ "127.0.0.1" and request.1.0 =~ "google.com""#,
+    r#"request.1.2 == "ipv6""#,
+    r#"request.1.0 =~ "deny-me.com""#,
+    r#"request.3 == "socks-internal-bind""#,
+    r#"request.1.2 == "domain" || request.1.0 == "localhost""#,
+    r#"request.1.1 == 443 && (request.1.0 =~ "\\.google\\.com$" || request.1.0 =~ "\\.youtube\\.com$" || request.1.0 == "google.com")"#,
+    r#"array_includes(["a.com", "b.com", "c.com", "d.com", "www.google.com"], request.1.0, 0) && request.1.1 >= 443 && request.0.0 =~ "^127\\." "#,
+    r#"let h = request.1.0; p = request.1.1 in (h =~ "\\.cn$" || h =~ "\\.local$" || index_of(h, "google", 0) >= 0) && (p == 80 || p == 443 || p == 8080)"#,
+    r#"`src=${request.0.0} dst=${request.1.0} listener=${request.3} connector=${request.4}`"#,
+];
+
+#[tokio::test]
+async fn step_budget_has_headroom_for_realistic_filters() {
+    let ctx = request_ctx();
+    let mut max = 0;
+    for f in REALISTIC_FILTERS {
+        let v = steps_needed_in(f, ctx.clone(), EvalMode::Value).await;
+        let t = steps_needed_in(f, ctx.clone(), EvalMode::Type).await;
+        eprintln!("steps: value={:>4} type={:>4}  {}", v, t, f);
+        max = max.max(v).max(t);
+    }
+    let fib = steps_needed(
+        "let fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2) in fib(15)",
+        ScriptContext::default_ref(),
+    )
+    .await;
+    eprintln!("steps={:>6}  fib(15)", fib);
+    eprintln!("max realistic filter steps = {}", max);
+    assert!(
+        max * 100 <= DEFAULT_EVAL_STEP_BUDGET,
+        "default step budget {} is less than 100x the largest realistic filter ({} steps)",
+        DEFAULT_EVAL_STEP_BUDGET,
+        max
+    );
+}
+
+#[tokio::test]
+async fn step_budget_stops_exponential_recursion() {
+    let start = std::time::Instant::now();
+    let (value, ty) = eval_both(EXPONENTIAL_PROGRAM).await;
+    let elapsed = start.elapsed();
+    eprintln!("exhausting the default step budget took {:?}", elapsed);
+    assert_err_contains(
+        EXPONENTIAL_PROGRAM,
+        value,
+        &format!(
+            "evaluation step budget exceeded: {} steps",
+            DEFAULT_EVAL_STEP_BUDGET
+        ),
+    );
+    assert_eq!(ty.unwrap(), Type::Any);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "step budget took {:?} to trigger",
+        elapsed
+    );
+}
+
+#[tokio::test]
+async fn custom_step_budget() {
+    let src = "let f(n) = if n == 0 then 0 else 1 + f(n-1) in f(10)";
+    let needed = steps_needed(src, ScriptContext::default_ref()).await;
+    let parsed = parse(src).unwrap();
+    let run = |max_steps: u64| {
+        let parsed = parsed.clone();
+        eval_root_with_limits(
+            Box::pin(async move { parsed.real_value_of(ScriptContext::default_ref()).await }),
+            EvalLimits {
+                max_depth: MAX_EVAL_DEPTH,
+                max_steps,
+            },
+        )
+    };
+    let err = run(10).await.unwrap_err().to_string();
+    assert!(
+        err.contains("evaluation step budget exceeded: 10 steps"),
+        "{}",
+        err
+    );
+    assert!(run(needed - 1).await.is_err());
+    assert_eq!(run(needed).await.unwrap(), Value::Integer(10));
+    assert_eq!(run(1000).await.unwrap(), Value::Integer(10));
+}
+
+#[tokio::test]
+async fn custom_depth_limit() {
+    let src = "let f(n) = if n == 0 then 0 else f(n-1) in f(20)";
+    let parsed = parse(src).unwrap();
+    let run = |max_depth: usize| {
+        let parsed = parsed.clone();
+        eval_root_with_limits(
+            Box::pin(async move { parsed.real_value_of(ScriptContext::default_ref()).await }),
+            EvalLimits {
+                max_depth,
+                ..EvalLimits::default()
+            },
+        )
+    };
+    let err = run(10).await.unwrap_err().to_string();
+    assert!(
+        err.contains("recursion limit exceeded: evaluation depth reached 10"),
+        "{}",
+        err
+    );
+    assert_eq!(run(100).await.unwrap(), Value::Integer(0));
+}
+
+#[tokio::test]
+async fn type_of_and_value_of_get_separate_step_budgets() {
+    let src = "let a = 1 + 2 * 3; b = [a, a, a] in b[0] + b[2]";
+    let parsed = parse(src).unwrap();
+    let ctx = ScriptContext::default_ref();
+    let v = steps_needed_in(src, ctx.clone(), EvalMode::Value).await;
+    let t = steps_needed_in(src, ctx.clone(), EvalMode::Type).await;
+    // Tight enough that the combined cost of several runs would not fit.
+    let limits = EvalLimits {
+        max_steps: v.max(t),
+        ..EvalLimits::default()
+    };
+    // Each root starts from zero, so repeated and mixed evaluations under the
+    // same limits all succeed.
+    for _ in 0..3 {
+        let p = parsed.clone();
+        let c = ctx.clone();
+        let ty = eval_root_with_limits(Box::pin(async move { p.real_type_of(c).await }), limits);
+        assert_eq!(ty.await.unwrap(), Type::Integer);
+        let p = parsed.clone();
+        let c = ctx.clone();
+        let v = eval_root_with_limits(Box::pin(async move { p.real_value_of(c).await }), limits);
+        assert_eq!(v.await.unwrap(), Value::Integer(14));
+    }
+    // Default roots: each top-level call has its own budget too.
+    for _ in 0..3 {
+        let (value, ty) = eval_both(EXPONENTIAL_PROGRAM).await;
+        assert!(value.is_err());
+        assert_eq!(ty.unwrap(), Type::Any);
+    }
+}
+
+/// The step budget error must also be stack-safe on a tokio-sized stack.
+#[test]
+fn step_budget_is_stack_safe_on_2mib_thread() {
+    let parsed = parse(EXPONENTIAL_PROGRAM).unwrap();
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let err = rt
+                .block_on(parsed.real_value_of(ScriptContext::default_ref()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("evaluation step budget exceeded"), "{}", err);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

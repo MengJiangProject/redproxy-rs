@@ -85,6 +85,13 @@ jobs:
       fail-fast: false
       matrix:
         target: [parse, eval]
+        include:
+          # The parser still has exponential backtracking (BEA-15), so the
+          # fuzzer quickly finds slow-but-correct inputs; keep going past
+          # those. Evaluation is bounded by the step budget (BEA-23), so
+          # timeouts there are real findings.
+          - target: parse
+            timeout_flags: -ignore_timeouts=1
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -105,12 +112,10 @@ jobs:
         working-directory: milu
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
-          # Fork mode keeps going past timeouts: milu has no evaluation step
-          # budget, so the fuzzer quickly finds slow-but-correct programs such
-          # as exponential recursion (`fib(54)`). Panics/aborts still fail.
+          # Fork mode; see `timeout_flags` above. Panics/aborts always fail.
           cargo +nightly fuzz run ${{ matrix.target }} \
             fuzz/corpus/${{ matrix.target }} fuzz/seeds -- \
-            -fork=1 -ignore_timeouts=1 -ignore_ooms=1 -ignore_crashes=0 \
+            -fork=1 ${{ matrix.timeout_flags }} -ignore_ooms=1 -ignore_crashes=0 \
             -max_total_time=60 -timeout=10 -dict=fuzz/milu.dict
 
       - name: Upload crash artifacts

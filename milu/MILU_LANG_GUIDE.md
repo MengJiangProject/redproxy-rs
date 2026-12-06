@@ -204,6 +204,7 @@ Milu provides conditional evaluation through `if-then-else` expressions.
             factorial(5) # Evaluates to 120
         ```
     -   **Recursion limit**: evaluation is bounded to 256 nested evaluation frames per script (`MAX_EVAL_DEPTH`). Each level of user recursion typically uses about two frames (the call plus the `if`), so recursion depth tops out around 120. Exceeding the limit is a runtime error (`recursion limit exceeded`) rather than a crash; the same applies to very long chains of bindings during type checking.
+    -   **Step budget**: the total amount of work per evaluation is bounded as well. Every evaluation frame entered (expression evaluation, let-binding evaluation, structural comparison) counts as one step, and an evaluation may take at most 250,000 steps (`DEFAULT_EVAL_STEP_BUDGET`). This stops shallow but exponential programs such as `let f(n) = if n == 0 then 0 else f(n-1) + f(n-1) in f(54)` within milliseconds with the error `evaluation step budget exceeded: 250000 steps`. Typical rule filters need fewer than 150 steps and `fib(15)` about 27,000. Type checking (`type_of`) and evaluation (`value_of`) are separate top-level evaluations, each with its own budget. Embedders can choose other limits by running the evaluation under `eval_root_with_limits(fut, EvalLimits { max_depth, max_steps })`.
     -   Currently, explicit type annotations for parameters or return types in function definitions are not supported in the syntax. Type inference is used.
 
 -   **Function Calls**:
