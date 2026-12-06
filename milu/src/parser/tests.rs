@@ -1,6 +1,9 @@
 use crate::parser::parse;
 // For Not, Plus, etc. types used by macros
-use crate::script::{ParsedFunction, Value};
+use crate::script::stdlib::{
+    Greater, GreaterOrEqual, Lesser, LesserOrEqual, ShiftLeft, ShiftRight, ShiftRightUnsigned, Xor,
+};
+use crate::script::{Evaluatable, ParsedFunction, ScriptContextRef, Value};
 use std::sync::Arc;
 
 // Import ALL necessary macros from crate root (exported from test_utils)
@@ -344,4 +347,262 @@ fn test_semicolon_termination() {
         "let a=1 in a;;",
         scope!(array!(tuple!(id!("a"), int!(1))), id!("a")),
     );
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end tests: source -> parse -> evaluate (BEA-7, BEA-8)
+// ---------------------------------------------------------------------------
+
+async fn eval(input: &str) -> Value {
+    let parsed = parse(input).unwrap_or_else(|e| panic!("parse error for {input:?}: {e:?}"));
+    parsed
+        .value_of(ScriptContextRef::default())
+        .await
+        .unwrap_or_else(|e| panic!("eval error for {input:?}: {e:?}"))
+}
+
+async fn assert_eval(input: &str, expected: Value) {
+    assert_eq!(eval(input).await, expected, "input: {input:?}");
+}
+
+fn assert_parse_err(input: &str) {
+    let res = parse(input);
+    assert!(
+        res.is_err(),
+        "expected syntax error for {input:?}, got {res:?}"
+    );
+}
+
+#[test]
+fn comparison_and_shift_operators_ast() {
+    let (a, b) = (id!("a"), id!("b"));
+    assert_ast("a < b", Lesser::make_call(a.clone(), b.clone()).into());
+    assert_ast(
+        "a <= b",
+        LesserOrEqual::make_call(a.clone(), b.clone()).into(),
+    );
+    assert_ast("a > b", Greater::make_call(a.clone(), b.clone()).into());
+    assert_ast(
+        "a >= b",
+        GreaterOrEqual::make_call(a.clone(), b.clone()).into(),
+    );
+    assert_ast("a << b", ShiftLeft::make_call(a.clone(), b.clone()).into());
+    assert_ast("a >> b", ShiftRight::make_call(a.clone(), b.clone()).into());
+    assert_ast(
+        "a >>> b",
+        ShiftRightUnsigned::make_call(a.clone(), b.clone()).into(),
+    );
+    // no whitespace
+    assert_ast(
+        "a>=b",
+        GreaterOrEqual::make_call(a.clone(), b.clone()).into(),
+    );
+    assert_ast(
+        "a<=b",
+        LesserOrEqual::make_call(a.clone(), b.clone()).into(),
+    );
+    assert_ast("a>>>b", ShiftRightUnsigned::make_call(a, b).into());
+}
+
+#[tokio::test]
+async fn comparison_operators_eval() {
+    assert_eval("3 >= 2", bool!(true)).await;
+    assert_eval("2 >= 2", bool!(true)).await;
+    assert_eval("1 >= 2", bool!(false)).await;
+    assert_eval("3 <= 2", bool!(false)).await;
+    assert_eval("2 <= 2", bool!(true)).await;
+    assert_eval("1 <= 2", bool!(true)).await;
+    assert_eval("3 > 2", bool!(true)).await;
+    assert_eval("2 > 2", bool!(false)).await;
+    assert_eval("3 < 2", bool!(false)).await;
+    assert_eval("1 < 2", bool!(true)).await;
+    assert_eval("3>=-2", bool!(true)).await;
+    // precedence: arithmetic and shifts bind tighter than comparisons
+    assert_eval("1 + 1 >= 2", bool!(true)).await;
+    assert_eval("1 << 2 >= 4", bool!(true)).await;
+    assert_eval("1 < 2 == true", bool!(true)).await;
+}
+
+#[tokio::test]
+async fn shift_operators_eval() {
+    assert_eval("1 << 4", int!(16)).await;
+    assert_eval("256 >> 4", int!(16)).await;
+    assert_eval("-8 >> 1", int!(-4)).await;
+    assert_eval("-8 >>> 1", int!(((-8i64 as u64) >> 1) as i64)).await;
+    assert_eval("16 >>> 2", int!(4)).await;
+}
+
+#[test]
+fn malformed_comparison_operators() {
+    assert_parse_err("1 > = 2");
+    assert_parse_err("1 < = 2");
+    assert_parse_err("1 >>>= 2");
+    assert_parse_err("1 >>>> 2");
+    assert_parse_err("1 =< 2");
+    assert_parse_err("1 => 2");
+}
+
+#[tokio::test]
+async fn bitwise_vs_logical_operators_eval() {
+    assert_eval("6 & 3", int!(2)).await;
+    assert_eval("6 | 3", int!(7)).await;
+    assert_eval("6 ^ 3", int!(5)).await;
+    assert_eval("true && false", bool!(false)).await;
+    assert_eval("true || false", bool!(true)).await;
+    assert_eval("true ^^ false", bool!(true)).await;
+    assert_eval("true ^^ true", bool!(false)).await;
+    assert_eval("true xor false", bool!(true)).await;
+    assert_eval("true and false", bool!(false)).await;
+    assert_eval("false or true", bool!(true)).await;
+    // bitwise binds tighter than logical
+    assert_eval("6 & 3 | 8", int!(10)).await;
+    assert_eval("(6 & 3) == 2 && true", bool!(true)).await;
+}
+
+#[test]
+fn logical_xor_precedence_ast() {
+    // `^^` sits between `&&` (tighter) and `||` (looser)
+    assert_ast(
+        "a || b ^^ c && d",
+        or!(
+            id!("a"),
+            Xor::make_call(id!("b"), and!(id!("c"), id!("d"))).into()
+        ),
+    );
+    assert_ast("a xor b", Xor::make_call(id!("a"), id!("b")).into());
+}
+
+#[tokio::test]
+async fn logical_xor_precedence_eval() {
+    // or(true, xor(true, true)) == true; (true || true) ^^ true would be false
+    assert_eval("true || true ^^ true", bool!(true)).await;
+    // xor(true, and(true, false)) == true; (true ^^ true) && false would be false
+    assert_eval("true ^^ true && false", bool!(true)).await;
+}
+
+#[test]
+fn malformed_logical_operators() {
+    assert_parse_err("true ^^^ false");
+    assert_parse_err("true &&& false");
+    assert_parse_err("true ||| false");
+}
+
+#[tokio::test]
+async fn operator_words_are_case_insensitive() {
+    assert_eval("true AND false", bool!(false)).await;
+    assert_eval("false Or true", bool!(true)).await;
+    assert_eval("true XOR true", bool!(false)).await;
+}
+
+#[tokio::test]
+async fn assignment_eq_does_not_eat_comparison_ops() {
+    assert_eval("let x = 1 in x == 1", bool!(true)).await;
+    assert_eval(r#"let s = "abc" in s =~ "b""#, bool!(true)).await;
+    assert_eval(r#"let s = "abc" in s !~ "b""#, bool!(false)).await;
+}
+
+#[test]
+fn identifiers_starting_with_keywords_ast() {
+    for name in [
+        "true_flag",
+        "true_x",
+        "false_y",
+        "iffy",
+        "letter",
+        "index",
+        "order",
+        "android",
+        "then_x",
+        "inside",
+        "elsewhere",
+        "xored",
+        "truex",
+        "if_",
+        "in_",
+    ] {
+        assert_ast(name, id!(name));
+    }
+}
+
+#[tokio::test]
+async fn identifiers_starting_with_keywords_eval() {
+    assert_eval("let true_x = 1 in true_x", int!(1)).await;
+    assert_eval("let true_flag = false in true_flag", bool!(false)).await;
+    assert_eval("let false_y = 2 in false_y", int!(2)).await;
+    assert_eval(
+        "let iffy = 1; letter = 2; index = 3; order = 4; android = 5; \
+         then_x = 6; inside = 7; elsewhere = 8; xored = 9 in \
+         iffy + letter + index + order + android + then_x + inside + elsewhere + xored",
+        int!(45),
+    )
+    .await;
+    // keyword-prefixed identifiers on the right of operator words
+    assert_eval(
+        "let a = true; android = false in a and android",
+        bool!(false),
+    )
+    .await;
+    assert_eval("let a = false; order = true in a or order", bool!(true)).await;
+    assert_eval("let a = true; xored = true in a xor xored", bool!(false)).await;
+    // and in the branches of if/then/else. (The condition is a comparison
+    // rather than a bare let-bound identifier: `If` currently fails to cast a
+    // bare let-bound identifier to bool at eval time, an interpreter issue
+    // unrelated to parsing.)
+    assert_eval(
+        "let iffy = 1; then_x = 1; elsewhere = 2 in if iffy == 1 then then_x else elsewhere",
+        int!(1),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn keywords_without_whitespace_around_punctuation() {
+    assert_eval("if(true)then(1)else(2)", int!(1)).await;
+    assert_eval("let/* c */a = 1 in(a)", int!(1)).await;
+    assert_eval("if true then 1 else 2", int!(1)).await;
+    assert_eval("!true", bool!(false)).await;
+    assert_eval("true", bool!(true)).await;
+    assert_eval("false", bool!(false)).await;
+}
+
+#[test]
+fn keywords_require_word_boundary() {
+    // operator words glued to an identifier are not operators
+    assert_parse_err("a andy b");
+    assert_parse_err("a andy");
+    assert_parse_err("a ory");
+    assert_parse_err("a xory");
+    // `if`/`then`/`else`/`in` glued to the next token are not keywords
+    assert_parse_err("ifx then 1 else 2");
+    assert_parse_err("if x thenx else 2");
+    assert_parse_err("if x then 1 elsex");
+    assert_parse_err("let a = 1 ina");
+    assert_parse_err("leta = 1 in a");
+}
+
+#[test]
+fn reserved_words_are_not_identifiers() {
+    assert_parse_err("let in = 1 in in");
+    assert_parse_err("let if = 1 in if");
+    assert_parse_err("let then = 1 in then");
+    assert_parse_err("let else = 1 in else");
+    assert_parse_err("let let = 1 in let");
+    assert_parse_err("let true = 1 in true");
+    assert_parse_err("let false = 1 in 1");
+    assert_parse_err("let and = 1 in 1");
+    assert_parse_err("let AND = 1 in 1");
+    assert_parse_err("let or = 1 in 1");
+    assert_parse_err("let xor = 1 in 1");
+    assert_parse_err("let f(in) = 1 in f(1)");
+    assert_parse_err("in");
+    assert_parse_err("then");
+    // `true`/`false` remain boolean literals
+    assert_ast("true", bool!(true));
+    assert_ast("false", bool!(false));
+}
+
+#[test]
+fn member_access_allows_reserved_words() {
+    assert_ast("x.in", access!(id!("x"), id!("in")));
+    assert_ast("x.true_x", access!(id!("x"), id!("true_x")));
 }
