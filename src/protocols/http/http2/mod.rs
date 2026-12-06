@@ -12,7 +12,7 @@ use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
+use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -26,7 +26,7 @@ use crate::context::{
     Feature, IOBufStream, IOStream, make_buffered_stream,
 };
 use crate::io::SyncIo;
-use crate::protocols::http::common::{extract_target_from_request, get_proxy_identifier};
+use crate::protocols::http::common::extract_target_from_request;
 use crate::protocols::http::context_ext::HttpContextExt;
 use crate::protocols::http::{HttpMessage, HttpMethod, HttpRequest, HttpVersion};
 
@@ -564,33 +564,6 @@ impl ByteCounter {
     }
 }
 
-/// Hop-by-hop and HTTP/1.1 connection headers that must not cross between versions
-const CONNECTION_HEADERS: &[header::HeaderName] = &[
-    header::CONNECTION,
-    header::TRANSFER_ENCODING,
-    header::UPGRADE,
-    header::TE,
-    header::TRAILER,
-    header::PROXY_AUTHORIZATION,
-    header::PROXY_AUTHENTICATE,
-];
-
-fn strip_connection_headers(headers: &mut HeaderMap) {
-    // Headers named in Connection are hop-by-hop too
-    let named: Vec<header::HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .filter_map(|name| header::HeaderName::from_bytes(name.trim().as_bytes()).ok())
-        .collect();
-    for name in named.iter().chain(CONNECTION_HEADERS) {
-        headers.remove(name);
-    }
-    headers.remove("keep-alive");
-    headers.remove("proxy-connection");
-}
-
 /// Build the HTTP/1.1 request for the next hop from the HTTP/2 request
 fn upstream_request(
     request: Request<Incoming>,
@@ -599,61 +572,28 @@ fn upstream_request(
     client_ip: std::net::IpAddr,
     upload: ByteCounter,
 ) -> Request<ProxyBody> {
-    let (mut parts, body) = request.into_parts();
-    strip_connection_headers(&mut parts.headers);
+    use crate::protocols::http::forward::{Hop, NextHop, WireOptions, prepare_request};
 
-    // HTTP/2 may split cookies over several fields; HTTP/1.1 needs one field joined with
-    // "; " (RFC 9113 section 8.2.3)
-    let cookies: Vec<String> = parts
-        .headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok().map(str::to_string))
-        .collect();
-    if cookies.len() > 1
-        && let Ok(joined) = HeaderValue::from_str(&cookies.join("; "))
-    {
-        parts.headers.insert(header::COOKIE, joined);
-    }
+    let (mut parts, body) = request.into_parts();
+    let next = if to_proxy {
+        NextHop::Proxy {
+            credentials: upstream_auth,
+        }
+    } else {
+        NextHop::Origin
+    };
+    let hop = Hop {
+        next,
+        client_ip,
+        received_version: "2",
+    };
+    prepare_request(&mut parts, &hop, WireOptions::REFRAMED);
 
     // The body is sent as soon as the client provides it, so the next hop must not wait
     // to send 100 Continue. (hyper cannot send 1xx responses on the HTTP/2 side, so a
     // client expecting 100 proceeds after its own wait, as RFC 9110 section 10.1.1 allows.)
     parts.headers.remove(header::EXPECT);
 
-    if let Some(authority) = parts.uri.authority().map(|a| a.to_string())
-        && let Ok(host) = HeaderValue::from_str(&authority)
-    {
-        parts.headers.insert(header::HOST, host);
-    }
-    if to_proxy {
-        // An upstream proxy needs the absolute URI, and our credentials
-        if let Some((user, pass)) = upstream_auth.and_then(|c| c.split_once(':')) {
-            use base64::Engine;
-            let token =
-                base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass));
-            if let Ok(value) = HeaderValue::from_str(&format!("Basic {}", token)) {
-                parts.headers.insert(header::PROXY_AUTHORIZATION, value);
-            }
-        }
-    } else if let Some(path) = parts.uri.path_and_query().cloned() {
-        // The origin gets origin-form (RFC 9112 section 3.2.1)
-        parts.uri = path
-            .as_str()
-            .parse()
-            .unwrap_or_else(|_| http::Uri::from_static("/"));
-    }
-
-    append_header(
-        &mut parts.headers,
-        header::VIA,
-        &format!("2.0 {}", get_proxy_identifier()),
-    );
-    append_header(
-        &mut parts.headers,
-        header::HeaderName::from_static("x-forwarded-for"),
-        &client_ip.to_string(),
-    );
     parts.version = http::Version::HTTP_11;
     Request::from_parts(parts, counted(body, upload))
 }
@@ -661,20 +601,14 @@ fn upstream_request(
 /// Build the HTTP/2 response for the client from the next hop's response
 fn downstream_response(response: Response<Incoming>, download: ByteCounter) -> Response<ProxyBody> {
     let (mut parts, body) = response.into_parts();
-    strip_connection_headers(&mut parts.headers);
+    let status = parts.status.as_u16();
+    crate::protocols::http::forward::prepare_response(
+        &mut parts,
+        status,
+        crate::protocols::http::forward::WireOptions::REFRAMED,
+    );
     parts.version = http::Version::HTTP_2;
     Response::from_parts(parts, counted(body, download))
-}
-
-/// Add a value to a comma-separated header, keeping earlier entries
-fn append_header(headers: &mut HeaderMap, name: header::HeaderName, value: &str) {
-    let combined = match headers.get(&name).and_then(|v| v.to_str().ok()) {
-        Some(existing) => format!("{}, {}", existing, value),
-        None => value.to_string(),
-    };
-    if let Ok(v) = HeaderValue::from_str(&combined) {
-        headers.insert(name, v);
-    }
 }
 
 /// Count forwarded body bytes as they pass

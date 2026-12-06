@@ -79,58 +79,6 @@ pub fn build_request_uri(request: &HttpRequest, mode: RequestMode) -> String {
     }
 }
 
-/// Add proxy authentication header to request if configured
-///
-/// Checks context for HTTP proxy authentication credentials and adds
-/// the appropriate Proxy-Authorization header using Basic authentication.
-pub fn add_proxy_auth(request: &mut HttpRequest, ctx: &Context) -> Result<()> {
-    if let Some(credentials) = ctx.http_proxy_auth() {
-        // Parse credentials in "username:password" format
-        if let Some((username, password)) = credentials.split_once(':') {
-            let encoded = encode_basic_auth(username, password);
-            request.set_header(
-                "Proxy-Authorization".to_string(),
-                format!("Basic {}", encoded),
-            );
-        } else {
-            return Err(anyhow!(
-                "Invalid proxy auth format, expected 'username:password'"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Add standard proxy headers (Via, X-Forwarded-For) to request
-///
-/// These headers provide transparency about the proxy chain for debugging
-/// and compliance with HTTP proxy specifications.
-pub fn add_proxy_headers(request: &mut HttpRequest, _ctx: &Context, client_ip: std::net::IpAddr) {
-    // Add Via header for proxy chain tracking
-    let proxy_id = get_proxy_identifier();
-    let via_value = format!("1.1 {}", proxy_id);
-
-    if let Some(existing_via) = request.get_header("Via") {
-        request.set_header(
-            "Via".to_string(),
-            format!("{}, {}", existing_via, via_value),
-        );
-    } else {
-        request.add_header("Via".to_string(), via_value);
-    }
-
-    // Add X-Forwarded-For header
-    let client_ip_str = client_ip.to_string();
-    if let Some(existing_xff) = request.get_header("X-Forwarded-For") {
-        request.set_header(
-            "X-Forwarded-For".to_string(),
-            format!("{}, {}", existing_xff, client_ip_str),
-        );
-    } else {
-        request.add_header("X-Forwarded-For".to_string(), client_ip_str);
-    }
-}
-
 /// Set connection management headers based on protocol and keep-alive settings
 ///
 /// Configures Connection and Keep-Alive headers appropriately for the target protocol:
@@ -274,13 +222,6 @@ pub fn host_with_default_port(host: &str, default_port: u16) -> String {
     } else {
         format!("{}:{}", host, default_port)
     }
-}
-
-/// Encode credentials for Basic authentication
-fn encode_basic_auth(username: &str, password: &str) -> String {
-    use base64::Engine;
-    let credentials = format!("{}:{}", username, password);
-    base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes())
 }
 
 /// Get proxy identifier for Via header (cached per process)
@@ -475,25 +416,6 @@ mod tests {
             target,
             TargetAddress::DomainPort("example.com".to_string(), 80)
         );
-    }
-
-    #[tokio::test]
-    async fn test_add_proxy_auth() {
-        let ctx = create_test_context(false).await;
-        {
-            let mut ctx_write = ctx.write().await;
-            ctx_write.set_http_proxy_auth("testuser:testpass");
-        }
-
-        let mut request =
-            HttpRequest::new(HttpMethod::Get, "/path".to_string(), HttpVersion::Http1_1);
-
-        let ctx_read = ctx.read().await;
-        add_proxy_auth(&mut request, &ctx_read).unwrap();
-
-        assert!(request.get_header("Proxy-Authorization").is_some());
-        let auth_header = request.get_header("Proxy-Authorization").unwrap();
-        assert!(auth_header.starts_with("Basic "));
     }
 
     #[test]

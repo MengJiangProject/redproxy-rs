@@ -4,9 +4,7 @@ use tracing::{debug, warn};
 
 use crate::common::http_proxy::decode_basic_auth;
 use crate::context::{ContextManager, ContextRef, ContextRefOps, IOBufStream};
-use crate::protocols::http::common::{
-    add_proxy_headers, extract_target_from_request, set_connection_headers,
-};
+use crate::protocols::http::common::{extract_target_from_request, set_connection_headers};
 use crate::protocols::http::{HttpMessage, HttpMethod, HttpRequest, HttpResponse, HttpVersion};
 
 use super::callback::{Http1Callback, HttpProxyMode};
@@ -628,26 +626,20 @@ pub fn should_keep_alive(request: &HttpRequest, _response: &HttpResponse) -> boo
 
 /// Prepare HTTP response for sending to client
 pub fn prepare_client_response(response: &mut HttpResponse, client_keep_alive: bool) {
-    // Special handling for WebSocket upgrade responses (101 Switching Protocols)
-    if response.status_code == 101 {
-        // For WebSocket upgrades, preserve the Upgrade and Connection headers
-        // Only remove other hop-by-hop headers
-        response.remove_header("Keep-Alive");
-        response.remove_header("Proxy-Authenticate");
-        // Do NOT remove Connection or Upgrade headers for WebSocket upgrades
-        return;
-    }
-
-    // Remove server hop-by-hop headers for normal HTTP responses
-    response.remove_header("Connection");
-    response.remove_header("Keep-Alive");
-    response.remove_header("Proxy-Authenticate");
-
-    // Set client connection behavior for normal HTTP responses
-    if client_keep_alive {
-        response.set_header("Connection".to_string(), "keep-alive".to_string());
-    } else {
-        response.set_header("Connection".to_string(), "close".to_string());
+    let status = response.status_code;
+    crate::protocols::http::forward::prepare_response(
+        response,
+        status,
+        crate::protocols::http::forward::WireOptions::HTTP1_PASSTHROUGH,
+    );
+    // A 101 keeps its Connection: Upgrade; otherwise this hop decides keep-alive
+    if status != 101 {
+        let connection = if client_keep_alive {
+            "keep-alive"
+        } else {
+            "close"
+        };
+        response.set_header("Connection".to_string(), connection.to_string());
     }
 }
 
@@ -657,69 +649,30 @@ pub fn prepare_server_request(
     ctx: &crate::context::Context,
     client_addr: std::net::SocketAddr,
 ) {
-    // Remove hop-by-hop headers first
-    request.remove_header("Proxy-Authorization");
-    request.remove_header("Proxy-Authenticate");
-    request.remove_header("TE");
-    request.remove_header("Trailer");
-    // Connection and Keep-Alive will be set by set_connection_headers()
-    // Keep "Upgrade" for WebSocket support - set_connection_headers handles this
+    use crate::protocols::http::context_ext::HttpContextExt;
+    use crate::protocols::http::forward::{Hop, NextHop, WireOptions, prepare_request};
 
-    if crate::protocols::http::context_ext::HttpContextExt::http_forward_proxy(ctx) {
-        // Next hop is an HTTP proxy: it needs an absolute-form URI, and our credentials
-        to_absolute_form(request);
-        if let Err(e) = crate::protocols::http::common::add_proxy_auth(request, ctx) {
-            warn!("HTTP/1.1: Not sending upstream proxy credentials: {}", e);
+    let next = if ctx.http_forward_proxy() {
+        NextHop::Proxy {
+            credentials: ctx.http_proxy_auth(),
         }
     } else {
-        // Next hop is the origin server (directly or through a tunnel)
-        to_origin_form(request);
-    }
-
-    // Add proxy identification and forwarding headers using common functions
-    add_proxy_headers(request, ctx, client_addr.ip());
-
-    // Set connection management headers based on protocol and context
-    set_connection_headers(request, ctx);
-}
-
-/// Rewrite an origin-form request target (`/path` plus `Host`) to absolute-form
-/// (`http://host/path`), which a request to a proxy must use (RFC 9112 section 3.2.2).
-fn to_absolute_form(request: &mut HttpRequest) {
-    if !request.uri.starts_with('/') {
-        return;
-    }
-    if let Some(host) = request.get_header("Host").map(|h| h.trim().to_string())
-        && !host.is_empty()
-    {
-        request.uri = format!("http://{}{}", host, request.uri);
-    }
-}
-
-/// Rewrite an absolute-form request target (`http://host/path`) to origin-form (`/path`).
-///
-/// A request sent directly to an origin server must use origin-form (RFC 9112 section 3.2.1),
-/// and the Host header must match the authority of the original URI (section 3.2.2).
-fn to_origin_form(request: &mut HttpRequest) {
-    if !(request.uri.starts_with("http://") || request.uri.starts_with("https://")) {
-        return;
-    }
-    let Ok(url) = url::Url::parse(&request.uri) else {
-        return;
+        NextHop::Origin
     };
-    if let Some(host) = url.host_str() {
-        let authority = match url.port() {
-            Some(port) => format!("{}:{}", host, port),
-            None => host.to_string(),
-        };
-        request.set_header("Host".to_string(), authority);
-    }
-    let mut origin_form = url.path().to_string();
-    if let Some(query) = url.query() {
-        origin_form.push('?');
-        origin_form.push_str(query);
-    }
-    request.uri = origin_form;
+    let received_version = if request.version == HttpVersion::Http1_0 {
+        "1.0"
+    } else {
+        "1.1"
+    };
+    let hop = Hop {
+        next,
+        client_ip: client_addr.ip(),
+        received_version,
+    };
+    prepare_request(request, &hop, WireOptions::HTTP1_PASSTHROUGH);
+
+    // HTTP/1.1 connection management for the upstream connection
+    set_connection_headers(request, ctx);
 }
 
 #[cfg(test)]

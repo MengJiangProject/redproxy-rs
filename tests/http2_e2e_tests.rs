@@ -197,7 +197,7 @@ async fn h2c_forward_request_reaches_origin_in_origin_form() {
         "{text}"
     );
     assert!(text.contains(&format!("host={origin}")), "{text}");
-    assert!(text.contains("via=2.0 redproxy-"), "{text}");
+    assert!(text.contains("via=2 redproxy-"), "{text}");
     assert!(text.contains("xff=127.0.0.1"), "{text}");
     // Credentials meant for the proxy never reach the origin
     assert!(text.contains("proxy-auth=-"), "{text}");
@@ -414,7 +414,7 @@ rules:
         "{text}"
     );
     // Both hops are recorded, the HTTP/2 hop first (the legacy listener's id starts with "id-")
-    assert!(text.contains("via=2.0 redproxy-"), "{text}");
+    assert!(text.contains("via=2 redproxy-"), "{text}");
     assert!(text.contains(", 1.1 id-"), "{text}");
     assert!(text.contains("proxy-auth=-"), "{text}");
 }
