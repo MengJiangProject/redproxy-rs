@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -25,6 +25,40 @@ use super::value::Value; // Value is stored in ScriptContext // For Default impl
 /// `tests::depth_limit_is_stack_safe_on_2mib_thread`.
 pub const MAX_EVAL_DEPTH: usize = 256;
 
+/// Default maximum number of evaluation frames entered (in total, not
+/// nested) within one top-level evaluation.
+///
+/// The depth limit alone does not bound the total work: a program such as
+/// `let f(n) = if n == 0 then 0 else f(n-1) + f(n-1) in f(54)` stays shallow
+/// but makes 2^54 calls. Every [`EvalFrame::enter`] counts as one step;
+/// exceeding the budget yields an "evaluation step budget exceeded" error.
+///
+/// Measured (value evaluation / type checking): the rule filters from the
+/// configuration guide take 7-17 / 16-35 steps, heavier realistic filters and
+/// access-log templates up to 68 / 131, the e2e test table at most ~1.8k, and
+/// `fib(15)` about 26.6k. The default is ~1900x the largest realistic filter
+/// and ~9x `fib(15)`, and exhausting it took ~15 ms in a release build (~60
+/// ms in a debug build). See `tests::step_budget_has_headroom_for_realistic_filters`.
+pub const DEFAULT_EVAL_STEP_BUDGET: u64 = 250_000;
+
+/// Resource limits for one top-level evaluation; see [`eval_root_with_limits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalLimits {
+    /// Maximum number of nested evaluation frames.
+    pub max_depth: usize,
+    /// Maximum total number of evaluation frames entered.
+    pub max_steps: u64,
+}
+
+impl Default for EvalLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: MAX_EVAL_DEPTH,
+            max_steps: DEFAULT_EVAL_STEP_BUDGET,
+        }
+    }
+}
+
 /// Identifies which kind of evaluation a let binding is in, so that type
 /// checking and value evaluation are tracked independently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,10 +74,23 @@ type ActiveBinding = (usize, EvalMode, String);
 /// owning [`EvalScope`] future is being polled, which makes it behave like a
 /// task-local that follows the evaluation across threads and await points
 /// without depending on a particular async runtime.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct EvalState {
+    limits: EvalLimits,
     depth: usize,
+    steps: u64,
     bindings: Vec<ActiveBinding>,
+}
+
+impl EvalState {
+    fn new(limits: EvalLimits) -> Self {
+        Self {
+            limits,
+            depth: 0,
+            steps: 0,
+            bindings: Vec::new(),
+        }
+    }
 }
 
 thread_local! {
@@ -92,7 +139,7 @@ impl<T> Future for EvalScope<'_, T> {
         let _slot = StateSlot::install(&mut this.state);
         match this.fut.as_mut() {
             Some(fut) => fut.as_mut().poll(cx),
-            None => Poll::Ready(Err(anyhow::anyhow!("evaluation polled after completion"))),
+            None => Poll::Ready(Err(anyhow!("evaluation polled after completion"))),
         }
     }
 }
@@ -108,11 +155,25 @@ impl<T> Drop for EvalScope<'_, T> {
     }
 }
 
-/// Runs `fut` as the root of a new evaluation with a fresh depth budget and
-/// an empty set of in-progress bindings.
+/// Runs `fut` as the root of a new evaluation with the default limits
+/// ([`MAX_EVAL_DEPTH`], [`DEFAULT_EVAL_STEP_BUDGET`]) and an empty set of
+/// in-progress bindings.
 pub fn eval_root<'a, T: 'a>(fut: EvalFuture<'a, T>) -> impl Future<Output = Result<T>> + Send + 'a {
+    eval_root_with_limits(fut, EvalLimits::default())
+}
+
+/// Runs `fut` as the root of a new evaluation with the given `limits`.
+///
+/// `fut` is typically `value.value_of(ctx)` or `value.type_of(ctx)`; each
+/// such call wrapped here gets its own, fresh budget. When called outside of
+/// any evaluation, `type_of`/`value_of` start their own root with the default
+/// limits, so wrapping is only needed to use non-default limits.
+pub fn eval_root_with_limits<'a, T: 'a>(
+    fut: EvalFuture<'a, T>,
+    limits: EvalLimits,
+) -> impl Future<Output = Result<T>> + Send + 'a {
     EvalScope {
-        state: Some(EvalState::default()),
+        state: Some(EvalState::new(limits)),
         fut: Some(fut),
     }
 }
@@ -127,7 +188,8 @@ impl EvalFrame {
     ///
     /// Returns `Ok(None)` when called outside of any evaluation; the caller
     /// must then re-run itself under [`eval_root`]. Fails when the depth would
-    /// exceed [`MAX_EVAL_DEPTH`] or, if `binding = (identity, mode, name)` is
+    /// exceed the depth limit, when the total number of frames entered would
+    /// exceed the step budget (see [`EvalLimits`]) or, if `binding = (identity, mode, name)` is
     /// given, when that binding is already being evaluated in the same mode
     /// (a cyclic `let` binding). Bookkeeping is undone when the frame drops.
     ///
@@ -139,10 +201,17 @@ impl EvalFrame {
             let Some(state) = s.as_mut() else {
                 return Ok(None);
             };
-            if state.depth >= MAX_EVAL_DEPTH {
+            if state.steps >= state.limits.max_steps {
+                bail!(
+                    "evaluation step budget exceeded: {} steps",
+                    state.limits.max_steps
+                );
+            }
+            state.steps += 1;
+            if state.depth >= state.limits.max_depth {
                 bail!(
                     "recursion limit exceeded: evaluation depth reached {}",
-                    MAX_EVAL_DEPTH
+                    state.limits.max_depth
                 );
             }
             if let Some((id, mode, name)) = binding {

@@ -1,10 +1,14 @@
 use crate::parser::parse;
 // For Not, Plus, etc. types used by macros
 use crate::script::stdlib::{
-    Greater, GreaterOrEqual, Lesser, LesserOrEqual, ShiftLeft, ShiftRight, ShiftRightUnsigned, Xor,
+    Greater, GreaterOrEqual, Lesser, LesserOrEqual, Like, NotLike, ShiftLeft, ShiftRight,
+    ShiftRightUnsigned, Xor,
 };
 use crate::script::{Evaluatable, ParsedFunction, ScriptContextRef, Value};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 // Import ALL necessary macros from crate root (exported from test_utils)
 
@@ -605,4 +609,305 @@ fn reserved_words_are_not_identifiers() {
 fn member_access_allows_reserved_words() {
     assert_ast("x.in", access!(id!("x"), id!("in")));
     assert_ast("x.true_x", access!(id!("x"), id!("true_x")));
+}
+
+// ---- string literals (ported from the nom parser's string.rs tests) ----
+
+#[test]
+fn string_escapes() {
+    assert_ast(r#""abc""#, str!("abc"));
+    assert_ast(r#""""#, str!(""));
+    assert_ast(
+        r#""tab:\tafter tab, newline:\nnew line, quote: \", emoji: \u{1F602}, escaped whitespace: \    abc""#,
+        str!("tab:\tafter tab, newline:\nnew line, quote: \", emoji: 😂, escaped whitespace: abc"),
+    );
+    assert_ast(
+        r#""\b\f\n\r\t\"\\\/\u{0041}""#,
+        str!("\u{08}\u{0C}\n\r\t\"\\/A"),
+    );
+    assert_ast("\"a\\   b\\ \t\nc\"", str!("abc"));
+    assert_ast("\"line\nbreak é\"", str!("line\nbreak é"));
+}
+
+#[test]
+fn string_errors() {
+    for src in [
+        "\"abc",
+        r#""\u{FFFFFFF}""#,
+        r#""\u{}""#,
+        r#""\u{FFFG}""#,
+        r#""\u{D800}""#,
+        r#""\u{110000}""#,
+        r#""\x""#,
+        "\"\\",
+        "\"abc\\",
+        r#""\$""#,
+    ] {
+        assert!(parse(src).is_err(), "{src:?} should not parse");
+    }
+}
+
+// ---- template literals (ported from the nom parser's template.rs tests) ----
+
+fn assert_template(input: &str, parts: Vec<Value>) {
+    assert_ast(input, strcat!(Value::Array(Arc::new(parts))));
+}
+
+#[test]
+fn templates() {
+    assert_template("``", vec![]);
+    assert_template("`hello world`", vec![str!("hello world")]);
+    assert_template("`${1+2}`", vec![plus!(int!(1), int!(2))]);
+    assert_template("`${1} ${2}`", vec![int!(1), str!(" "), int!(2)]);
+    assert_template(
+        "`hello ${name} world`",
+        vec![str!("hello "), id!("name"), str!(" world")],
+    );
+    assert_template("`${1}text`", vec![int!(1), str!("text")]);
+    assert_template("`text${2}`", vec![str!("text"), int!(2)]);
+    assert_template(
+        "`value: ${if x > 0 then y else z}`",
+        vec![
+            str!("value: "),
+            branch!(
+                Greater::make_call(id!("x"), int!(0)).into(),
+                id!("y"),
+                id!("z")
+            ),
+        ],
+    );
+    assert_template(
+        "`hello $world`",
+        vec![str!("hello "), str!("$"), str!("world")],
+    );
+    assert_template("`$`", vec![str!("$")]);
+    assert_template(
+        "`\\`\\${value}`",
+        vec![str!("`"), str!("$"), str!("{value}")],
+    );
+    // each escape is its own element, escaped whitespace splits literal runs
+    assert_template("`a\\nb`", vec![str!("a"), str!("\n"), str!("b")]);
+    assert_template("`a\\  \n b`", vec![str!("a"), str!("b")]);
+    assert_template(
+        "`outer: ${`inner: ${x}`}`",
+        vec![str!("outer: "), strcat!(array!(str!("inner: "), id!("x")))],
+    );
+    // blanks and comments around the expression
+    assert_template("`${ x }`", vec![id!("x")]);
+    assert_template("`${ /* a */ x # b\n}`", vec![id!("x")]);
+}
+
+#[test]
+fn template_errors() {
+    for src in [
+        "`abc",
+        "`${1+2`",
+        "`${1+`",
+        "`\\x`",
+        "`${1 + * 2}`",
+        "`${}`",
+        "`$",
+        "`\\u{110000}`",
+    ] {
+        assert!(parse(src).is_err(), "{src:?} should not parse");
+    }
+}
+
+// ---- quirks of the previous parser that are kept on purpose ----
+
+#[test]
+fn grammar_edge_cases() {
+    assert_ast("[,]", array!());
+    assert_ast("let ; in 1", scope!(array!(), int!(1)));
+    assert_ast("let in 1", scope!(array!(), int!(1)));
+    assert_ast("(1,)", tuple!(int!(1)));
+    assert_ast("()", tuple!());
+    assert_ast("(a = 1)", tuple!(id!("a"), int!(1)));
+    // word operators need no space after a number
+    assert_ast("1or 2", or!(int!(1), int!(2)));
+    assert_ast("0xor 1", Xor::make_call(int!(0), int!(1)).into());
+    // `_:` is an operator after an operand, `_` an identifier before one
+    assert_ast("1_: x", member_of!(int!(1), id!("x")));
+    assert_ast("c ? _: d", branch!(id!("c"), id!("_"), id!("d")));
+    // `!~` in front of an operand is two unary operators
+    assert_ast("!~x", not!(bit_not!(id!("x"))));
+    assert_ast("a!~b", NotLike::make_call(id!("a"), id!("b")).into());
+    // `x = ~y` binds, `x =~ y` matches
+    assert_ast("x = ~y", tuple!(id!("x"), bit_not!(id!("y"))));
+    assert_ast("x =~ y", Like::make_call(id!("x"), id!("y")).into());
+    // access keys: reserved words and signed integers
+    assert_ast("x.in", access!(id!("x"), id!("in")));
+    assert_ast("t . -1", access!(id!("t"), int!(-1)));
+    assert_ast("1.5", access!(int!(1), int!(5)));
+    assert!(parse("t.- 1").is_err());
+    assert!(parse("t.1_0").is_err());
+    // trailing `;;`, with or without blanks after it
+    assert_ast("1 ;;", int!(1));
+    assert_ast("1;;\n# done\n", int!(1));
+    assert!(parse("1;").is_err());
+    assert!(parse("f(a,)").is_err());
+}
+
+/// Every nesting construct at the depth limit must parse (or fail cleanly)
+/// on a 2 MiB thread in a debug build, the default for spawned threads and
+/// tokio workers. The process aborts on stack overflow.
+#[test]
+fn nesting_limit_fits_small_stack() {
+    use crate::parser::MAX_DEPTH;
+    fn shapes(n: usize) -> Vec<String> {
+        vec![
+            format!("{}1{}", "(".repeat(n), ")".repeat(n)),
+            format!("{}1{}", "[".repeat(n), "]".repeat(n)),
+            format!("{}1{}", "-(".repeat(n / 2), ")".repeat(n / 2)),
+            format!("{}1{}", "a[".repeat(n), "]".repeat(n)),
+            format!("{}1{}", "f(".repeat(n), ")".repeat(n)),
+            format!("{}1{}", "`${".repeat(n), "}`".repeat(n)),
+            format!("{}1", "if 1 then 1 else ".repeat(n)),
+            format!("{}1", "1 ? 1 : ".repeat(n)),
+            format!("{}1", "let a = 1 in ".repeat(n)),
+            format!("{}1", "a = ".repeat(n)),
+            format!("{}1", "f(x) = ".repeat(n)),
+            format!("{}1", "-".repeat(n)),
+            format!("{}1", "!~".repeat(n / 2)),
+        ]
+    }
+    thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            // within the nesting limit; shapes that add more than one tree
+            // level per nesting level (templates) hit MAX_AST_DEPTH instead
+            for src in shapes(MAX_DEPTH - 2) {
+                if let Err(e) = parse(&src) {
+                    assert!(
+                        e.message().contains("nested too deeply"),
+                        "{}...: {e}",
+                        &src[..20]
+                    );
+                }
+            }
+            for src in shapes(MAX_DEPTH + 2) {
+                let e = parse(&src).unwrap_err();
+                assert!(
+                    e.message().contains("nested too deeply"),
+                    "{}...: {e}",
+                    &src[..20]
+                );
+            }
+            for src in shapes(100_000) {
+                assert!(parse(&src).is_err());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Left-nested binary chains build one tree level per operator with no
+/// bracket nesting; the tree depth is capped at `MAX_AST_DEPTH`.
+#[test]
+fn long_operator_chains_are_capped() {
+    use crate::parser::MAX_AST_DEPTH;
+    // `1` is depth 1 and each `+1` adds a level
+    let at_limit = format!("1{}", "+1".repeat(MAX_AST_DEPTH - 1));
+    parse(&at_limit).unwrap();
+    let over = format!("1{}", "+1".repeat(MAX_AST_DEPTH));
+    let e = parse(&over).unwrap_err();
+    assert_eq!(e.line(), 1);
+    assert_eq!(e.column(), 2 * MAX_AST_DEPTH, "{e}");
+    assert_eq!(
+        e.message(),
+        format!(
+            "expression nested too deeply (limit {MAX_AST_DEPTH}); for long alternatives use `x _: [...]`"
+        )
+    );
+    let unary_chain = format!("{}x", "! ".repeat(MAX_AST_DEPTH));
+    assert!(parse(&unary_chain).is_err());
+    // the suggested rewrite of a long `||` chain stays flat
+    let items = vec!["\"h\""; 10_000].join(",");
+    parse(&format!("host _: [{items}]")).unwrap();
+}
+
+/// A huge chain fails fast and without overflowing a small stack.
+#[test]
+fn huge_operator_chain_fails_fast() {
+    thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            for src in [
+                format!("1{}", " + 1".repeat(100_000)),
+                format!("a{}", " || a".repeat(100_000)),
+                format!("1{}", "*1+1".repeat(50_000)),
+            ] {
+                let start = Instant::now();
+                assert!(parse(&src).is_err());
+                let took = start.elapsed();
+                assert!(took < Duration::from_millis(100), "{took:?}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// For every shape that builds deep trees, the deepest tree the parser
+/// accepts can be printed (`Display` and `Debug`), hashed, compared and
+/// dropped on a 2 MiB thread in a debug build. All of these recurse once per
+/// tree level; `Display` is the most expensive.
+#[test]
+fn deepest_accepted_trees_are_safe_to_use() {
+    type Shape = fn(usize) -> String;
+    let shapes: &[(&str, Shape)] = &[
+        ("chain", |k| format!("1{}", "+1".repeat(k))),
+        ("ors", |k| format!("a{}", "||a".repeat(k))),
+        ("right", |k| {
+            format!("{}1{}", "1+(".repeat(k), ")".repeat(k))
+        }),
+        ("unary", |k| format!("{}1", "-".repeat(k))),
+        ("array", |k| format!("{}1{}", "[".repeat(k), "]".repeat(k))),
+        ("tuple", |k| {
+            format!("{}1{}", "(1,".repeat(k), ")".repeat(k))
+        }),
+        ("call", |k| format!("{}1{}", "f(".repeat(k), ")".repeat(k))),
+        ("index", |k| format!("{}1{}", "a[".repeat(k), "]".repeat(k))),
+        ("access", |k| format!("a{}", ".b".repeat(k))),
+        ("template", |k| {
+            format!("{}1{}", "`${".repeat(k), "}`".repeat(k))
+        }),
+        ("if", |k| format!("{}1", "if 1 then 1 else ".repeat(k))),
+        ("let", |k| format!("{}1", "let a = 1 in ".repeat(k))),
+        ("func", |k| format!("{}1", "f(x) = ".repeat(k))),
+        ("arrays_of_chains", |k| {
+            let inner = format!("1{}", "+1".repeat(k));
+            format!("{}{inner}{}", "[".repeat(100), "]".repeat(100))
+        }),
+    ];
+    thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            for (name, shape) in shapes {
+                // largest k that still parses
+                let (mut lo, mut hi) = (0usize, 4096usize);
+                assert!(parse(&shape(hi)).is_err(), "{name}: {hi} parsed");
+                while hi - lo > 1 {
+                    let mid = (lo + hi) / 2;
+                    if parse(&shape(mid)).is_ok() {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let v = parse(&shape(lo)).unwrap();
+                assert!(!v.to_string().is_empty(), "{name}");
+                assert!(!format!("{v:?}").is_empty(), "{name}");
+                let mut h = DefaultHasher::new();
+                v.hash(&mut h);
+                let _ = h.finish();
+                let w = parse(&shape(lo)).unwrap();
+                assert_eq!(v, w, "{name}");
+                drop((v, w));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
