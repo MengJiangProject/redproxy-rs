@@ -10,8 +10,10 @@ mod bidirectional;
 mod buffered;
 mod copy;
 mod stream;
+mod sync_io;
 
 pub use bidirectional::BidirectionalCopy;
 pub use buffered::{BufferedStream, IOBufStream};
 pub use copy::CopyOperation;
 pub use stream::{IOStream, make_buffered_stream};
+pub use sync_io::SyncIo;

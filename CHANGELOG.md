@@ -8,13 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **`httpx` listener and connector**: unified HTTP/1.1 implementation with keep-alive, CONNECT tunnels, forward proxying, WebSocket upgrade handling and proxy authentication. HTTP/2 and HTTP/3 are not implemented yet and are rejected at configuration load time.
+- **`httpx` listener and connector**: unified HTTP/1.1 implementation with keep-alive, CONNECT tunnels, forward proxying, WebSocket upgrade handling and proxy authentication.
+- **HTTP/2 on the `httpx` listener**: ALPN `h2` on TLS and h2c prior knowledge on cleartext, on the same port as HTTP/1.1. Each HTTP/2 stream is its own request context (rules, connectors, statistics, access log). `CONNECT` streams become tunnels; other requests are forwarded to the next hop as HTTP/1.1, with `100 Continue` relayed. `maxConcurrentStreams` and `initialWindowSize` apply. HTTP/3 is not implemented yet and is rejected at configuration load time.
 
 ### Changed
 - Updated all locked dependencies; adapted to rand 0.10.
 - **Breaking**: `http` and `httpx` listeners only accept proxy credentials in `Proxy-Authorization`. The fallback to `Authorization` is removed, because that header was also forwarded to the origin server and leaked the proxy credentials. 407 responses now include `Proxy-Authenticate: Basic realm="redproxy"`.
-
 - `http` listener no longer forwards the client's `Proxy-Authorization` header. It was sent on to the origin or upstream proxy; when the next hop is an upstream proxy, the connector's configured credentials are sent instead.
+- HTTP/1.1 forwarding also removes `Keep-Alive`, `Proxy-Connection` and fields named in `Connection`, and keeps `Trailer`. `Via` records the received version.
 
 ### Fixed
 - `http` connector: CONNECT requests from an `httpx` listener are sent upstream as CONNECT instead of taking the forward-proxy path (HTTPS through this combination failed).

@@ -515,6 +515,7 @@ impl ContextManager {
             // Initialize BIND fields
             bind_task: None,
             io_loop: copy_bidi,
+            io_task: std::sync::Mutex::new(None),
         }));
 
         // Increment atomic counter and add to alive map
@@ -656,6 +657,43 @@ impl ContextManager {
 // Type alias for the BIND task handle
 pub type BindTask = tokio::task::JoinHandle<Result<()>>;
 
+/// Work that moves a context's data when it is not a plain byte copy between the client
+/// and server streams (for example an HTTP/2 stream forwarded over a hyper connection).
+///
+/// It runs after `on_connect` returned, so the context is not locked while it waits on
+/// the network. It gets the context and the IO parameters, so it can also finish its own
+/// setup and then hand over to another io loop such as `copy_bidi`.
+/// Set it with [`Context::set_io_task`], which also makes [`run_io_task`] the io loop.
+pub type IoTask = Box<
+    dyn FnOnce(
+            ContextRef,
+            IoParams,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        + Send,
+>;
+
+/// IO loop that runs the context's [`IoTask`] until it finishes or the context is cancelled
+pub fn run_io_task(
+    ctx: ContextRef,
+    params: &IoParams,
+) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+    let params = params.clone();
+    Box::pin(async move {
+        let (task, token) = {
+            let mut c = ctx.write().await;
+            let task = c.io_task.get_mut().ok().and_then(Option::take);
+            (task, c.cancellation_token.clone())
+        };
+        let task = task.ok_or_else(|| anyhow::anyhow!("no io task set for this context"))?;
+        let run = task(ctx, params);
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(anyhow::anyhow!("context cancelled")),
+            result = run => result,
+        }
+    })
+}
+
 /// IO loop function signature - same as copy_bidi
 pub type IOLoopFn = fn(
     ContextRef,
@@ -677,6 +715,9 @@ pub struct Context {
     // BIND-related fields - using JoinHandle for spawned task
     bind_task: Option<BindTask>,
     io_loop: IOLoopFn,
+    // The task is Send but not Sync; the Mutex makes Context Sync and is only accessed
+    // through get_mut, so it is never locked.
+    io_task: std::sync::Mutex<Option<IoTask>>,
 }
 
 pub type ContextRef = Arc<RwLock<Context>>;
@@ -919,6 +960,15 @@ impl Context {
         self.bind_task.take()
     }
     /// Set the IO loop function for this context
+    /// Set the work that moves this context's data; [`run_io_task`] becomes the io loop
+    pub fn set_io_task(&mut self, task: IoTask) -> &mut Self {
+        if let Ok(slot) = self.io_task.get_mut() {
+            *slot = Some(task);
+        }
+        self.io_loop = run_io_task;
+        self
+    }
+
     pub fn set_io_loop(&mut self, io_loop: IOLoopFn) -> &mut Self {
         self.io_loop = io_loop;
         self
@@ -1236,6 +1286,7 @@ mod tests {
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             bind_task: None,
             io_loop: crate::copy::copy_bidi,
+            io_task: std::sync::Mutex::new(None),
         };
 
         // Initially no HttpContext

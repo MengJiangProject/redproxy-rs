@@ -1,7 +1,10 @@
 use std::fmt;
 
+pub mod forward;
 pub mod http1;
-//pub mod http2;
+pub mod http2;
+pub mod multiplexed;
+pub mod stream;
 //pub mod http3;
 pub mod common;
 pub mod context_ext;
