@@ -190,6 +190,17 @@ pub trait HttpMessage {
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v)
     }
+    /// All values of a header that may be repeated, joined in wire order with ", "
+    /// (RFC 9110 section 5.3). `None` when the header is absent.
+    fn combined_header(&self, name: &str) -> Option<String> {
+        let values: Vec<&str> = self
+            .get_headers()
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+            .collect();
+        (!values.is_empty()).then(|| values.join(", "))
+    }
     fn remove_header(&mut self, name: &str) {
         self.get_headers_mut()
             .retain(|(header_name, _)| !header_name.eq_ignore_ascii_case(name));

@@ -252,16 +252,28 @@ fn parse_host_header(request: &HttpRequest) -> Result<TargetAddress> {
     })?;
 
     // Add default port if missing
-    let target_with_port = if host_header.contains(':') {
-        host_header.clone()
-    } else {
-        // Default to port 80 for HTTP requests
-        format!("{}:80", host_header)
-    };
+    let target_with_port = host_with_default_port(host_header, 80);
 
     target_with_port
         .parse()
         .map_err(|e| anyhow!("Failed to parse Host header '{}': {}", host_header, e))
+}
+
+/// Append `default_port` to a Host value that has no port.
+/// Handles bracketed IPv6 literals, whose address contains colons: `[::1]` has no port,
+/// `[::1]:8080` has one.
+pub fn host_with_default_port(host: &str, default_port: u16) -> String {
+    let host = host.trim();
+    let has_port = if host.starts_with('[') {
+        host.contains("]:")
+    } else {
+        host.contains(':')
+    };
+    if has_port {
+        host.to_string()
+    } else {
+        format!("{}:{}", host, default_port)
+    }
 }
 
 /// Encode credentials for Basic authentication
@@ -537,6 +549,27 @@ mod tests {
         assert_eq!(
             extract_target_from_request(&req).unwrap(),
             TargetAddress::SocketAddr("[2001:db8::1]:8080".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn host_header_with_ipv6_literal_gets_default_port() {
+        let req = |host: &str| {
+            let mut r = HttpRequest::new(HttpMethod::Get, "/x".to_string(), HttpVersion::Http1_1);
+            r.add_header("Host".to_string(), host.to_string());
+            r
+        };
+        assert_eq!(
+            extract_target_from_request(&req("[2001:db8::1]")).unwrap(),
+            TargetAddress::SocketAddr("[2001:db8::1]:80".parse().unwrap())
+        );
+        assert_eq!(
+            extract_target_from_request(&req("[2001:db8::1]:8080")).unwrap(),
+            TargetAddress::SocketAddr("[2001:db8::1]:8080".parse().unwrap())
+        );
+        assert_eq!(
+            extract_target_from_request(&req("example.com")).unwrap(),
+            TargetAddress::DomainPort("example.com".to_string(), 80)
         );
     }
 }

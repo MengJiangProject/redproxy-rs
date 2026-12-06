@@ -204,6 +204,11 @@ pub async fn handle_listener_connection(
             send_error_response_and_close(&mut current_stream, 400, "Bad Request").await;
             break;
         }
+        let mut request = request;
+        // Forward one Transfer-Encoding field, the same coding list used for framing
+        if let Some(te) = request.combined_header("Transfer-Encoding") {
+            request.set_header("Transfer-Encoding".to_string(), te);
+        }
 
         // Determine proxy mode
         let proxy_mode = if request.is_connect() {
@@ -460,9 +465,8 @@ fn validate_request_framing(request: &HttpRequest) -> Result<()> {
             bail!("both Transfer-Encoding and Content-Length are present");
         }
         let te = request
-            .get_header("Transfer-Encoding")
-            .map(|v| v.as_str())
-            .unwrap_or("");
+            .combined_header("Transfer-Encoding")
+            .unwrap_or_default();
         let last = te.rsplit(',').next().unwrap_or("").trim();
         if !last.eq_ignore_ascii_case("chunked") {
             bail!("unsupported request Transfer-Encoding '{}'", te);
@@ -562,12 +566,8 @@ fn validate_forward_request(request: &HttpRequest) -> Result<()> {
         })?;
 
         // Validate Host header format - add default port if missing
-        let target_with_port = if host_header.contains(':') {
-            host_header.clone()
-        } else {
-            // Default to port 80 for HTTP requests
-            format!("{}:80", host_header)
-        };
+        let target_with_port =
+            crate::protocols::http::common::host_with_default_port(host_header, 80);
 
         target_with_port
             .parse::<crate::context::TargetAddress>()
@@ -1251,6 +1251,28 @@ mod tests {
             assert!(out.starts_with("HTTP/1.1 400"), "{out}");
             assert!(queued.is_none(), "{}", String::from_utf8_lossy(raw));
         }
+        // Transfer-Encoding split over several fields is read in wire order
+        let (out, queued) = listener_exchange(
+            b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n",
+            None,
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+        assert!(queued.is_none());
+        let (_, queued) = listener_exchange(
+            b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            None,
+        )
+        .await;
+        let req = queued.expect("gzip then chunked is valid");
+        let te: Vec<_> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(te, ["gzip, chunked"], "forwarded as one field");
+
         // Repeated identical Content-Length values are allowed
         let (_, queued) = listener_exchange(
             b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nab",
@@ -1310,5 +1332,12 @@ mod tests {
                 || err.to_string().to_lowercase().contains("limit"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn origin_form_request_with_ipv6_host_is_valid() {
+        let mut req = HttpRequest::new(HttpMethod::Get, "/".to_string(), HttpVersion::Http1_1);
+        req.add_header("Host".to_string(), "[2001:db8::1]".to_string());
+        validate_forward_request(&req).unwrap();
     }
 }

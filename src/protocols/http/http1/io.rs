@@ -90,7 +90,7 @@ async fn forward_http_body(
             debug!("HTTP/1.1: Content-Length is 0, no body to forward");
             Ok(streams)
         }
-    } else if let Some(transfer_encoding) = http_message.get_header("Transfer-Encoding") {
+    } else if let Some(transfer_encoding) = http_message.combined_header("Transfer-Encoding") {
         debug!(
             "HTTP/1.1: Forwarding body with Transfer-Encoding: {}",
             transfer_encoding
@@ -384,7 +384,7 @@ pub fn response_body_framing(
     }
 
     // Transfer-Encoding overrides Content-Length
-    if let Some(te) = response.get_header("Transfer-Encoding") {
+    if let Some(te) = response.combined_header("Transfer-Encoding") {
         let last = te.rsplit(',').next().unwrap_or("").trim();
         return Ok(if last.eq_ignore_ascii_case("chunked") {
             ResponseBodyFraming::Chunked
