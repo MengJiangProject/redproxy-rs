@@ -387,11 +387,16 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
 
         // Handle TLS handshake if configured and extract ALPN protocol
         let (stream, alpn_protocol) = if let Some(tls_config) = &self.tls {
-            match self
-                .socket_ops
-                .tls_handshake_server(stream, tls_config)
-                .await
-            {
+            // A client that never finishes the handshake must not hold the connection forever
+            let handshake = self.socket_ops.tls_handshake_server(stream, tls_config);
+            let result = if request_timeout.is_zero() {
+                handshake.await
+            } else {
+                tokio::time::timeout(request_timeout, handshake)
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("TLS handshake timed out")))
+            };
+            match result {
                 Ok((stream, alpn)) => (stream, alpn),
                 Err(e) => {
                     warn!("{}: TLS handshake failed with {}: {}", self.name, source, e);
