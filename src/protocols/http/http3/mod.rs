@@ -21,6 +21,8 @@ use crate::protocols::http::HttpVersion;
 use crate::protocols::http::multiplexed::{ListenerShared, handle_stream};
 use crate::protocols::http::stream::{RecvError, RecvHalf, SendHalf};
 
+pub mod client;
+
 /// HTTP/3 settings applied to served connections
 #[derive(Debug, Clone, Default)]
 pub struct ServerSettings {
