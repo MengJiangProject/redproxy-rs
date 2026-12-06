@@ -644,7 +644,8 @@ pub fn prepare_server_request(
     // Keep "Upgrade" for WebSocket support - set_connection_headers handles this
 
     if crate::protocols::http::context_ext::HttpContextExt::http_forward_proxy(ctx) {
-        // Next hop is an HTTP proxy: keep the absolute-form URI and send our credentials
+        // Next hop is an HTTP proxy: it needs an absolute-form URI, and our credentials
+        to_absolute_form(request);
         if let Err(e) = crate::protocols::http::common::add_proxy_auth(request, ctx) {
             warn!("HTTP/1.1: Not sending upstream proxy credentials: {}", e);
         }
@@ -658,6 +659,19 @@ pub fn prepare_server_request(
 
     // Set connection management headers based on protocol and context
     set_connection_headers(request, ctx);
+}
+
+/// Rewrite an origin-form request target (`/path` plus `Host`) to absolute-form
+/// (`http://host/path`), which a request to a proxy must use (RFC 9112 section 3.2.2).
+fn to_absolute_form(request: &mut HttpRequest) {
+    if !request.uri.starts_with('/') {
+        return;
+    }
+    if let Some(host) = request.get_header("Host").map(|h| h.trim().to_string())
+        && !host.is_empty()
+    {
+        request.uri = format!("http://{}{}", host, request.uri);
+    }
 }
 
 /// Rewrite an absolute-form request target (`http://host/path`) to origin-form (`/path`).
@@ -1134,6 +1148,10 @@ mod tests {
 
         let req = prepared("http://example.com/x", "example.com", Some("")).await;
         assert!(req.get_header("Proxy-Authorization").is_none());
+
+        // An origin-form request becomes absolute-form for the upstream proxy
+        let req = prepared("/y?z=1", "example.com:8080", Some("")).await;
+        assert_eq!(req.uri, "http://example.com:8080/y?z=1");
     }
 
     /// Send raw bytes to handle_listener_connection and return what it answers.
