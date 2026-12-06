@@ -399,6 +399,7 @@ The `httpx` listener is a unified HTTP listener that supports multiple HTTP prot
     -   `enable` (boolean, optional): Enable UDP support.
         -   *Default value*: `true`.
 -   `loopDetect` (object, optional): Loop detection configuration to prevent proxy loops.
+    -   > Not enforced yet: the settings are accepted but have no effect (#723).
     -   `enable` (boolean, optional): Enable loop detection.
         -   *Default value*: `false`.
     -   `maxHops` (integer, optional): Maximum allowed proxy hops before rejecting request.
@@ -848,6 +849,7 @@ The `httpx` connector is an advanced HTTP proxy connector that supports modern H
     -   This option prevents HTTP proxies (like Squid) from removing WebSocket upgrade headers, ensuring proper WebSocket handshake completion.
     -   Recommended to set to `true` when using upstream HTTP proxies that don't properly handle WebSocket upgrades.
 -   `pool` (object, optional): Connection pool configuration for performance optimization.
+    -   > With `http/1.1`, connections are not reused yet: each forwarded request opens a new connection to the proxy (#722). With `h2` and `h3`, tunnels share connections as described below.
     -   `enable` (boolean, optional): Enable connection pooling.
         -   *Default value*: `true`.
     -   `max_connections` (integer, optional): Maximum connections per target host.
