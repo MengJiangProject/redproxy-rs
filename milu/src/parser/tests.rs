@@ -771,9 +771,15 @@ fn nesting_limit_fits_small_stack() {
     std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(|| {
+            // within the nesting limit; shapes that add more than one tree
+            // level per nesting level (templates) hit MAX_AST_DEPTH instead
             for src in shapes(MAX_DEPTH - 2) {
                 if let Err(e) = parse(&src) {
-                    panic!("{}...: {e}", &src[..20]);
+                    assert!(
+                        e.message().contains("nested too deeply"),
+                        "{}...: {e}",
+                        &src[..20]
+                    );
                 }
             }
             for src in shapes(MAX_DEPTH + 2) {
@@ -786,6 +792,117 @@ fn nesting_limit_fits_small_stack() {
             }
             for src in shapes(100_000) {
                 assert!(parse(&src).is_err());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Left-nested binary chains build one tree level per operator with no
+/// bracket nesting; the tree depth is capped at `MAX_AST_DEPTH`.
+#[test]
+fn long_operator_chains_are_capped() {
+    use crate::parser::MAX_AST_DEPTH;
+    // `1` is depth 1 and each `+1` adds a level
+    let at_limit = format!("1{}", "+1".repeat(MAX_AST_DEPTH - 1));
+    parse(&at_limit).unwrap();
+    let over = format!("1{}", "+1".repeat(MAX_AST_DEPTH));
+    let e = parse(&over).unwrap_err();
+    assert_eq!(e.line(), 1);
+    assert_eq!(e.column(), 2 * MAX_AST_DEPTH, "{e}");
+    assert_eq!(
+        e.message(),
+        format!(
+            "expression nested too deeply (limit {MAX_AST_DEPTH}); for long alternatives use `x _: [...]`"
+        )
+    );
+    let unary_chain = format!("{}x", "! ".repeat(MAX_AST_DEPTH));
+    assert!(parse(&unary_chain).is_err());
+    // the suggested rewrite of a long `||` chain stays flat
+    let items = vec!["\"h\""; 10_000].join(",");
+    parse(&format!("host _: [{items}]")).unwrap();
+}
+
+/// A huge chain fails fast and without overflowing a small stack.
+#[test]
+fn huge_operator_chain_fails_fast() {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            for src in [
+                format!("1{}", " + 1".repeat(100_000)),
+                format!("a{}", " || a".repeat(100_000)),
+                format!("1{}", "*1+1".repeat(50_000)),
+            ] {
+                let start = std::time::Instant::now();
+                assert!(parse(&src).is_err());
+                let took = start.elapsed();
+                assert!(took < std::time::Duration::from_millis(100), "{took:?}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// For every shape that builds deep trees, the deepest tree the parser
+/// accepts can be printed (`Display` and `Debug`), hashed, compared and
+/// dropped on a 2 MiB thread in a debug build. All of these recurse once per
+/// tree level; `Display` is the most expensive.
+#[test]
+fn deepest_accepted_trees_are_safe_to_use() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    type Shape = fn(usize) -> String;
+    let shapes: &[(&str, Shape)] = &[
+        ("chain", |k| format!("1{}", "+1".repeat(k))),
+        ("ors", |k| format!("a{}", "||a".repeat(k))),
+        ("right", |k| {
+            format!("{}1{}", "1+(".repeat(k), ")".repeat(k))
+        }),
+        ("unary", |k| format!("{}1", "-".repeat(k))),
+        ("array", |k| format!("{}1{}", "[".repeat(k), "]".repeat(k))),
+        ("tuple", |k| {
+            format!("{}1{}", "(1,".repeat(k), ")".repeat(k))
+        }),
+        ("call", |k| format!("{}1{}", "f(".repeat(k), ")".repeat(k))),
+        ("index", |k| format!("{}1{}", "a[".repeat(k), "]".repeat(k))),
+        ("access", |k| format!("a{}", ".b".repeat(k))),
+        ("template", |k| {
+            format!("{}1{}", "`${".repeat(k), "}`".repeat(k))
+        }),
+        ("if", |k| format!("{}1", "if 1 then 1 else ".repeat(k))),
+        ("let", |k| format!("{}1", "let a = 1 in ".repeat(k))),
+        ("func", |k| format!("{}1", "f(x) = ".repeat(k))),
+        ("arrays_of_chains", |k| {
+            let inner = format!("1{}", "+1".repeat(k));
+            format!("{}{inner}{}", "[".repeat(100), "]".repeat(100))
+        }),
+    ];
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            for (name, shape) in shapes {
+                // largest k that still parses
+                let (mut lo, mut hi) = (0usize, 4096usize);
+                assert!(parse(&shape(hi)).is_err(), "{name}: {hi} parsed");
+                while hi - lo > 1 {
+                    let mid = (lo + hi) / 2;
+                    if parse(&shape(mid)).is_ok() {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let v = parse(&shape(lo)).unwrap();
+                assert!(!v.to_string().is_empty(), "{name}");
+                assert!(!format!("{v:?}").is_empty(), "{name}");
+                let mut h = DefaultHasher::new();
+                v.hash(&mut h);
+                let _ = h.finish();
+                let w = parse(&shape(lo)).unwrap();
+                assert_eq!(v, w, "{name}");
+                drop((v, w));
             }
         })
         .unwrap()

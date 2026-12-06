@@ -15,7 +15,7 @@ mod test_utils;
 mod tests;
 
 pub use lexer::is_reserved_word;
-pub use pratt::MAX_DEPTH;
+pub use pratt::{MAX_AST_DEPTH, MAX_DEPTH};
 
 /// Parses a Milu expression.
 pub fn parse(input: &str) -> Result<Value, SyntaxError> {

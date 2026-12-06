@@ -24,6 +24,8 @@
 //! (brackets, template `${}`, `if`/`let`/ternary/assignment operands), which
 //! is capped at [`MAX_DEPTH`] because the process aborts on stack overflow.
 //! Unary operators, postfix chains and binary operators are loops.
+//! The depth of the produced tree is capped separately at [`MAX_AST_DEPTH`],
+//! because operator chains build deep trees without any nesting.
 //!
 //! The produced `Value` tree is the same one the previous nom parser built
 //! (checked by a differential test while both existed, BEA-15). Two inputs
@@ -45,6 +47,26 @@ use crate::script::{Call, ParsedFunction, Value};
 /// operands and unary operators.
 pub const MAX_DEPTH: usize = 256;
 
+/// Maximum depth of the produced `Value` tree. Binary operator chains build a
+/// left-nested spine one level per operator without any bracket nesting
+/// (`1+1+...+1`), and dropping, formatting or hashing a `Value` recurses once
+/// per level, so a deep enough tree overflows the stack after parsing
+/// succeeded. `Display` is the most expensive of these: in a debug build it
+/// overflows a 2 MiB thread at about 680 levels (release: ~3200; `Drop`:
+/// ~5000 debug, ~44000 release). The evaluator already rejects anything
+/// deeper than 256 frames, so this limit rejects no program that can run.
+pub const MAX_AST_DEPTH: usize = 320;
+
+/// A parsed value and the depth of its tree (a leaf is 1).
+struct Node {
+    v: Value,
+    d: usize,
+}
+
+fn leaf(v: Value) -> Node {
+    Node { v, d: 1 }
+}
+
 pub fn parse(src: &str) -> Result<Value, SyntaxError> {
     parse_boxed(src).map_err(|e| *e)
 }
@@ -55,7 +77,7 @@ fn parse_boxed(src: &str) -> PResult<Value> {
         depth: 0,
         open: Vec::new(),
     };
-    let value = p.expr()?;
+    let value = p.expr()?.v;
     p.cur.skip_blank()?;
     let mut what = "operator or end of input";
     if p.cur.starts_with(";;") {
@@ -186,6 +208,27 @@ impl<'a> Parser<'a> {
         )
     }
 
+    /// Wraps `v` built from children of depth at most `child_depth`,
+    /// rejecting it (at byte offset `pos`) if the tree gets too deep.
+    fn node(&self, v: Value, child_depth: usize, pos: usize) -> PResult<Node> {
+        let d = child_depth + 1;
+        if d > MAX_AST_DEPTH {
+            return Err(self.tree_too_deep(pos));
+        }
+        Ok(Node { v, d })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tree_too_deep(&self, pos: usize) -> PErr {
+        self.cur.error_at(
+            pos,
+            format!(
+                "expression nested too deeply (limit {MAX_AST_DEPTH}); for long alternatives use `x _: [...]`"
+            ),
+        )
+    }
+
     #[cold]
     #[inline(never)]
     fn too_deep(&self) -> PErr {
@@ -236,7 +279,7 @@ impl<'a> Parser<'a> {
     // error formatting and rarely taken branches in separate functions:
     // unoptimized builds give every local and temporary its own stack slot.
 
-    fn expr(&mut self) -> PResult<Value> {
+    fn expr(&mut self) -> PResult<Node> {
         if self.depth + 1 >= MAX_DEPTH {
             return Err(self.too_deep());
         }
@@ -246,7 +289,7 @@ impl<'a> Parser<'a> {
         r
     }
 
-    fn expr_inner(&mut self) -> PResult<Value> {
+    fn expr_inner(&mut self) -> PResult<Node> {
         self.cur.skip_blank()?;
         match self.cur.peek_word() {
             "if" => return self.if_expr(),
@@ -265,33 +308,40 @@ impl<'a> Parser<'a> {
     }
 
     /// `if c then a else b`
-    fn if_expr(&mut self) -> PResult<Value> {
+    fn if_expr(&mut self) -> PResult<Node> {
+        let start = self.cur.pos;
         self.cur.pos += 2;
         let cond = self.expr()?;
         self.expect_keyword("then")?;
         let yes = self.expr()?;
         self.expect_keyword("else")?;
         let no = self.expr()?;
-        Ok(If::make_call(cond, yes, no).into())
+        let d = cond.d.max(yes.d).max(no.d);
+        self.node(If::make_call(cond.v, yes.v, no.v).into(), d, start)
     }
 
     /// `c ? a : b`, cursor on `?`.
-    fn ternary(&mut self, cond: Value) -> PResult<Value> {
+    fn ternary(&mut self, cond: Node) -> PResult<Node> {
+        let start = self.cur.pos;
         self.cur.pos += 1;
         let yes = self.expr()?;
         self.expect_byte(b':', "':'")?;
         let no = self.expr()?;
-        Ok(If::make_call(cond, yes, no).into())
+        let d = cond.d.max(yes.d).max(no.d);
+        self.node(If::make_call(cond.v, yes.v, no.v).into(), d, start)
     }
 
     /// `let (assign (";" assign)*)? ";"? in expr`
-    fn let_expr(&mut self) -> PResult<Value> {
+    fn let_expr(&mut self) -> PResult<Node> {
+        let start = self.cur.pos;
         self.cur.pos += 3;
         let mut vars = Vec::new();
+        let mut vars_d = 0;
         loop {
             match self.try_assign()? {
                 Some(v) => {
-                    vars.push(v);
+                    vars_d = vars_d.max(v.d);
+                    vars.push(v.v);
                     self.cur.skip_blank()?;
                     if !self.cur.eat(b';') {
                         break;
@@ -317,13 +367,16 @@ impl<'a> Parser<'a> {
         }
         self.cur.pos += 2;
         let body = self.expr()?;
-        Ok(Scope::make_call(vars.into(), body).into())
+        // Scope(Array(vars), body)
+        let vars = self.node(vars.into(), vars_d, start)?;
+        let d = vars.d.max(body.d);
+        self.node(Scope::make_call(vars.v, body.v).into(), d, start)
     }
 
     /// `name(args) = body` or `name = value`, decided by lookahead over the
     /// name, the identifier-only argument list and the `=`. Returns `None`
     /// with the cursor unchanged if the input is not an assignment.
-    fn try_assign(&mut self) -> PResult<Option<Value>> {
+    fn try_assign(&mut self) -> PResult<Option<Node>> {
         self.cur.skip_blank()?;
         let start = self.cur.pos;
         let name = self.cur.peek_word();
@@ -332,30 +385,33 @@ impl<'a> Parser<'a> {
         }
         self.cur.pos += name.len();
         if let Some(arg_idents) = self.lookahead_func_def() {
-            return self.func_def(name, arg_idents).map(Some);
+            return self.func_def(name, arg_idents, start).map(Some);
         }
         self.cur.pos = start + name.len();
         if self.lookahead_assign_eq() {
-            return self.binding(name).map(Some);
+            return self.binding(name, start).map(Some);
         }
         self.cur.pos = start;
         Ok(None)
     }
 
-    fn func_def(&mut self, name: &str, arg_idents: Vec<Value>) -> PResult<Value> {
+    fn func_def(&mut self, name: &str, arg_idents: Vec<Value>, start: usize) -> PResult<Node> {
         let name_ident = Value::Identifier(name.to_string());
         let body = self.expr()?;
-        Ok(Value::ParsedFunction(Arc::new(ParsedFunction {
+        let d = body.d;
+        let v = Value::ParsedFunction(Arc::new(ParsedFunction {
             name_ident,
             arg_idents,
-            body,
-        })))
+            body: body.v,
+        }));
+        self.node(v, d, start)
     }
 
-    fn binding(&mut self, name: &str) -> PResult<Value> {
+    fn binding(&mut self, name: &str, start: usize) -> PResult<Node> {
         let name_ident = Value::Identifier(name.to_string());
         let value = self.expr()?;
-        Ok(Value::Tuple(Arc::new(vec![name_ident, value])))
+        let d = value.d;
+        self.node(Value::Tuple(Arc::new(vec![name_ident, value.v])), d, start)
     }
 
     /// `"(" (IDENT ("," IDENT)*)? ")" "="`; leaves the cursor after `=` on
@@ -405,18 +461,44 @@ impl<'a> Parser<'a> {
     // ---- operators --------------------------------------------------------
 
     /// Binary operators by operator-precedence with explicit stacks, so long
-    /// chains do not recurse.
-    fn binary(&mut self) -> PResult<Value> {
+    /// chains do not recurse. Operators are combined as soon as precedence
+    /// allows, so a too-long chain is rejected at the operator that would
+    /// exceed [`MAX_AST_DEPTH`].
+    fn binary(&mut self) -> PResult<Node> {
         let mut operands = vec![self.unary()?];
-        let mut ops: Vec<BinOp> = Vec::new();
+        let mut ops: Vec<(BinOp, usize)> = Vec::new();
         while let Some((op, len)) = self.peek_binop()? {
+            let pos = self.cur.pos;
             self.cur.pos += len;
-            reduce_while(&mut operands, &mut ops, op.prec());
-            ops.push(op);
+            self.reduce_while(&mut operands, &mut ops, op.prec())?;
+            ops.push((op, pos));
             operands.push(self.unary()?);
         }
-        reduce_while(&mut operands, &mut ops, 0);
-        Ok(operands.pop().unwrap_or(Value::Boolean(false)))
+        self.reduce_while(&mut operands, &mut ops, 0)?;
+        Ok(operands.pop().unwrap_or(leaf(Value::Boolean(false))))
+    }
+
+    /// Combines the top operators while their precedence is at least `prec`
+    /// (all operators are left-associative).
+    fn reduce_while(
+        &self,
+        operands: &mut Vec<Node>,
+        ops: &mut Vec<(BinOp, usize)>,
+        prec: u8,
+    ) -> PResult<()> {
+        while let Some(&(op, pos)) = ops.last() {
+            if op.prec() < prec {
+                break;
+            }
+            ops.pop();
+            // `binary` pushes one operand per operator plus the first one
+            let (Some(b), Some(a)) = (operands.pop(), operands.pop()) else {
+                break;
+            };
+            let d = a.d.max(b.d);
+            operands.push(self.node(op.make(a.v, b.v), d, pos)?);
+        }
+        Ok(())
     }
 
     fn peek_binop(&mut self) -> PResult<Option<(BinOp, usize)>> {
@@ -468,19 +550,19 @@ impl<'a> Parser<'a> {
 
     /// Prefix operators are collected in a loop and applied innermost-first;
     /// each counts as one nesting level.
-    fn unary(&mut self) -> PResult<Value> {
+    fn unary(&mut self) -> PResult<Node> {
         let ops = self.prefix_ops()?;
         self.depth += ops.len();
         let r = self.postfix();
         self.depth -= ops.len();
-        let mut v = r?;
-        for op in ops.into_iter().rev() {
-            v = op.make(v);
+        let mut n = r?;
+        for (op, pos) in ops.into_iter().rev() {
+            n = self.node(op.make(n.v), n.d, pos)?;
         }
-        Ok(v)
+        Ok(n)
     }
 
-    fn prefix_ops(&mut self) -> PResult<Vec<UnOp>> {
+    fn prefix_ops(&mut self) -> PResult<Vec<(UnOp, usize)>> {
         let mut ops = Vec::new();
         loop {
             self.cur.skip_blank()?;
@@ -493,12 +575,12 @@ impl<'a> Parser<'a> {
             if self.depth + ops.len() + 1 >= MAX_DEPTH {
                 return Err(self.too_deep());
             }
-            ops.push(op);
+            ops.push((op, self.cur.pos));
             self.cur.pos += 1;
         }
     }
 
-    fn postfix(&mut self) -> PResult<Value> {
+    fn postfix(&mut self) -> PResult<Node> {
         let mut v = self.primary()?;
         loop {
             self.cur.skip_blank()?;
@@ -512,29 +594,37 @@ impl<'a> Parser<'a> {
     }
 
     /// `v[expr]`, cursor on `[`.
-    fn index_suffix(&mut self, v: Value) -> PResult<Value> {
+    fn index_suffix(&mut self, v: Node) -> PResult<Node> {
+        let start = self.cur.pos;
         self.open("[");
         let idx = self.expr()?;
         self.expect_byte(b']', "']'")?;
         self.close();
-        Ok(Index::make_call(v, idx).into())
+        let d = v.d.max(idx.d);
+        self.node(Index::make_call(v.v, idx.v).into(), d, start)
     }
 
     /// `v.name` or `v.-1`, cursor on `.`.
-    fn access_suffix(&mut self, v: Value) -> PResult<Value> {
+    fn access_suffix(&mut self, v: Node) -> PResult<Node> {
+        let start = self.cur.pos;
         self.cur.pos += 1;
         let key = self.access_key()?;
-        Ok(Access::make_call(v, key).into())
+        let d = v.d;
+        self.node(Access::make_call(v.v, key).into(), d, start)
     }
 
     /// `v(args)`, cursor on `(`. No trailing comma.
-    fn call_suffix(&mut self, v: Value) -> PResult<Value> {
+    fn call_suffix(&mut self, v: Node) -> PResult<Node> {
+        let start = self.cur.pos;
         self.open("(");
-        let mut args = vec![v];
+        let mut d = v.d;
+        let mut args = vec![v.v];
         self.cur.skip_blank()?;
         if !self.cur.eat(b')') {
             loop {
-                args.push(self.expr()?);
+                let arg = self.expr()?;
+                d = d.max(arg.d);
+                args.push(arg.v);
                 self.cur.skip_blank()?;
                 if self.cur.eat(b')') {
                     break;
@@ -545,7 +635,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.close();
-        Ok(Call::new(args).into())
+        self.node(Call::new(args).into(), d, start)
     }
 
     /// After `.`: any identifier-shaped word (reserved words included, e.g.
@@ -572,13 +662,13 @@ impl<'a> Parser<'a> {
 
     // ---- primary ----------------------------------------------------------
 
-    fn primary(&mut self) -> PResult<Value> {
+    fn primary(&mut self) -> PResult<Node> {
         self.cur.skip_blank()?;
         match self.cur.byte(0) {
             Some(b'(') => self.paren(),
             Some(b'[') => self.array(),
             Some(b'`') => self.template(),
-            _ => self.atom(),
+            _ => self.atom().map(leaf),
         }
     }
 
@@ -603,12 +693,12 @@ impl<'a> Parser<'a> {
     }
 
     /// `()` and `(a, ...)` are tuples, `(a)` is grouping.
-    fn paren(&mut self) -> PResult<Value> {
+    fn paren(&mut self) -> PResult<Node> {
         self.open("(");
         self.cur.skip_blank()?;
         if self.cur.eat(b')') {
             self.close();
-            return Ok(Value::Tuple(Arc::new(Vec::new())));
+            return Ok(leaf(Value::Tuple(Arc::new(Vec::new()))));
         }
         let first = self.expr()?;
         self.cur.skip_blank()?;
@@ -623,14 +713,18 @@ impl<'a> Parser<'a> {
     }
 
     /// Tuple elements after `(first,`.
-    fn tuple_rest(&mut self, first: Value) -> PResult<Value> {
-        let mut items = vec![first];
+    fn tuple_rest(&mut self, first: Node) -> PResult<Node> {
+        let start = self.cur.pos;
+        let mut d = first.d;
+        let mut items = vec![first.v];
         loop {
             self.cur.skip_blank()?;
             if self.cur.eat(b')') {
                 break;
             }
-            items.push(self.expr()?);
+            let item = self.expr()?;
+            d = d.max(item.d);
+            items.push(item.v);
             self.cur.skip_blank()?;
             if self.cur.eat(b')') {
                 break;
@@ -640,19 +734,23 @@ impl<'a> Parser<'a> {
             }
         }
         self.close();
-        Ok(Value::Tuple(Arc::new(items)))
+        self.node(Value::Tuple(Arc::new(items)), d, start)
     }
 
     /// `[a, b]` with an optional trailing comma; `[]` and `[,]` are empty.
-    fn array(&mut self) -> PResult<Value> {
+    fn array(&mut self) -> PResult<Node> {
+        let start = self.cur.pos;
         self.open("[");
         let mut items = Vec::new();
+        let mut d = 0;
         self.cur.skip_blank()?;
         if self.cur.eat(b',') {
             self.expect_byte(b']', "']'")?;
         } else if !self.cur.eat(b']') {
             loop {
-                items.push(self.expr()?);
+                let item = self.expr()?;
+                d = d.max(item.d);
+                items.push(item.v);
                 self.cur.skip_blank()?;
                 if self.cur.eat(b']') {
                     break;
@@ -667,7 +765,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.close();
-        Ok(items.into())
+        self.node(items.into(), d, start)
     }
 
     /// Decimal digits with `_` separators between digit groups.
@@ -761,10 +859,11 @@ impl<'a> Parser<'a> {
 
     /// `` `text ${expr} text` ``. Each literal run, escape, lone `$` and
     /// `${}` becomes its own element of the `StringConcat` array, as before.
-    fn template(&mut self) -> PResult<Value> {
+    fn template(&mut self) -> PResult<Node> {
         let start = self.cur.pos;
         self.cur.pos += 1;
         let mut parts: Vec<Value> = Vec::new();
+        let mut d = 1;
         loop {
             let Some(b) = self.cur.byte(0) else {
                 return Err(self.cur.error_at(start, "unterminated template literal"));
@@ -772,7 +871,9 @@ impl<'a> Parser<'a> {
             match b {
                 b'`' => {
                     self.cur.pos += 1;
-                    return Ok(StringConcat::make_call(parts.into()).into());
+                    // StringConcat(Array(parts))
+                    let array = self.node(parts.into(), d, start)?;
+                    return self.node(StringConcat::make_call(array.v).into(), array.d, start);
                 }
                 b'\\' => {
                     let esc = self.cur.pos;
@@ -788,7 +889,11 @@ impl<'a> Parser<'a> {
                         },
                     }
                 }
-                b'$' if self.cur.byte(1) == Some(b'{') => parts.push(self.interpolation()?),
+                b'$' if self.cur.byte(1) == Some(b'{') => {
+                    let part = self.interpolation()?;
+                    d = d.max(part.d);
+                    parts.push(part.v);
+                }
                 b'$' => {
                     self.cur.pos += 1;
                     parts.push(Value::String("$".into()));
@@ -807,7 +912,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `${expr}` inside a template, cursor on `$`.
-    fn interpolation(&mut self) -> PResult<Value> {
+    fn interpolation(&mut self) -> PResult<Node> {
         self.open("${");
         let v = self.expr()?;
         self.expect_byte(b'}', "'}'")?;
@@ -877,21 +982,5 @@ impl<'a> Parser<'a> {
                 self.cur
                     .error_at(esc, format!("invalid unicode code point '{hex}'"))
             })
-    }
-}
-
-/// Combines the top operators while their precedence is at least `prec`
-/// (all operators are left-associative).
-fn reduce_while(operands: &mut Vec<Value>, ops: &mut Vec<BinOp>, prec: u8) {
-    while let Some(&op) = ops.last() {
-        if op.prec() < prec {
-            return;
-        }
-        ops.pop();
-        // `binary` pushes one operand per operator plus the first one
-        let (Some(b), Some(a)) = (operands.pop(), operands.pop()) else {
-            return;
-        };
-        operands.push(op.make(a, b));
     }
 }

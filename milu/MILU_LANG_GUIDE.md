@@ -244,7 +244,7 @@ Milu provides conditional evaluation through `if-then-else` expressions.
     SyntaxError at 1:1: unterminated template literal
     SyntaxError at 1:2: unclosed '(': expected ',' or ')', found end of input
     ```
--   Parsing takes time linear in the input size. Nesting (brackets, template `${}`, `if`/`let`/`?:` operands, assignments and unary operators) is limited to 256 levels (`parser::MAX_DEPTH`); deeper input is the error `expression nested too deeply (limit 256)`.
+-   Parsing takes time linear in the input size. Nesting (brackets, template `${}`, `if`/`let`/`?:` operands, assignments and unary operators) is limited to 256 levels (`parser::MAX_DEPTH`); deeper input is the error `expression nested too deeply (limit 256)`. The produced expression tree is also limited to 320 levels (`parser::MAX_AST_DEPTH`): every binary or unary operator in a chain adds a level even without brackets, so a chain like `a || b || ...` with more than ~320 operators is rejected with ``expression nested too deeply (limit 320); for long alternatives use `x _: [...]` ``. Such chains could not be evaluated anyway (evaluation is limited to 256 nested frames); write `host _: ["a", "b", ...]` instead.
 
 ## Part 2: Standard Library and Operators
 

@@ -534,7 +534,8 @@ fn e2e_syntax_errors() {
 /// Parsing is linear (BEA-15): the previous nom parser was exponential in
 /// `(`/`[` nesting (depth 14 took ~1.5s in debug, ~x6 per level when
 /// unclosed). Depth 200 of every bracket kind, closed or not, must finish
-/// well under 100ms in a debug build.
+/// well under 100ms in a debug build. Long operator chains are rejected
+/// quickly too (tree depth limit, `parser::MAX_AST_DEPTH`).
 #[test]
 fn e2e_parser_nesting_perf_guard() {
     const DEPTH: usize = 200;
@@ -543,7 +544,8 @@ fn e2e_parser_nesting_perf_guard() {
         format!("{}1{}", "[".repeat(DEPTH), "]".repeat(DEPTH)),
         format!("{}1{}", "([".repeat(DEPTH / 2), "])".repeat(DEPTH / 2)),
         format!("{}1{}", "f(".repeat(DEPTH), ")".repeat(DEPTH)),
-        format!("{}1{}", "`${".repeat(DEPTH), "}`".repeat(DEPTH)),
+        // each template adds two tree levels (MAX_AST_DEPTH is 320)
+        format!("{}1{}", "`${".repeat(DEPTH / 2), "}`".repeat(DEPTH / 2)),
     ];
     let unclosed = [
         "(".repeat(DEPTH),
@@ -569,6 +571,8 @@ fn e2e_parser_nesting_perf_guard() {
     for src in &unclosed {
         assert!(timed(src).is_err(), "`{}...` parsed", &src[..10]);
     }
+    let chain = format!("1{}", " + 1".repeat(100_000));
+    assert!(timed(&chain).is_err(), "100k-term chain parsed");
 }
 
 /// BEA-15 regression, found by fuzzing: unclosed `(` made the nom parser
