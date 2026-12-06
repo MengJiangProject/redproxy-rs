@@ -659,14 +659,25 @@ pub type BindTask = tokio::task::JoinHandle<Result<()>>;
 
 /// Work that moves a context's data when it is not a plain byte copy between the client
 /// and server streams (for example an HTTP/2 stream forwarded over a hyper connection).
+///
+/// It runs after `on_connect` returned, so the context is not locked while it waits on
+/// the network. It gets the context and the IO parameters, so it can also finish its own
+/// setup and then hand over to another io loop such as `copy_bidi`.
 /// Set it with [`Context::set_io_task`], which also makes [`run_io_task`] the io loop.
-pub type IoTask = Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+pub type IoTask = Box<
+    dyn FnOnce(
+            ContextRef,
+            IoParams,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        + Send,
+>;
 
 /// IO loop that runs the context's [`IoTask`] until it finishes or the context is cancelled
 pub fn run_io_task(
     ctx: ContextRef,
-    _params: &IoParams,
+    params: &IoParams,
 ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+    let params = params.clone();
     Box::pin(async move {
         let (task, token) = {
             let mut c = ctx.write().await;
@@ -674,10 +685,11 @@ pub fn run_io_task(
             (task, c.cancellation_token.clone())
         };
         let task = task.ok_or_else(|| anyhow::anyhow!("no io task set for this context"))?;
+        let run = task(ctx, params);
         tokio::select! {
             biased;
             _ = token.cancelled() => Err(anyhow::anyhow!("context cancelled")),
-            result = task => result,
+            result = run => result,
         }
     })
 }

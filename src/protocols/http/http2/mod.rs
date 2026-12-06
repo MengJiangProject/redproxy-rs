@@ -341,21 +341,25 @@ impl ContextCallback for ConnectCallback {
         let Some(rx) = self.stream.lock().await.take() else {
             return;
         };
-        let stream = if self.handoff_timeout.is_zero() {
-            rx.await.ok()
-        } else {
-            tokio::time::timeout(self.handoff_timeout, rx)
-                .await
-                .ok()
-                .and_then(Result::ok)
-        };
-        match stream {
-            // copy_bidi takes it from here
-            Some(stream) => {
-                ctx.set_client_stream(stream);
-            }
-            None => debug!("HTTP/2: CONNECT stream was not upgraded"),
-        }
+        let handoff_timeout = self.handoff_timeout;
+        // Wait for the upgraded stream outside on_connect, which runs with the context
+        // locked, then copy it like any tunnel
+        ctx.set_io_task(Box::new(move |ctx, params| {
+            Box::pin(async move {
+                let stream = if handoff_timeout.is_zero() {
+                    rx.await.ok()
+                } else {
+                    tokio::time::timeout(handoff_timeout, rx)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                };
+                let stream =
+                    stream.ok_or_else(|| anyhow!("HTTP/2 CONNECT stream was not upgraded"))?;
+                ctx.write().await.set_client_stream(stream);
+                crate::copy::copy_bidi(ctx, &params).await
+            })
+        }));
     }
 
     async fn on_error(&self, _ctx: &mut Context, error: anyhow::Error) {
@@ -396,7 +400,6 @@ impl ContextCallback for ForwardCallback {
         let client_ip = ctx.props().source.ip();
         let client_stat = ctx.props().client_stat.clone();
         let server_stat = ctx.props().server_stat.clone();
-        let token = ctx.cancellation_token().clone();
         let idle = self.idle_timeout;
         let upload = ByteCounter {
             stat: client_stat.clone(),
@@ -420,60 +423,62 @@ impl ContextCallback for ForwardCallback {
             upload,
         );
 
-        let (mut sender, connection) =
-            match hyper::client::conn::http1::handshake(TokioIo::new(server)).await {
-                Ok(parts) => parts,
-                Err(e) => {
-                    self.fail(StatusCode::BAD_GATEWAY).await;
-                    ctx.set_io_task(Box::pin(async move {
-                        Err(anyhow!("HTTP/1.1 handshake: {}", e))
-                    }));
-                    return;
-                }
-            };
-        // Drives the upstream connection until the response body has been forwarded.
-        // Aborted when dropped, so cancelling the context also stops the upstream transfer.
-        let driver = AbortOnDrop(tokio::spawn(connection));
-
-        // The idle clock starts now; uploading the request body or receiving the response
-        // keeps the exchange alive, so long transfers are not cut off while data flows.
-        client_stat.mark_active();
-        server_stat.mark_active();
-        let send = sender.send_request(request);
-        let result = tokio::select! {
-            biased;
-            _ = token.cancelled() => Err(anyhow!("request cancelled")),
-            _ = idle_expired(client_stat.clone(), server_stat.clone(), idle) => {
-                Err(anyhow!("timed out waiting for the response"))
-            }
-            result = send => result.map_err(anyhow::Error::from),
+        let Some(response_tx) = self.response.lock().await.take() else {
+            return;
         };
-        drop(sender);
 
-        match result {
-            Ok(response) => {
-                if let Some(tx) = self.response.lock().await.take() {
-                    let _ = tx.send(Ok(downstream_response(response, download)));
-                }
-                ctx.set_io_task(Box::pin(async move {
-                    tokio::select! {
-                        result = driver => match result {
-                            Ok(Ok(())) => Ok(()),
-                            Ok(Err(e)) => Err(anyhow!("upstream connection: {}", e)),
-                            Err(e) => Err(anyhow!("upstream connection task: {}", e)),
-                        },
-                        _ = idle_expired(client_stat, server_stat, idle) => {
-                            Err(anyhow!("idle timeout while forwarding the response"))
+        // Everything that waits on the network runs in the io task, after on_connect has
+        // returned and released the context lock: otherwise a long upload would keep the
+        // context locked and forced shutdown could not cancel it.
+        ctx.set_io_task(Box::new(move |_ctx, _params| {
+            Box::pin(async move {
+                let (mut sender, connection) =
+                    match hyper::client::conn::http1::handshake(TokioIo::new(server)).await {
+                        Ok(parts) => parts,
+                        Err(e) => {
+                            let _ = response_tx.send(Err(StatusCode::BAD_GATEWAY));
+                            return Err(anyhow!("HTTP/1.1 handshake: {}", e));
                         }
+                    };
+                // Drives the upstream connection until the response body has been
+                // forwarded. Aborted when dropped, so cancelling the context (which drops
+                // this task) also stops the upstream transfer.
+                let driver = AbortOnDrop(tokio::spawn(connection));
+
+                // The idle clock starts now; uploading the request body or receiving the
+                // response keeps the exchange alive, so long transfers are not cut off
+                // while data flows.
+                client_stat.mark_active();
+                server_stat.mark_active();
+                let result = tokio::select! {
+                    _ = idle_expired(client_stat.clone(), server_stat.clone(), idle) => {
+                        Err(anyhow!("timed out waiting for the response"))
                     }
-                }));
-            }
-            Err(e) => {
-                self.fail(failure_status(&e)).await;
-                drop(driver);
-                ctx.set_io_task(Box::pin(async move { Err(e) }));
-            }
-        }
+                    result = sender.send_request(request) => result.map_err(anyhow::Error::from),
+                };
+                drop(sender);
+
+                let response = match result {
+                    Ok(response) => response,
+                    Err(e) => {
+                        let _ = response_tx.send(Err(failure_status(&e)));
+                        return Err(e);
+                    }
+                };
+                let _ = response_tx.send(Ok(downstream_response(response, download)));
+
+                tokio::select! {
+                    result = driver => match result {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(e)) => Err(anyhow!("upstream connection: {}", e)),
+                        Err(e) => Err(anyhow!("upstream connection task: {}", e)),
+                    },
+                    _ = idle_expired(client_stat, server_stat, idle) => {
+                        Err(anyhow!("idle timeout while forwarding the response"))
+                    }
+                }
+            })
+        }));
     }
 
     async fn on_error(&self, _ctx: &mut Context, error: anyhow::Error) {

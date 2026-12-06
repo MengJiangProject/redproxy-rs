@@ -507,3 +507,55 @@ async fn h2c_forwarded_bodies_update_the_byte_counters() {
         metrics.server_bytes.with_label_values(&["direct"]).get() - server_before >= response_len
     );
 }
+
+/// While a request is uploading, its context must not stay locked: the live-contexts API
+/// (and forced shutdown) need to read it.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn h2c_context_is_not_locked_while_a_request_uploads() {
+    let origin = start_origin().await;
+    let api_port = free_port().await;
+    let proxy = start_proxy_cfg(
+        &format!("metrics:\n  bind: \"127.0.0.1:{api_port}\"\n  apiPrefix: /api\n"),
+        30,
+    )
+    .await;
+    let mut client = h2_client(proxy.addr).await;
+
+    let frames = futures::stream::unfold(0, |i| async move {
+        if i == 6 {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Some((
+            Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"chunk"))),
+            i + 1,
+        ))
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{origin}/slow"))
+        .body(StreamBody::new(frames).boxed())
+        .unwrap();
+    let upload = tokio::spawn(async move { client.send_request(req).await.map(|r| r.status()) });
+
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let live = async {
+        let mut api = TcpStream::connect(("127.0.0.1", api_port)).await.unwrap();
+        api.write_all(b"GET /api/live HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        api.read_to_string(&mut out).await.unwrap();
+        out
+    };
+    let out = tokio::time::timeout(Duration::from_secs(1), live)
+        .await
+        .expect("live contexts API blocked: the uploading context is locked");
+    assert!(
+        out.contains("/slow") || out.contains(&origin.to_string()),
+        "{out}"
+    );
+
+    assert_eq!(upload.await.unwrap().unwrap(), StatusCode::OK);
+}
