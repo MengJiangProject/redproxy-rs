@@ -919,11 +919,9 @@ Each rule object in the list consists of a `filter` (optional) and a `target`.
             -   `=~` (regex match, e.g., `request.source =~ "127.0.0.1"`)
             -   `||` (logical OR)
             -   `and` (logical AND) - Note: example uses `and`, typical YAML/ scripting might also support `&&`.
-        -   **Available Functions (based on example comments)**:
-            -   `cidr_match(request.target.host, "127.0.0.0/8")`: Matches if the host IP falls within the given CIDR range.
-            -   `split(str, delimiter) -> [str]`: Splits a string into a list of strings.
-            -   `to_string(any) -> str`: Converts a value to a string.
-            -   `to_integer(str) -> int`: Converts a string to an integer.
+        -   **Available Functions**:
+            -   `cidr_match(request.target.host, "127.0.0.0/8")`: Matches if the host IP falls within the given CIDR range (provided by redproxy).
+            -   The Milu builtins (`split`, `to_string`, `to_integer`, `map`, ...): see section 2.9 of [MILU_LANG_GUIDE.md](milu/MILU_LANG_GUIDE.md), generated from the builtin table.
     -   *Note*: The exact syntax and available properties/functions should be verified from the proxy's core logic or more detailed developer documentation if available.
 -   `target` (string): Specifies the action to take if the filter matches.
     -   This is usually the `name` of a connector defined in the `connectors` section. The request will be forwarded using that connector.

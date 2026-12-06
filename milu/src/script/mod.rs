@@ -38,5 +38,12 @@ pub fn builtin_names() -> impl Iterator<Item = &'static str> {
     builtins::Builtin::names()
 }
 
+/// The reference of the builtin functions as markdown, rendered from the
+/// builtin table. It is the generated part of section 2.9 of
+/// `MILU_LANG_GUIDE.md`, which a test keeps in sync.
+pub fn builtin_reference_markdown() -> String {
+    builtins::reference_markdown()
+}
+
 #[cfg(test)]
 mod tests;
