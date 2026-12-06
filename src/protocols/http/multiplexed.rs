@@ -308,7 +308,7 @@ impl Exchange {
             };
         // Drives the upstream connection. Aborted when dropped, so cancelling the context
         // (which drops this task) also stops the upstream transfer.
-        let _driver = AbortOnDrop(tokio::spawn(connection));
+        let driver = AbortOnDrop(tokio::spawn(connection));
 
         // The idle clock starts now; uploading the body or receiving the response keeps
         // the exchange alive, so long transfers are not cut off while data flows.
@@ -351,7 +351,7 @@ impl Exchange {
         let empty = http_body::Body::is_end_stream(&body);
         send.send_response(head, empty).await?;
         if empty {
-            return Ok(());
+            return finish_upload(driver, client_stat, server_stat, idle).await;
         }
 
         loop {
@@ -389,7 +389,8 @@ impl Exchange {
                     }
                     Err(frame) => {
                         if let Ok(trailers) = frame.into_trailers() {
-                            return send.finish(Some(trailers)).await;
+                            send.finish(Some(trailers)).await?;
+                            return finish_upload(driver, client_stat, server_stat, idle).await;
                         }
                     }
                 },
@@ -397,10 +398,37 @@ impl Exchange {
                     send.reset();
                     return Err(anyhow!("upstream response body: {}", e));
                 }
-                None => return send.finish(None).await,
+                None => {
+                    send.finish(None).await?;
+                    return finish_upload(driver, client_stat, server_stat, idle).await;
+                }
             }
         }
     }
+}
+
+/// After the response is complete, keep driving the upstream connection until it is done,
+/// which includes the rest of the request body: a server may answer before it has read
+/// the whole upload. Bounded by the idle timeout (and by cancellation, which drops this).
+async fn finish_upload(
+    driver: AbortOnDrop<std::result::Result<(), hyper::Error>>,
+    client_stat: Arc<ContextStatistics>,
+    server_stat: Arc<ContextStatistics>,
+    idle: Duration,
+) -> Result<()> {
+    tokio::select! {
+        result = driver => {
+            // The client already has the complete response; a failure now only affects
+            // the rest of the upload
+            if let Ok(Err(e)) = result {
+                debug!("upstream connection after the response: {}", e);
+            }
+        }
+        _ = idle_expired(client_stat, server_stat, idle) => {
+            debug!("upstream connection idle after the response; closing it");
+        }
+    }
+    Ok(())
 }
 
 /// Aborts the task when dropped, tying its lifetime to the owner

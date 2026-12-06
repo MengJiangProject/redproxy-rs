@@ -914,3 +914,76 @@ async fn h2c_upload_trailers_reach_the_origin_even_with_a_content_length() {
     let text = String::from_utf8_lossy(&text);
     assert!(text.contains("body-bytes=5 trailer-x-digest=abc"), "{text}");
 }
+
+/// Origin that answers right away, then keeps reading the request body and reports
+/// how many body bytes it got
+async fn start_early_answer_origin() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    seen.extend_from_slice(&chunk[..n]);
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+                // The body is chunked; count the payload bytes up to the last chunk
+                let mut rest =
+                    seen.split_off(seen.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4);
+                while !rest.ends_with(b"0\r\n\r\n") {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    rest.extend_from_slice(&chunk[..n]);
+                }
+                let text = String::from_utf8_lossy(&rest);
+                let payload = text.matches('u').count();
+                let _ = tx.send(payload);
+            });
+        }
+    });
+    (addr, rx)
+}
+
+#[tokio::test]
+async fn h2c_upload_continues_after_an_early_complete_response() {
+    let (origin, mut received) = start_early_answer_origin().await;
+    let proxy = start_proxy().await;
+    let stream = TcpStream::connect(proxy.addr).await.unwrap();
+    let (mut client, connection) = h2::client::handshake(stream).await.unwrap();
+    tokio::spawn(connection);
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{origin}/early"))
+        .body(())
+        .unwrap();
+    let (response, mut send) = client.send_request(req, false).unwrap();
+    send.send_data(Bytes::from_static(b"uuu"), false).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    // The response is complete; the upload goes on
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    send.send_data(Bytes::from_static(b"uuuu"), true).unwrap();
+
+    let got = tokio::time::timeout(Duration::from_secs(3), received.recv())
+        .await
+        .expect("origin did not finish reading the upload")
+        .unwrap();
+    assert_eq!(got, 7, "the upload was cut off after the response");
+}
