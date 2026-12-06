@@ -656,3 +656,69 @@ async fn h2c_relays_100_continue_from_the_origin() {
         "{text}"
     );
 }
+
+/// Origin that answers every request with a 1 MiB body
+async fn start_big_origin() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service =
+                    hyper::service::service_fn(|_req: Request<hyper::body::Incoming>| async {
+                        Ok::<_, Infallible>(hyper::Response::new(Full::new(Bytes::from(
+                            vec![b'z'; 1 << 20],
+                        ))))
+                    });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn h2c_client_that_stops_reading_is_cut_off_by_the_idle_timeout() {
+    let origin = start_big_origin().await;
+    let proxy = start_proxy_cfg("", 1).await;
+
+    let stream = TcpStream::connect(proxy.addr).await.unwrap();
+    // A small window, so the proxy soon waits for the client to read
+    let (mut client, connection) = h2::client::Builder::new()
+        .initial_window_size(16 * 1024)
+        .handshake::<_, Bytes>(stream)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let req = Request::builder()
+        .uri(format!("http://{origin}/big"))
+        .body(())
+        .unwrap();
+    let (response, _) = client.send_request(req, true).unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Stop reading for longer than the idle timeout, then try to read everything
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut body = response.into_body();
+    let mut received = 0;
+    let mut failed = false;
+    while let Some(chunk) = body.data().await {
+        match chunk {
+            Ok(chunk) => {
+                received += chunk.len();
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        failed && received < 1 << 20,
+        "stream was not reset (received {received} bytes)"
+    );
+}

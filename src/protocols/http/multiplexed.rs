@@ -351,9 +351,22 @@ impl Exchange {
                 Some(Ok(frame)) => match frame.into_data() {
                     Ok(data) => {
                         self.download.record(data.len());
-                        if let Err(e) = send.send_data(data).await {
-                            send.reset();
-                            return Err(e);
+                        // A client that stops reading leaves this waiting for flow
+                        // control; the idle timeout bounds that wait too
+                        let sent = tokio::select! {
+                            result = send.send_data(data) => Some(result),
+                            _ = idle_expired(client_stat.clone(), server_stat.clone(), idle) => None,
+                        };
+                        match sent {
+                            Some(Ok(())) => {}
+                            Some(Err(e)) => {
+                                send.reset();
+                                return Err(e);
+                            }
+                            None => {
+                                send.reset();
+                                return Err(anyhow!("idle timeout: the client stopped reading"));
+                            }
                         }
                     }
                     Err(frame) => {
