@@ -137,8 +137,30 @@ pub async fn handle_listener_connection(
     auth: Option<crate::common::auth::AuthData>,
     request_timeout: std::time::Duration,
 ) -> Result<()> {
-    // Convert raw stream to IOBufStream immediately and use throughout
-    let mut current_stream = crate::context::make_buffered_stream(stream);
+    handle_listener_buffered(
+        crate::context::make_buffered_stream(stream),
+        contexts,
+        queue,
+        listener_name,
+        source,
+        auth,
+        request_timeout,
+    )
+    .await
+}
+
+/// Same as [`handle_listener_connection`] for a stream that is already buffered,
+/// for example one whose first bytes were read to detect the protocol.
+pub async fn handle_listener_buffered(
+    stream: IOBufStream,
+    contexts: std::sync::Arc<ContextManager>,
+    queue: tokio::sync::mpsc::Sender<ContextRef>,
+    listener_name: String,
+    source: std::net::SocketAddr,
+    auth: Option<crate::common::auth::AuthData>,
+    request_timeout: std::time::Duration,
+) -> Result<()> {
+    let mut current_stream = stream;
 
     // HTTP/1.1 keep-alive loop: handle multiple requests on same connection
     loop {

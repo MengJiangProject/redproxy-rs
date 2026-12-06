@@ -284,7 +284,7 @@ fn encode_basic_auth(username: &str, password: &str) -> String {
 }
 
 /// Get proxy identifier for Via header (cached per process)
-fn get_proxy_identifier() -> &'static str {
+pub(crate) fn get_proxy_identifier() -> &'static str {
     use std::sync::OnceLock;
     static PROXY_ID: OnceLock<String> = OnceLock::new();
 

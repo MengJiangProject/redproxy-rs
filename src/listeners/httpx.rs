@@ -16,7 +16,6 @@ use crate::{
     config::Timeouts,
     context::{ContextManager, ContextRef, IOStream},
     listeners::Listener,
-    protocols::http::http1::handle_listener_connection,
 };
 use std::ops::{Deref, DerefMut};
 
@@ -176,9 +175,9 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
     }
 
     async fn init(&mut self) -> Result<()> {
-        if self.protocols.http2.enable || self.protocols.http3.enable {
+        if self.protocols.http3.enable {
             bail!(
-                "httpx listener {}: HTTP/2 and HTTP/3 are not implemented yet; only protocols.http1 can be enabled",
+                "httpx listener {}: HTTP/3 is not implemented yet; disable protocols.http3",
                 self.name
             );
         }
@@ -188,7 +187,6 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
             // Extract protocol configuration before mutable borrow
             let http1_enable = self.protocols.http1.enable;
             let http2_enable = self.protocols.http2.enable;
-            let http3_enable = self.protocols.http3.enable;
             let listener_name = self.name.clone();
 
             let tls_config = self.tls.as_mut().unwrap();
@@ -196,11 +194,8 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
             // Configure ALPN protocols at runtime based on enabled protocols
             let mut alpn_protocols = Vec::new();
 
-            // Add protocols in preference order based on enabled protocols
-            if http3_enable {
-                alpn_protocols.push(b"h3".to_vec());
-                alpn_protocols.push(b"h3-29".to_vec());
-            }
+            // Add protocols in preference order. HTTP/3 runs over QUIC, so it is never
+            // offered on this TCP listener.
             if http2_enable {
                 alpn_protocols.push(b"h2".to_vec());
             }
@@ -286,9 +281,9 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
             bail!("HTTP/2 max_concurrent_streams must be greater than 0");
         }
 
-        if self.protocols.http2.enable || self.protocols.http3.enable {
+        if self.protocols.http3.enable {
             bail!(
-                "httpx listener {}: HTTP/2 and HTTP/3 are not implemented yet; only protocols.http1 can be enabled",
+                "httpx listener {}: HTTP/3 is not implemented yet; disable protocols.http3",
                 self.name
             );
         }
@@ -419,25 +414,68 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
         );
         let protocol_choice = negotiate_http_protocol(alpn_protocol.as_deref());
 
-        // Delegate entire connection lifecycle to the appropriate protocol handler
+        let http1 = self.protocols.http1.enable;
+        let http2 = self.protocols.http2.enable;
+        let h2_settings = crate::protocols::http::http2::ServerSettings {
+            max_concurrent_streams: self.protocols.http2.max_concurrent_streams,
+            initial_window_size: self.protocols.http2.initial_window_size,
+        };
+        let serve_h2 = |stream: crate::context::IOBufStream| {
+            crate::protocols::http::http2::serve_connection(
+                stream,
+                contexts.clone(),
+                queue.clone(),
+                self.name.clone(),
+                source,
+                Some(self.auth.clone()),
+                &h2_settings,
+                request_timeout,
+            )
+        };
+
         match protocol_choice {
+            HttpVersion::Http2 if http2 => {
+                serve_h2(crate::context::make_buffered_stream(stream)).await?;
+            }
+            HttpVersion::Http2 => bail!("client negotiated h2 but HTTP/2 is disabled"),
+            HttpVersion::Http3 => bail!("HTTP/3 is not negotiated over TCP"),
             HttpVersion::Http1_1 | HttpVersion::Http1_0 => {
-                handle_listener_connection(
+                // Over cleartext, an HTTP/2 client with prior knowledge starts with the
+                // preface; over TLS, HTTP/2 is only selected through ALPN.
+                let stream = if http2 && self.tls.is_none() {
+                    let sniff = crate::protocols::http::http2::sniff_preface(stream);
+                    let sniffed = if request_timeout.is_zero() {
+                        sniff.await
+                    } else {
+                        tokio::time::timeout(request_timeout, sniff)
+                            .await
+                            .map_err(|_| {
+                                std::io::Error::new(std::io::ErrorKind::TimedOut, "no request")
+                            })?
+                    };
+                    match sniffed? {
+                        (true, stream) => {
+                            serve_h2(stream).await?;
+                            return Ok(());
+                        }
+                        (false, stream) => stream,
+                    }
+                } else {
+                    crate::context::make_buffered_stream(stream)
+                };
+                if !http1 {
+                    bail!("HTTP/1.1 is disabled on this listener");
+                }
+                crate::protocols::http::http1::handle_listener_buffered(
                     stream,
-                    contexts,
-                    queue,
+                    contexts.clone(),
+                    queue.clone(),
                     self.name.clone(),
                     source,
                     Some(self.auth.clone()),
                     request_timeout,
                 )
                 .await?;
-            }
-            HttpVersion::Http2 => {
-                bail!("HTTP/2 is not supported yet");
-            }
-            HttpVersion::Http3 => {
-                bail!("HTTP/3 over TCP is not supported");
             }
         }
 
@@ -565,6 +603,17 @@ mod tests {
 
         let result = listener.verify().await;
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn http2_settings_use_documented_camel_case_keys() {
+        let yaml = "name: t\nbind: 127.0.0.1:0\nprotocols:\n  http2:\n    enable: true\n    maxConcurrentStreams: 7\n    initialWindowSize: 65535\nloopDetect:\n  enable: true\n  maxHops: 3\n";
+        let config: HttpxListenerConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(config.protocols.http2.enable);
+        assert_eq!(config.protocols.http2.max_concurrent_streams, Some(7));
+        assert_eq!(config.protocols.http2.initial_window_size, Some(65535));
+        assert!(config.loop_detect.enable);
+        assert_eq!(config.loop_detect.max_hops, 3);
     }
 
     #[test(tokio::test)]
