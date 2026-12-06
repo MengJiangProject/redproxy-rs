@@ -102,11 +102,21 @@ impl Function {
         }
     }
 
-    fn ptr(&self) -> usize {
+    /// What makes two function values the same function: the builtin, the
+    /// host function, or for a user function its definition together with
+    /// the scope instance it closes over. So a `let`-bound function is
+    /// equal to itself however often it is looked up, while the same
+    /// definition in two different calls of its enclosing function gives
+    /// two different functions.
+    fn identity(&self) -> (usize, usize, usize) {
         match self {
-            Function::Builtin(b) => *b as usize,
-            Function::Host(h) => Arc::as_ptr(h) as usize,
-            Function::Closure(c) => Arc::as_ptr(c) as usize,
+            Function::Builtin(b) => (0, *b as usize, 0),
+            Function::Host(h) => (1, Arc::as_ptr(h) as usize, 0),
+            Function::Closure(c) => (
+                Arc::as_ptr(&c.code) as usize,
+                c.fn_id,
+                c.env.as_ref().map_or(0, |f| Arc::as_ptr(f) as usize),
+            ),
         }
     }
 }
@@ -231,7 +241,7 @@ impl PartialEq for Value {
                 Seq::ptr_eq(a, b) || a[..] == b[..]
             }
             (Value::Object(a), Value::Object(b)) => ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
-            (Value::Function(a), Value::Function(b)) => a.ptr() == b.ptr(),
+            (Value::Function(a), Value::Function(b)) => a.identity() == b.identity(),
             _ => false,
         }
     }
@@ -251,7 +261,7 @@ impl Hash for Value {
             Value::String(s) => s.hash(state),
             Value::Array(a) | Value::Tuple(a) => a[..].hash(state),
             Value::Object(o) => (Arc::as_ptr(o) as *const () as usize).hash(state),
-            Value::Function(f) => f.ptr().hash(state),
+            Value::Function(f) => f.identity().hash(state),
         }
     }
 }

@@ -1079,3 +1079,24 @@ async fn higher_order_calls_use_steps() {
         Err(e) => assert!(e.to_string().contains("step budget exceeded"), "{e}"),
     }
 }
+
+/// Review comment 3: a local function is equal to itself.
+#[tokio::test]
+async fn local_function_identity() {
+    assert_eq!(
+        ok("let f(x) = x in array_includes([f], f, 0)").await,
+        true.into()
+    );
+    assert_eq!(
+        ok("let f(x) = x in array_index_of([f], f, 0)").await,
+        0.into()
+    );
+    assert_eq!(ok("let f(x) = x in f == f").await, true.into());
+    assert_eq!(ok("let f(x) = x in f _: [f]").await, true.into());
+    assert_eq!(ok("let f(x) = x; g(x) = x in f == g").await, false.into());
+    // the same definition in different scope instances are different closures
+    assert_eq!(
+        ok("let mk(n) = (let f(x) = x + n in f) in mk(1) == mk(2)").await,
+        false.into()
+    );
+}
