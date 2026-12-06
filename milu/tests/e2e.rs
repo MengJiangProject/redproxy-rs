@@ -531,26 +531,129 @@ fn e2e_syntax_errors() {
     );
 }
 
-/// Regression guard for parser backtracking cost. Today the nom parser is
-/// exponential in nesting depth of `(`/`[` (roughly x2 per level; depth 14
-/// takes ~1.5s in debug). Depth 8 is a few ms; the bound is deliberately
-/// generous (debug builds, slow CI) and only catches a big regression.
-/// Replacing the parser (BEA-15) should make this linear.
+/// Parsing is linear (BEA-15): the previous nom parser was exponential in
+/// `(`/`[` nesting (depth 14 took ~1.5s in debug, ~x6 per level when
+/// unclosed). Depth 200 of every bracket kind, closed or not, must finish
+/// well under 100ms in a debug build.
 #[test]
 fn e2e_parser_nesting_perf_guard() {
-    const DEPTH: usize = 8;
-    let parens = format!("{}1{}", "(".repeat(DEPTH), ")".repeat(DEPTH));
-    let arrays = format!("{}1{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
-    let mixed = format!("{}1{}", "([".repeat(DEPTH / 2), "])".repeat(DEPTH / 2));
-    for src in [parens, arrays, mixed] {
+    const DEPTH: usize = 200;
+    let closed = [
+        format!("{}1{}", "(".repeat(DEPTH), ")".repeat(DEPTH)),
+        format!("{}1{}", "[".repeat(DEPTH), "]".repeat(DEPTH)),
+        format!("{}1{}", "([".repeat(DEPTH / 2), "])".repeat(DEPTH / 2)),
+        format!("{}1{}", "f(".repeat(DEPTH), ")".repeat(DEPTH)),
+        format!("{}1{}", "`${".repeat(DEPTH), "}`".repeat(DEPTH)),
+    ];
+    let unclosed = [
+        "(".repeat(DEPTH),
+        "[".repeat(DEPTH),
+        format!("{}x", "([".repeat(DEPTH / 2)),
+        format!("{}if)", "(".repeat(DEPTH)),
+        format!("{}1", "`${".repeat(DEPTH)),
+    ];
+    let timed = |src: &str| {
         let start = Instant::now();
-        parse(&src).unwrap_or_else(|e| panic!("`{src}` failed to parse: {e}"));
+        let r = parse(src);
         let took = start.elapsed();
         assert!(
-            took < Duration::from_secs(1),
-            "parsing `{src}` took {took:?} (nesting depth {DEPTH})"
+            took < Duration::from_millis(100),
+            "parsing `{}...` took {took:?} (nesting depth {DEPTH})",
+            &src[..10]
+        );
+        r
+    };
+    for src in &closed {
+        timed(src).unwrap_or_else(|e| panic!("`{}...` failed to parse: {e}", &src[..10]));
+    }
+    for src in &unclosed {
+        assert!(timed(src).is_err(), "`{}...` parsed", &src[..10]);
+    }
+}
+
+/// BEA-15 regression, found by fuzzing: unclosed `(` made the nom parser
+/// re-try every alternative at every level (depth 7 ~50s, 8 ~2min in debug).
+#[test]
+fn e2e_parser_unbalanced_nesting_is_fast() {
+    for src in ["((((((x)", "((((((if)", "(((((i((((if)f)))"] {
+        let start = Instant::now();
+        assert!(parse(src).is_err());
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_millis(100),
+            "parsing `{src}` took {took:?}"
         );
     }
+}
+
+/// Error messages carry line:column, what was expected and what was found;
+/// unterminated constructs point at their opening position.
+#[test]
+fn e2e_syntax_error_messages() {
+    let cases = [
+        (
+            "(1 + )",
+            "SyntaxError at 1:6: expected expression, found ')'",
+        ),
+        (
+            "1 2",
+            "SyntaxError at 1:3: expected operator or end of input, found '2'",
+        ),
+        (
+            "[1, 2 3]",
+            "SyntaxError at 1:7: expected ',' or ']', found '3'",
+        ),
+        (
+            "if a then b",
+            "SyntaxError at 1:12: expected 'else', found end of input",
+        ),
+        (
+            "x +\n  * 2",
+            "SyntaxError at 2:3: expected expression, found '*'",
+        ),
+        (
+            "1 + (2 * (3",
+            "SyntaxError at 1:10: unclosed '(': expected ',' or ')', found end of input",
+        ),
+        (
+            "f(a, b",
+            "SyntaxError at 1:2: unclosed '(': expected ',' or ')', found end of input",
+        ),
+        ("  \"abc", "SyntaxError at 1:3: unterminated string literal"),
+        (
+            "`a ${x",
+            "SyntaxError at 1:4: unclosed '${': expected '}', found end of input",
+        ),
+        ("`abc", "SyntaxError at 1:1: unterminated template literal"),
+        ("1 /* x", "SyntaxError at 1:3: unterminated comment"),
+        (
+            "\"\\q\"",
+            "SyntaxError at 1:2: invalid escape sequence '\\q'",
+        ),
+        (
+            "let x in y",
+            "SyntaxError at 1:5: expected assignment or 'in', found 'x'",
+        ),
+        (
+            "a + then",
+            "SyntaxError at 1:5: expected expression, found keyword 'then'",
+        ),
+        (
+            "99999999999999999999",
+            "SyntaxError at 1:1: integer literal '99999999999999999999' out of range",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (src, want) in cases {
+        match parse(src) {
+            Ok(v) => wrong.push(format!("`{src}` parsed as {v:?}")),
+            Err(e) if e.to_string() != want => {
+                wrong.push(format!("`{src}`: got `{e}`, want `{want}`"))
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Regenerates the fuzz seed corpus (`milu/fuzz/seeds/`) from the e2e
@@ -623,23 +726,4 @@ async fn known_bug_index_into_udf_returned_array() {
 #[ignore = "BEA-22: lazy array literal in UDF body"]
 async fn known_bug_access_into_udf_returned_tuple() {
     assert_value("let pair(x) = (x, [x, x * 2]) in pair(3).1[1]", i(6)).await;
-}
-
-#[test]
-#[ignore = "BEA-15: parser is ~x6 per nesting level on unbalanced input"]
-fn known_bug_parser_unbalanced_nesting_is_exponential() {
-    // Found by fuzzing. Unclosed `(` make the nom parser re-try every
-    // alternative at every level: depth 4 ~0.1s, 5 ~0.5s, 6 ~3s, 7 ~50s,
-    // 8 ~2min in a debug build (also on origin/master). Fuzzer's minimized
-    // input was `(((((i((((if)f))`. Well-formed input is "only" ~x2 per level
-    // (see e2e_parser_nesting_perf_guard).
-    for src in ["((((((x)", "((((((if)"] {
-        let start = Instant::now();
-        assert!(parse(src).is_err());
-        let took = start.elapsed();
-        assert!(
-            took < Duration::from_secs(1),
-            "parsing `{src}` took {took:?}"
-        );
-    }
 }

@@ -124,11 +124,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::*; // For parse_template itself and Span from current module (template.rs)
-    use crate::parser::Span as ParserSpan; // Keep Span alias if needed, or use crate::parser::Span directly
+    use crate::parser::legacy::Span as ParserSpan;
     use crate::parser::parse; // For assert_parse_template_error helper
     use crate::script::Value; // For complex expression test
     use crate::script::stdlib::{Greater, If}; // For complex expression test
-    use crate::{array, id, int, plus, str, strcat}; // Changed to crate:: for macros
     // For creating Spans in tests if needed, or use ParserSpan
 
     // Helper for asserting successful template parsing

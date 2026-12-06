@@ -1,65 +1,74 @@
-use nom_language::error::{VerboseError, convert_error}; // Keep for SyntaxError
-use nom_locate::LocatedSpan;
-// std::fmt is needed for Display/Debug impls of SyntaxError
-// other std items like ParseIntError, Arc are used in rules.rs or implicitly via Value
+//! Milu parser: a hand-written scanner ([`lexer`]) and Pratt parser
+//! ([`pratt`]). Parsing is linear in the input size and nesting is capped at
+//! [`MAX_DEPTH`].
+
 use std::fmt;
 
-// Module declarations
-mod rules;
-mod string; // string and template are used by rules, so they should be sibling modules or public from rules
-mod template;
+use super::script::Value;
+
+mod lexer;
+mod pratt;
 #[macro_use]
-mod test_utils; // Made public, no longer cfg(test)
+mod test_utils;
+
 #[cfg(test)]
-mod tests; // Keep tests module declaration
+mod diff_tests;
+#[cfg(test)]
+mod legacy;
+#[cfg(test)]
+mod tests;
 
-pub use rules::*; // Re-export all rules
-// Removed: pub use test_utils::*;
+pub use lexer::is_reserved_word;
+pub use pratt::MAX_DEPTH;
 
-// Keep items that are not parser rules themselves
-use super::script::Value; // Value is used in parse() return type and SyntaxError context
-
-pub type Span<'s> = LocatedSpan<&'s str>;
-
-// `parse` function remains in mod.rs as it's the main public API
+/// Parses a Milu expression.
 pub fn parse(input: &str) -> Result<Value, SyntaxError> {
-    root::<VerboseError<Span>>(Span::new(input)) // root is now pub from rules
-        .map(|x| x.1)
-        .map_err(|err| SyntaxError::new(err, input))
+    pratt::parse(input)
 }
 
+/// A parse error with its 1-based line and column (in characters).
+///
+/// Displays as `SyntaxError at 1:7: expected expression, found ')'`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SyntaxError {
+    line: usize,
+    column: usize,
     msg: String,
 }
 
 impl SyntaxError {
-    fn new(e: nom::Err<VerboseError<Span>>, input: &str) -> Self {
-        let msg = match e {
-            nom::Err::Error(e) | nom::Err::Failure(e) => convert_error(
-                input,
-                VerboseError {
-                    errors: e
-                        .errors
-                        .into_iter()
-                        .map(|(span, e)| (*span, e))
-                        .collect::<Vec<_>>(),
-                },
-            ),
-            _ => e.to_string(),
-        };
-        SyntaxError { msg }
+    fn new(line: usize, column: usize, msg: String) -> Self {
+        SyntaxError { line, column, msg }
+    }
+
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    pub fn column(&self) -> usize {
+        self.column
+    }
+
+    /// The message without the position prefix.
+    pub fn message(&self) -> &str {
+        &self.msg
     }
 }
 
 impl std::error::Error for SyntaxError {}
+
 impl fmt::Display for SyntaxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SyntaxError: {}", self.msg)
+        write!(
+            f,
+            "SyntaxError at {}:{}: {}",
+            self.line, self.column, self.msg
+        )
     }
 }
 
 impl fmt::Debug for SyntaxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SyntaxError: {}", self.msg)
+        fmt::Display::fmt(self, f)
     }
 }
