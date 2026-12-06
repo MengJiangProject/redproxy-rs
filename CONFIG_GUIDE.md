@@ -818,8 +818,8 @@ The `httpx` connector is an advanced HTTP proxy connector that supports modern H
         -   `type: "h2"`
         -   Every request is sent as a `CONNECT` stream (RFC 9113 section 8.5) on a connection shared with other requests; plain HTTP requests go through the tunnel to the origin, as with HTTP/1.1 and `enable_forward_proxy: false`. `enable_forward_proxy: true` is rejected.
         -   With `tls`, the connector offers ALPN `h2`. Without `tls`, it speaks HTTP/2 with prior knowledge (h2c).
-        -   `max_concurrent_streams` (integer, optional): Maximum tunnels per connection. The server's `SETTINGS_MAX_CONCURRENT_STREAMS` also applies; the lower limit wins.
-        -   `settings` (object, optional): HTTP/2 settings sent to the proxy: `header_table_size`, `max_frame_size`, `initial_window_size`. Server push is always disabled.
+        -   `max_concurrent_streams` (integer, optional, at least 1): Maximum tunnels per connection. The server's `SETTINGS_MAX_CONCURRENT_STREAMS` also applies; the lower limit wins.
+        -   `settings` (object, optional): HTTP/2 settings sent to the proxy: `header_table_size`, `max_frame_size` (16384 to 16777215), `initial_window_size` (at most 2147483647). Values outside these limits are rejected when the configuration is loaded. Server push is always disabled.
     -   **HTTP/3 Configuration**:
         -   `type: "h3"`
         -   `quic` (object, optional): QUIC connection settings.

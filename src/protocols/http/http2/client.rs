@@ -157,17 +157,19 @@ impl Http2Upstream {
         D: Fn() -> F,
         F: Future<Output = Result<Box<dyn IOStream>>>,
     {
-        let (conn, lease, reused) = self.checkout(&dial, true).await?;
+        let (conn, lease, reused) = self.checkout(&dial).await?;
         match open(&conn, lease, authority, credentials).await {
             Ok(stream) => Ok(stream),
             // A shared connection can close (GOAWAY, idle shutdown by the server) just
-            // as it is picked; the request was not processed, so try a new connection
+            // as it is picked, or the server can refuse the stream; either way the
+            // request was not processed, so it is tried once more. The retry goes
+            // through the same limits: a refusing server does not get more connections.
             Err(OpenError::Retryable(e)) if reused => {
                 debug!(
-                    "{}: HTTP/2 connection unusable ({}); retrying on a new one",
+                    "{}: HTTP/2 request not processed ({}); retrying",
                     self.name, e
                 );
-                let (conn, lease, _) = self.checkout(&dial, false).await?;
+                let (conn, lease, _) = self.checkout(&dial).await?;
                 Ok(open(&conn, lease, authority, credentials).await?)
             }
             Err(e) => Err(e.into()),
@@ -175,7 +177,7 @@ impl Http2Upstream {
     }
 
     /// A connection with a stream slot taken, and whether it was already open
-    async fn checkout<D, F>(&self, dial: &D, reuse: bool) -> Result<(Arc<Conn>, Lease, bool)>
+    async fn checkout<D, F>(&self, dial: &D) -> Result<(Arc<Conn>, Lease, bool)>
     where
         D: Fn() -> F,
         F: Future<Output = Result<Box<dyn IOStream>>>,
@@ -189,20 +191,18 @@ impl Http2Upstream {
         // of each opening their own
         let mut conns = self.conns.lock().await;
         conns.retain(|c| !c.slots.is_closed());
-        if reuse {
-            for conn in conns.iter() {
-                if let Some(lease) = conn.slots.lease(self.stream_limit(conn)) {
-                    return Ok((conn.clone(), lease, true));
-                }
+        for conn in conns.iter() {
+            if let Some(lease) = conn.slots.lease(self.stream_limit(conn)) {
+                return Ok((conn.clone(), lease, true));
             }
-            if conns.len() >= self.pool.max_connections.max(1) {
-                // Every connection is full: share the least busy one. Its stream waits
-                // until the server allows another one.
-                if let Some(conn) = conns.iter().min_by_key(|c| c.slots.load())
-                    && let Some(lease) = conn.slots.lease(CLOSING - 1)
-                {
-                    return Ok((conn.clone(), lease, true));
-                }
+        }
+        if conns.len() >= self.pool.max_connections.max(1) {
+            // Every connection is full: share the least busy one. Its stream waits
+            // until the server allows another one.
+            if let Some(conn) = conns.iter().min_by_key(|c| c.slots.load())
+                && let Some(lease) = conn.slots.lease(CLOSING - 1)
+            {
+                return Ok((conn.clone(), lease, true));
             }
         }
         let idle = (!self.pool.idle_timeout.is_zero()).then_some(self.pool.idle_timeout);
@@ -338,16 +338,13 @@ async fn open(
             .insert(header::PROXY_AUTHORIZATION, value);
     }
 
-    let send = conn
-        .send
-        .clone()
-        .ready()
-        .await
-        .map_err(|e| OpenError::Retryable(anyhow!("HTTP/2 connection: {}", e)))?;
-    let mut send = send;
-    let (response, stream) = send
-        .send_request(request, false)
-        .map_err(|e| OpenError::Retryable(anyhow!("HTTP/2 connection: {}", e)))?;
+    // These fail when the connection is gone; it takes no more tunnels from then on
+    let broken = |e: h2::Error| {
+        conn.slots.closed.store(true, Ordering::Release);
+        OpenError::Retryable(anyhow!("HTTP/2 connection: {}", e))
+    };
+    let mut send = conn.send.clone().ready().await.map_err(broken)?;
+    let (response, stream) = send.send_request(request, false).map_err(broken)?;
     let response = response.await.map_err(|e| {
         let error = anyhow!("CONNECT to {}: {}", authority, e);
         if e.reason() == Some(Reason::REFUSED_STREAM) {

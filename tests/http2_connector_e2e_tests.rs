@@ -108,6 +108,15 @@ struct Upstream {
 
 impl Upstream {
     async fn start(required_auth: Option<&'static str>) -> Self {
+        Self::start_with(required_auth, false).await
+    }
+
+    /// An upstream that resets every stream with `REFUSED_STREAM`
+    async fn start_refusing() -> Self {
+        Self::start_with(None, true).await
+    }
+
+    async fn start_with(required_auth: Option<&'static str>, refuse: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accepted = Arc::new(AtomicUsize::new(0));
@@ -135,6 +144,9 @@ impl Upstream {
                     loop {
                         tokio::select! {
                             accepted = connection.accept() => match accepted {
+                                Some(Ok((_, mut respond))) if refuse => {
+                                    respond.send_reset(h2::Reason::REFUSED_STREAM);
+                                }
                                 Some(Ok((request, respond))) => {
                                     let auth = request
                                         .headers()
@@ -562,4 +574,21 @@ rules:
     let (code, mut tunnel) = connect_tunnel(front.addr, echo).await;
     assert_eq!(code, 200);
     echo_roundtrip(&mut tunnel, b"through two proxies").await;
+}
+
+#[tokio::test]
+async fn refused_streams_do_not_make_the_pool_grow() {
+    let echo = start_echo().await;
+    let upstream = Upstream::start_refusing().await;
+    let proxy = start_proxy(
+        upstream.addr.port(),
+        "    pool:\n      max_connections: 1\n",
+    )
+    .await;
+    for _ in 0..3 {
+        let (code, _) = connect_tunnel(proxy.addr, echo).await;
+        assert!(code >= 500, "{code}");
+    }
+    // Retries of refused streams stay within max_connections
+    assert_eq!(upstream.accepted.load(Ordering::SeqCst), 1);
 }

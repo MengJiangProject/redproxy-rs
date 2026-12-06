@@ -281,7 +281,36 @@ impl<S: SocketOps> HttpxConnector<S> {
     pub fn validate(&self) -> Result<()> {
         match &self.config.protocol {
             HttpProtocolConfig::Http1 { .. } => {}
-            HttpProtocolConfig::Http2 { .. } => {
+            HttpProtocolConfig::Http2 {
+                max_concurrent_streams,
+                settings,
+            } => {
+                if *max_concurrent_streams == Some(0) {
+                    bail!(
+                        "{}: max_concurrent_streams must be at least 1",
+                        self.config.name
+                    );
+                }
+                let settings = settings.clone().unwrap_or_default();
+                // Limits from RFC 9113 section 6.5.2; the h2 builder panics outside them
+                if let Some(n) = settings.max_frame_size
+                    && !(16_384..=16_777_215).contains(&n)
+                {
+                    bail!(
+                        "{}: settings.max_frame_size must be between 16384 and 16777215, got {}",
+                        self.config.name,
+                        n
+                    );
+                }
+                if let Some(n) = settings.initial_window_size
+                    && n > 2_147_483_647
+                {
+                    bail!(
+                        "{}: settings.initial_window_size must be at most 2147483647, got {}",
+                        self.config.name,
+                        n
+                    );
+                }
                 if self.config.enable_forward_proxy {
                     bail!(
                         "{}: enable_forward_proxy is not supported with protocol 'h2' yet; \
@@ -911,6 +940,30 @@ mod tests {
         assert!(load("").is_ok());
         let err = load("enable_forward_proxy: true\n").err().unwrap();
         assert!(err.to_string().contains("enable_forward_proxy"), "{err}");
+    }
+
+    #[test]
+    fn h2_settings_outside_the_protocol_limits_are_rejected() {
+        // The h2 builder panics on these, and panics abort the proxy
+        let load = |protocol: &str| {
+            let yaml =
+                format!("name: t\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: h2\n{protocol}");
+            from_value(&serde_yaml_ng::from_str(&yaml).unwrap())
+        };
+        for bad in [
+            "  settings:\n    max_frame_size: 1024\n",
+            "  settings:\n    max_frame_size: 16777216\n",
+            "  settings:\n    initial_window_size: 2147483648\n",
+            "  max_concurrent_streams: 0\n",
+        ] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
+        for good in [
+            "  settings:\n    max_frame_size: 16384\n    initial_window_size: 2147483647\n",
+            "  max_concurrent_streams: 1\n",
+        ] {
+            assert!(load(good).is_ok(), "{good}");
+        }
     }
 
     fn connector_from_yaml<S: SocketOps>(yaml: &str, ops: Arc<S>) -> HttpxConnector<S> {
