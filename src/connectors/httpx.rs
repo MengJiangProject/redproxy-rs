@@ -372,7 +372,12 @@ impl<S: SocketOps> HttpxConnector<S> {
 
         // Direct connection to proxy server (not target!)
         let socket_ops = self.socket_ops.as_ref();
-        let addrs = socket_ops.resolve(&self.config.server).await?;
+        let addrs = resolve_with_timeout(
+            socket_ops,
+            &self.config.server,
+            self.config.resolve_timeout_secs,
+        )
+        .await?;
         let server_addr = addrs
             .first()
             .ok_or_else(|| anyhow!("No address found for proxy server {}", self.config.server))?;
@@ -425,25 +430,17 @@ impl<S: SocketOps> HttpxConnector<S> {
                 .await?;
             buffered_stream.flush().await?;
 
-            // Read CONNECT response from proxy
-            use tokio::io::AsyncBufReadExt;
-            let mut response_line = String::new();
-            buffered_stream.read_line(&mut response_line).await?;
-
-            if !response_line.contains("200") {
+            // Read the CONNECT response (status line and headers are size-limited)
+            let response = crate::protocols::http::http1::read_response(&mut buffered_stream)
+                .await
+                .context("reading CONNECT response from upstream proxy")?;
+            // Any 2xx response to CONNECT establishes the tunnel (RFC 9110 section 9.3.6)
+            if !(200..300).contains(&response.status_code) {
                 return Err(anyhow!(
-                    "CONNECT tunnel establishment failed: {}",
-                    response_line.trim()
+                    "CONNECT tunnel establishment failed: {} {}",
+                    response.status_code,
+                    response.reason_phrase
                 ));
-            }
-
-            // Skip response headers until empty line
-            loop {
-                let mut header_line = String::new();
-                buffered_stream.read_line(&mut header_line).await?;
-                if header_line.trim().is_empty() || header_line == "\r\n" {
-                    break;
-                }
             }
 
             debug!(
@@ -622,9 +619,36 @@ impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
             self.config.protocol.protocol_id()
         );
 
+        let cancellation_token = ctx.read().await.cancellation_token().clone();
+        let connect_timeout = Duration::from_secs(self.config.connect_timeout_secs);
+        // Everything up to a usable upstream stream (DNS, TCP, TLS, CONNECT handshake, pool)
+        // is bounded by connect_timeout_secs and stops when the context is cancelled.
+        let establish = async {
+            if connect_timeout.is_zero() {
+                self.connect_http1(ctx.clone(), &target).await
+            } else {
+                tokio::time::timeout(connect_timeout, self.connect_http1(ctx.clone(), &target))
+                    .await
+                    .map_err(|_| {
+                        anyhow!(
+                            "timed out after {}s connecting through upstream proxy {}:{}",
+                            self.config.connect_timeout_secs,
+                            self.config.server,
+                            self.config.port
+                        )
+                    })?
+            }
+        };
+
         // Route to appropriate protocol handler
         match &self.config.protocol {
-            HttpProtocolConfig::Http1 { .. } => self.connect_http1(ctx.clone(), &target).await?,
+            HttpProtocolConfig::Http1 { .. } => tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => {
+                    bail!("cancelled while connecting to upstream proxy");
+                }
+                result = establish => result?,
+            },
             HttpProtocolConfig::Http2 { .. } => self.connect_http2(ctx.clone(), &target).await?,
             HttpProtocolConfig::Http3 { .. } => self.connect_http3(ctx.clone(), &target).await?,
             HttpProtocolConfig::Http1OverQuic { .. } => {
@@ -668,7 +692,12 @@ impl ConnectionManager for Http1ConnectionManager {
         let socket_ops = Arc::new(crate::common::socket_ops::RealSocketOps);
 
         // Resolve the proxy server hostname to IP address
-        let addrs = socket_ops.resolve(&self.config.server).await?;
+        let addrs = resolve_with_timeout(
+            socket_ops.as_ref(),
+            &self.config.server,
+            self.config.resolve_timeout_secs,
+        )
+        .await?;
         let server_addr = addrs
             .first()
             .ok_or_else(|| anyhow!("No address found for proxy server {}", self.config.server))?;
@@ -803,6 +832,20 @@ fn default_resolve_timeout_secs() -> u64 {
 
 fn default_pool_idle_timeout_secs() -> u64 {
     60
+}
+
+/// Resolve a host name, bounded by `timeout_secs` (0 means no limit)
+async fn resolve_with_timeout<S: SocketOps + ?Sized>(
+    socket_ops: &S,
+    host: &str,
+    timeout_secs: u64,
+) -> Result<Vec<std::net::IpAddr>> {
+    if timeout_secs == 0 {
+        return socket_ops.resolve(host).await;
+    }
+    tokio::time::timeout(Duration::from_secs(timeout_secs), socket_ops.resolve(host))
+        .await
+        .map_err(|_| anyhow!("timed out after {}s resolving {}", timeout_secs, host))?
 }
 
 /// Create HttpX connector from configuration value
@@ -960,5 +1003,65 @@ mod tests {
         let c = ctx.read().await;
         assert!(c.http_forward_proxy());
         assert_eq!(c.http_proxy_auth(), Some("u:p:w"));
+    }
+
+    /// Upstream that accepts the CONNECT request and then never answers
+    fn silent_upstream() -> Arc<crate::common::socket_ops::test_utils::MockSocketOps> {
+        Arc::new(
+            crate::common::socket_ops::test_utils::MockSocketOps::new_with_builder(|| {
+                tokio_test::io::Builder::new()
+                    .write(b"CONNECT example.com:80 HTTP/1.1\r\nHost: example.com:80\r\n\r\n")
+                    .wait(Duration::from_secs(3600))
+                    .build()
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn connect_handshake_is_bounded_by_connect_timeout() {
+        let yaml = "name: t\nserver: 192.0.2.1\nport: 3128\nconnect_timeout_secs: 1\nprotocol:\n  type: http/1.1\n";
+        let connector = Arc::new(connector_from_yaml(yaml, silent_upstream()));
+        let ctx = forward_ctx(plain_get()).await;
+        let err = tokio::time::timeout(Duration::from_secs(5), connector.connect(ctx))
+            .await
+            .expect("connect did not time out")
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn connect_handshake_honors_cancellation() {
+        let yaml = "name: t\nserver: 192.0.2.1\nport: 3128\nconnect_timeout_secs: 0\nprotocol:\n  type: http/1.1\n";
+        let connector = Arc::new(connector_from_yaml(yaml, silent_upstream()));
+        let ctx = forward_ctx(plain_get()).await;
+        let token = ctx.read().await.cancellation_token().clone();
+        let task = tokio::spawn(connector.connect(ctx));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        token.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancellation was not observed")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn connect_response_must_be_2xx() {
+        use crate::common::socket_ops::test_utils::{MockSocketOps, StreamScript};
+        // A refusal whose reason phrase happens to contain "200" is still a refusal
+        let ops = Arc::new(MockSocketOps::new_with_builder(|| {
+            StreamScript::new()
+                .write(b"CONNECT example.com:80 HTTP/1.1\r\nHost: example.com:80\r\n\r\n")
+                .read(b"HTTP/1.1 407 Need auth (code 200 expected)\r\nContent-Length: 0\r\n\r\n")
+                .build()
+        }));
+        let yaml = "name: t\nserver: 192.0.2.1\nport: 3128\nprotocol:\n  type: http/1.1\n";
+        let connector = Arc::new(connector_from_yaml(yaml, ops));
+        let err = connector
+            .connect(forward_ctx(plain_get()).await)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("407"), "{err}");
     }
 }
