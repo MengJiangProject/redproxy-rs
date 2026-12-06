@@ -473,3 +473,53 @@ async fn test_to_string_complex_expression_result() {
         Value::String("\"hello\"".to_string())
     );
 }
+
+#[tokio::test]
+async fn integer_overflow_is_error() {
+    eval_error_test!("9223372036854775807 + 1", "integer overflow in Plus");
+    eval_error_test!(
+        "(0 - 9223372036854775807 - 1) - 1",
+        "integer overflow in Minus"
+    );
+    eval_error_test!(
+        "(0 - 9223372036854775807 - 1) * (0 - 1)",
+        "integer overflow in Multiply"
+    );
+    eval_error_test!(
+        "(0 - 9223372036854775807 - 1) / (0 - 1)",
+        "integer overflow in Divide"
+    );
+    eval_error_test!(
+        "(0 - 9223372036854775807 - 1) % (0 - 1)",
+        "integer overflow in Mod"
+    );
+    eval_error_test!(
+        "-(0 - 9223372036854775807 - 1)",
+        "integer overflow in Negative"
+    );
+    eval_error_test!("1 << 64", "Shift amount for ShiftLeft");
+    eval_error_test!("1 << (0 - 1)", "Shift amount for ShiftLeft");
+    eval_error_test!("1 >> 64", "Shift amount for ShiftRight");
+    eval_error_test!(
+        "to_integer(\"9223372036854775807\") + 1",
+        "integer overflow in Plus"
+    );
+}
+
+#[tokio::test]
+async fn structural_equality() {
+    eval_test!("[1,2] == [1,2]", Value::Boolean(true));
+    eval_test!("[1,2] != [1,2]", Value::Boolean(false));
+    eval_test!("[1,2] == [2,1]", Value::Boolean(false));
+    eval_test!("(1,2) == (1,2)", Value::Boolean(true));
+    eval_test!("(1,\"a\") != (1,\"b\")", Value::Boolean(true));
+    eval_test!("[1+1] == [2]", Value::Boolean(true));
+    eval_test!("[[1,2],[3]] == [[1,2],[3]]", Value::Boolean(true));
+    eval_test!("[(1,[2])] == [(1,[1+1])]", Value::Boolean(true));
+    eval_test!("[(1,[2])] == [(1,[3])]", Value::Boolean(false));
+    eval_test!("1 == \"a\"", Value::Boolean(false));
+    eval_test!("[1,2] _: [[0],[1,2]]", Value::Boolean(true));
+    eval_test!("[1+1] _: [[2]]", Value::Boolean(true));
+    eval_test!("(1,2) _: [(3,4),(1,2)]", Value::Boolean(true));
+    eval_test!("[3] _: [[1],[2]]", Value::Boolean(false));
+}

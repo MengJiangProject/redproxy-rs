@@ -4,6 +4,7 @@ use std::convert::TryInto;
 use std::sync::Arc;
 
 // Adjust crate::script::* to specific imports if that's cleaner
+use crate::script::stdlib::core::values_match;
 use crate::script::{Call, Evaluatable, Type, Value};
 // Removed: Indexable, Accessible, UserDefinedFunction, ParsedFunction, ScriptContextWeakRef (not directly used by these array fns)
 
@@ -131,7 +132,7 @@ function!(IndexOf(array: Type::array_of(Type::Any), search_element: Any, from_in
 
     for (index, item) in arr_val.iter().enumerate().skip(start_usize) {
         let item_val = item.value_of(ctx.clone()).await?;
-        if item_val == search_val {
+        if values_match(ctx.clone(), &item_val, &search_val).await? {
             return Ok(Value::Integer(index as i64));
         }
     }
@@ -159,7 +160,7 @@ function!(Includes(array: Type::array_of(Type::Any), value_to_find: Any, from_in
 
     for item in arr_val.iter().skip(start_usize) {
         let item_val = item.value_of(ctx.clone()).await?;
-        if item_val == search_val {
+        if values_match(ctx.clone(), &item_val, &search_val).await? {
             return Ok(Value::Boolean(true));
         }
     }
