@@ -7,12 +7,47 @@ use std::sync::Arc; // Added Weak for ScriptContextWeakRef
 use tracing::trace;
 
 // Adjust crate::script::* to specific imports
+use crate::script::context::{EvalFrame, EvalMode, eval_root};
 use crate::script::{
-    Accessible, Callable, Evaluatable, Indexable, NativeObject, ScriptContext, ScriptContextRef,
-    ScriptContextWeakRef, Type, UserDefinedFunction, Value,
+    Accessible, Callable, Evaluatable, Indexable, NativeObject, NativeObjectRef, ScriptContext,
+    ScriptContextRef, ScriptContextWeakRef, Type, UserDefinedFunction, Value,
 };
 
 // Note: The function! and function_head! macros are defined in stdlib/mod.rs
+
+/// True for a native object that is only a deferred value (such as a let
+/// binding): evaluatable, but not usable as a container or function itself.
+fn is_thunk(obj: &NativeObjectRef) -> bool {
+    obj.as_evaluatable().is_some()
+        && obj.as_accessible().is_none()
+        && obj.as_indexable().is_none()
+        && obj.as_callable().is_none()
+}
+
+/// `value_of` that also forces deferred values (let bindings), while keeping
+/// accessible/indexable native objects intact for further member access.
+async fn forced_value_of(v: &Value, ctx: ScriptContextRef) -> Result<Value> {
+    let val = v.value_of(ctx.clone()).await?;
+    match &val {
+        Value::NativeObject(o) if is_thunk(o) => match o.as_evaluatable() {
+            Some(e) => e.value_of(ctx).await,
+            None => Ok(val),
+        },
+        _ => Ok(val),
+    }
+}
+
+/// `type_of` counterpart of [`forced_value_of`].
+async fn forced_type_of(v: &Value, ctx: ScriptContextRef) -> Result<Type> {
+    let t = v.type_of(ctx.clone()).await?;
+    match &t {
+        Type::NativeObject(o) if is_thunk(o) => match o.as_evaluatable() {
+            Some(e) => e.type_of(ctx).await,
+            None => Ok(t),
+        },
+        _ => Ok(t),
+    }
+}
 
 // --- Control Flow and Access Functions ---
 
@@ -22,24 +57,25 @@ impl Callable for Index {
     async fn signature(&self, ctx: ScriptContextRef, args: &[Value]) -> Result<Type> {
         let obj_val = &args[0];
         let index_val = &args[1];
-        if index_val.type_of(ctx.clone()).await? != Type::Integer {
+        if forced_type_of(index_val, ctx.clone()).await? != Type::Integer {
             bail!("Index not a integer type")
-        } else if let Value::NativeObject(nobj) = obj_val {
-            if let Some(idx) = nobj.as_indexable() {
-                idx.type_of_member(ctx).await
-            } else {
-                bail!("NativeObject not in indexable")
+        }
+        match forced_type_of(obj_val, ctx.clone()).await? {
+            Type::Array(t) => Ok(*t),
+            Type::NativeObject(nobj) => {
+                if let Some(idx) = nobj.as_indexable() {
+                    idx.type_of_member(ctx).await
+                } else {
+                    bail!("NativeObject not in indexable")
+                }
             }
-        } else if let Type::Array(t) = obj_val.type_of(ctx).await? {
-            Ok(*t)
-        } else {
-            bail!("Object does not implement Indexable: {:?}", obj_val)
+            _ => bail!("Object does not implement Indexable: {:?}", obj_val),
         }
     }
     async fn call(&self, ctx: ScriptContextRef, args: &[Value]) -> Result<Value> {
         args!(args, obj, index);
-        let index_val: i64 = index.value_of(ctx.clone()).await?.try_into()?;
-        let obj_eval = obj.value_of(ctx.clone()).await?;
+        let index_val: i64 = index.real_value_of(ctx.clone()).await?.try_into()?;
+        let obj_eval = forced_value_of(obj, ctx.clone()).await?;
         let obj_indexable: &dyn Indexable = match &obj_eval {
             Value::Array(a) => a.as_ref(),
             Value::NativeObject(a) => a
@@ -188,7 +224,7 @@ impl Callable for If {
     async fn signature(&self, ctx: ScriptContextRef, args: &[Value]) -> Result<Type> {
         let mut targs: Vec<Type> = Vec::with_capacity(args.len());
         for x in args {
-            targs.push(x.type_of(ctx.clone()).await?);
+            targs.push(forced_type_of(x, ctx.clone()).await?);
         }
         args!(targs, cond, yes, no);
         if Type::Boolean != cond {
@@ -200,11 +236,11 @@ impl Callable for If {
         Ok(yes)
     }
     async fn call(&self, ctx: ScriptContextRef, args: &[Value]) -> Result<Value> {
-        let cond: bool = args[0].value_of(ctx.clone()).await?.try_into()?;
+        let cond: bool = args[0].real_value_of(ctx.clone()).await?.try_into()?;
         if cond {
-            args[1].value_of(ctx).await
+            forced_value_of(&args[1], ctx).await
         } else {
-            args[2].value_of(ctx).await
+            forced_value_of(&args[2], ctx).await
         }
     }
 }
@@ -213,12 +249,23 @@ impl Callable for If {
 pub struct ScopeBinding {
     // Made pub
     ctx: ScriptContextWeakRef,
+    name: String,
     value: Value,
+}
+
+impl ScopeBinding {
+    /// Identity of this binding for cycle detection. Bindings are freshly
+    /// allocated per scope instantiation and stay alive (borrowed) while being
+    /// evaluated, so the address is unique among in-progress bindings.
+    fn id(&self) -> usize {
+        self as *const Self as usize
+    }
 }
 
 impl std::fmt::Debug for ScopeBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScopeBinding")
+            .field("name", &self.name)
             .field("value", &self.value)
             .finish()
     }
@@ -226,20 +273,27 @@ impl std::fmt::Debug for ScopeBinding {
 
 impl std::hash::Hash for ScopeBinding {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
         self.value.hash(state);
     }
 }
 
 #[async_trait]
 impl Evaluatable for ScopeBinding {
-    async fn type_of(&self, _ctx: ScriptContextRef) -> Result<Type> {
+    async fn type_of(&self, ctx: ScriptContextRef) -> Result<Type> {
+        let Some(_frame) = EvalFrame::enter(Some((self.id(), EvalMode::Type, &self.name)))? else {
+            return eval_root(self.type_of(ctx)).await;
+        };
         let strong_ctx = self
             .ctx
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("Scope context lost for type_of"))?;
-        self.value.type_of(strong_ctx).await
+        forced_type_of(&self.value, strong_ctx).await
     }
-    async fn value_of(&self, _calling_ctx: ScriptContextRef) -> Result<Value> {
+    async fn value_of(&self, calling_ctx: ScriptContextRef) -> Result<Value> {
+        let Some(_frame) = EvalFrame::enter(Some((self.id(), EvalMode::Value, &self.name)))? else {
+            return eval_root(self.value_of(calling_ctx)).await;
+        };
         let strong_ctx = self
             .ctx
             .upgrade()
@@ -325,6 +379,7 @@ impl Scope {
                         let value = t[1].clone();
                         let scope_bound_value = ScopeBinding {
                             ctx: weak_self.clone(),
+                            name: id.clone(),
                             value,
                         };
                         new_ctx.varibles.insert(id, scope_bound_value.into());
@@ -351,8 +406,9 @@ impl Scope {
 impl Callable for Scope {
     async fn signature(&self, ctx: ScriptContextRef, args: &[Value]) -> Result<Type> {
         let fn_ctx = Self::make_context(args[0].as_vec()?, ctx)?;
-        let expr = args[1].type_of(fn_ctx).await?;
-        Ok(expr)
+        // Resolve the type while the scope context is still alive; a bare
+        // binding type would refer to a context dropped on return.
+        forced_type_of(&args[1], fn_ctx).await
     }
     async fn call(&self, ctx: ScriptContextRef, args: &[Value]) -> Result<Value> {
         let new_scope_ctx = Self::make_context(args[0].as_vec()?, ctx)?;

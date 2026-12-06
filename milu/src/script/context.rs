@@ -1,12 +1,186 @@
 use anyhow::{Result, bail};
 use std::{
+    cell::RefCell,
     collections::HashMap,
+    future::Future,
+    iter,
+    pin::Pin,
     sync::{Arc, Weak},
+    task::{Context, Poll},
 };
 
 // Assuming other modules are correctly set up in `super` or `crate::script`
 use super::stdlib;
 use super::value::Value; // Value is stored in ScriptContext // For Default impl
+
+/// Maximum number of nested evaluation frames (`Value::type_of`/`value_of`
+/// and let-binding evaluations) allowed within one top-level evaluation.
+///
+/// The interpreter is a recursive tree walker, so every frame consumes real
+/// stack. The limit is chosen to stay well below the 2 MiB default stack of a
+/// tokio worker thread in an unoptimized (debug) build: measured worst case
+/// was about 4.7 KiB of stack per frame (recursion through `reduce` with a
+/// user function), i.e. about 1.2 MiB at this limit. Release builds use far
+/// less. Exceeding it yields a "recursion limit exceeded" error. See
+/// `tests::depth_limit_is_stack_safe_on_2mib_thread`.
+pub const MAX_EVAL_DEPTH: usize = 256;
+
+/// Identifies which kind of evaluation a let binding is in, so that type
+/// checking and value evaluation are tracked independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalMode {
+    Type,
+    Value,
+}
+
+/// A let binding currently being evaluated: (identity, mode, name).
+type ActiveBinding = (usize, EvalMode, String);
+
+/// Per-evaluation bookkeeping. It lives in [`EVAL_STATE`] only while the
+/// owning [`EvalScope`] future is being polled, which makes it behave like a
+/// task-local that follows the evaluation across threads and await points
+/// without depending on a particular async runtime.
+#[derive(Debug, Default)]
+struct EvalState {
+    depth: usize,
+    bindings: Vec<ActiveBinding>,
+}
+
+thread_local! {
+    static EVAL_STATE: RefCell<Option<EvalState>> = const { RefCell::new(None) };
+}
+
+fn swap_state(state: Option<EvalState>) -> Option<EvalState> {
+    EVAL_STATE.with(|s| s.replace(state))
+}
+
+/// Installs `state` into [`EVAL_STATE`] for its lifetime and restores the
+/// previous content on drop.
+struct StateSlot<'a> {
+    owner: &'a mut Option<EvalState>,
+    prev: Option<Option<EvalState>>,
+}
+
+impl<'a> StateSlot<'a> {
+    fn install(owner: &'a mut Option<EvalState>) -> Self {
+        let prev = Some(swap_state(owner.take()));
+        Self { owner, prev }
+    }
+}
+
+impl Drop for StateSlot<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            *self.owner = swap_state(prev);
+        }
+    }
+}
+
+/// Boxed evaluation future, as produced by the `async_trait` methods.
+pub type EvalFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+/// Root future of one top-level evaluation; carries its [`EvalState`].
+struct EvalScope<'a, T> {
+    state: Option<EvalState>,
+    fut: Option<EvalFuture<'a, T>>,
+}
+
+impl<T> Future for EvalScope<'_, T> {
+    type Output = Result<T>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<T>> {
+        let this = self.get_mut();
+        let _slot = StateSlot::install(&mut this.state);
+        match this.fut.as_mut() {
+            Some(fut) => fut.as_mut().poll(cx),
+            None => Poll::Ready(Err(anyhow::anyhow!("evaluation polled after completion"))),
+        }
+    }
+}
+
+impl<T> Drop for EvalScope<'_, T> {
+    fn drop(&mut self) {
+        // Drop the inner future with our state installed, so frame guards
+        // released on cancellation update this evaluation's counters.
+        if let Some(fut) = self.fut.take() {
+            let _slot = StateSlot::install(&mut self.state);
+            drop(fut);
+        }
+    }
+}
+
+/// Runs `fut` as the root of a new evaluation with a fresh depth budget and
+/// an empty set of in-progress bindings.
+pub fn eval_root<'a, T: 'a>(fut: EvalFuture<'a, T>) -> impl Future<Output = Result<T>> + Send + 'a {
+    EvalScope {
+        state: Some(EvalState::default()),
+        fut: Some(fut),
+    }
+}
+
+/// RAII marker for one nested evaluation frame; see [`EvalFrame::enter`].
+pub struct EvalFrame {
+    binding: bool,
+}
+
+impl EvalFrame {
+    /// Enters one evaluation frame of the current evaluation.
+    ///
+    /// Returns `Ok(None)` when called outside of any evaluation; the caller
+    /// must then re-run itself under [`eval_root`]. Fails when the depth would
+    /// exceed [`MAX_EVAL_DEPTH`] or, if `binding = (identity, mode, name)` is
+    /// given, when that binding is already being evaluated in the same mode
+    /// (a cyclic `let` binding). Bookkeeping is undone when the frame drops.
+    ///
+    /// This is a plain synchronous call so that guarding a frame does not add
+    /// extra future layers (and stack usage) to the recursive evaluator.
+    pub fn enter(binding: Option<(usize, EvalMode, &str)>) -> Result<Option<Self>> {
+        EVAL_STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            let Some(state) = s.as_mut() else {
+                return Ok(None);
+            };
+            if state.depth >= MAX_EVAL_DEPTH {
+                bail!(
+                    "recursion limit exceeded: evaluation depth reached {}",
+                    MAX_EVAL_DEPTH
+                );
+            }
+            if let Some((id, mode, name)) = binding {
+                if let Some(pos) = state
+                    .bindings
+                    .iter()
+                    .position(|(bid, bmode, _)| *bid == id && *bmode == mode)
+                {
+                    let chain: Vec<&str> = state.bindings[pos..]
+                        .iter()
+                        .filter(|(_, bmode, _)| *bmode == mode)
+                        .map(|(_, _, n)| n.as_str())
+                        .chain(iter::once(name))
+                        .collect();
+                    bail!("cyclic binding: {}", chain.join(" -> "));
+                }
+                state.bindings.push((id, mode, name.to_owned()));
+            }
+            state.depth += 1;
+            Ok(Some(Self {
+                binding: binding.is_some(),
+            }))
+        })
+    }
+}
+
+impl Drop for EvalFrame {
+    fn drop(&mut self) {
+        EVAL_STATE.with(|s| {
+            if let Some(state) = s.borrow_mut().as_mut() {
+                state.depth = state.depth.saturating_sub(1);
+                if self.binding {
+                    state.bindings.pop();
+                }
+            }
+        })
+    }
+}
 
 #[derive(Debug)]
 pub struct ScriptContext {

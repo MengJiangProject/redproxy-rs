@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use std::{collections::HashSet, convert::TryFrom, fmt::Display, sync::Arc};
 
 // Assuming other modules are correctly set up in `super` or `crate::script`
-use super::context::ScriptContextRef;
+use super::context::{EvalFrame, ScriptContextRef, eval_root};
 use super::functions::{Call, ParsedFunction, UserDefinedFunction};
 use super::traits::{Evaluatable, NativeObject, NativeObjectRef}; // Added NativeObject
 use super::types::Type; // Assuming these are in functions.rs
@@ -136,6 +136,9 @@ impl Value {
 #[async_trait]
 impl Evaluatable for Value {
     async fn type_of(&self, ctx: ScriptContextRef) -> Result<Type> {
+        let Some(_frame) = EvalFrame::enter(None)? else {
+            return eval_root(self.type_of(ctx)).await;
+        };
         tracing::trace!("type_of={}", self);
         use Value::*;
         match self {
@@ -180,6 +183,9 @@ impl Evaluatable for Value {
     }
 
     async fn value_of(&self, ctx: ScriptContextRef) -> Result<Value> {
+        let Some(_frame) = EvalFrame::enter(None)? else {
+            return eval_root(self.value_of(ctx)).await;
+        };
         tracing::trace!("value_of={}", self);
         match self {
             Self::Identifier(id) => {
