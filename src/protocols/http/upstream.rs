@@ -14,8 +14,12 @@ use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, header};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tracing::debug;
 
 use crate::protocols::http::stream::{RecvError, RecvHalf};
@@ -120,7 +124,7 @@ impl Slots {
     /// caller then closes it.
     pub(crate) async fn idle_expired(&self, idle: Option<Duration>) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
-        let mut idle_since = tokio::time::Instant::now();
+        let mut idle_since = Instant::now();
         loop {
             tick.tick().await;
             let limit = if self.orphaned.load(Ordering::Acquire) {
@@ -129,7 +133,7 @@ impl Slots {
                 idle
             };
             if self.load() != 0 {
-                idle_since = tokio::time::Instant::now();
+                idle_since = Instant::now();
             } else if let Some(limit) = limit
                 && idle_since.elapsed() >= limit
                 // Only while still idle: a tunnel taking a slot right now wins
@@ -167,7 +171,7 @@ pub(crate) struct Pool<C> {
     /// Configured streams per connection, in addition to the server's limit
     max_streams: Option<u32>,
     settings: PoolSettings,
-    conns: tokio::sync::Mutex<Vec<Arc<Entry<C>>>>,
+    conns: Mutex<Vec<Arc<Entry<C>>>>,
 }
 
 impl<C: Multiplexed> Pool<C> {
@@ -176,7 +180,7 @@ impl<C: Multiplexed> Pool<C> {
             name,
             max_streams,
             settings,
-            conns: tokio::sync::Mutex::new(Vec::new()),
+            conns: Mutex::new(Vec::new()),
         }
     }
 
@@ -284,11 +288,7 @@ pub(crate) fn connect_request(
         .body(())
         .map_err(|e| OpenError::Failed(anyhow!("invalid CONNECT target {}: {}", authority, e)))?;
     if let Some(credentials) = credentials {
-        use base64::Engine;
-        let value = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(credentials)
-        );
+        let value = format!("Basic {}", BASE64.encode(credentials));
         let value = HeaderValue::from_str(&value)
             .map_err(|e| OpenError::Failed(anyhow!("invalid proxy credentials: {}", e)))?;
         request

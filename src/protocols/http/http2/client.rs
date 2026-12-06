@@ -8,6 +8,7 @@ use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use h2::Reason;
 use h2::client::SendRequest;
+use tokio::sync::oneshot;
 use tracing::debug;
 
 use super::{H2Recv, H2Send, PING_INTERVAL, PING_TIMEOUT};
@@ -116,7 +117,7 @@ async fn drive<T>(
 ) where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let (dead_tx, mut dead_rx) = tokio::sync::oneshot::channel::<()>();
+    let (dead_tx, mut dead_rx) = oneshot::channel::<()>();
     let _pinger = connection.ping_pong().map(|mut ping_pong| {
         AbortOnDrop(tokio::spawn(async move {
             loop {

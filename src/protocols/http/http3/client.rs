@@ -2,7 +2,7 @@
 //! connections to an upstream proxy, shared as described in
 //! [`upstream`](crate::protocols::http::upstream).
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::task::Poll;
@@ -173,7 +173,7 @@ async fn drive(
     name: String,
 ) {
     tokio::select! {
-        error = std::future::poll_fn(|cx| driver.poll_close(cx)) => {
+        error = poll_fn(|cx| driver.poll_close(cx)) => {
             if !error.is_h3_no_error() {
                 debug!("{}: HTTP/3 connection ended: {}", name, error);
             }

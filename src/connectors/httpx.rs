@@ -1,12 +1,15 @@
+#[cfg(feature = "h3")]
+use crate::protocols::http::http3::client::{ClientSettings as Http3ClientSettings, Http3Upstream};
 use crate::{
     TargetAddress,
     common::{
         connection_pool::{ConnectionManager, ConnectionPool, DefaultConnectionPool},
+        parse_duration,
         socket_ops::SocketOps,
         tls::TlsClientConfig,
     },
     connectors::{Connector, ConnectorRef},
-    context::{ContextRef, IOBufStream, make_buffered_stream},
+    context::{ContextRef, IOBufStream, IOStream, make_buffered_stream},
     protocols::http::context_ext::HttpContextExt,
     protocols::http::http2::client::{ClientSettings, Http2Upstream},
     protocols::http::upstream::PoolSettings as MuxPoolSettings,
@@ -41,7 +44,7 @@ impl QuicConfig {
     fn duration(value: &Option<String>, field: &str) -> Result<Option<Duration>> {
         value
             .as_deref()
-            .map(crate::common::parse_duration)
+            .map(parse_duration)
             .transpose()
             .with_context(|| format!("quic.{field}"))
     }
@@ -222,7 +225,7 @@ where
     h2: Option<Arc<Http2Upstream>>,
     /// Connections to an HTTP/3 upstream; built by `init`, which sets up TLS
     #[cfg(feature = "h3")]
-    h3: Option<Arc<crate::protocols::http::http3::client::Http3Upstream>>,
+    h3: Option<Arc<Http3Upstream>>,
 }
 
 impl<S: SocketOps> std::fmt::Debug for HttpxConnector<S> {
@@ -384,7 +387,7 @@ impl<S: SocketOps> HttpxConnector<S> {
     }
 
     /// Open a transport to the upstream proxy: TCP, then TLS if configured
-    async fn dial(&self) -> Result<Box<dyn crate::context::IOStream>> {
+    async fn dial(&self) -> Result<Box<dyn IOStream>> {
         let socket_ops = self.socket_ops.as_ref();
         let addrs = resolve_with_timeout(
             socket_ops,
@@ -734,7 +737,7 @@ impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
                     anyhow!("{}: h3 requires TLS configuration", self.config.name)
                 })?;
             let quic = quic.clone().unwrap_or_default();
-            let settings = crate::protocols::http::http3::client::ClientSettings {
+            let settings = Http3ClientSettings {
                 max_streams: quic.max_bi_streams,
                 max_idle_timeout: QuicConfig::duration(&quic.max_idle_timeout, "max_idle_timeout")?,
                 keep_alive_interval: QuicConfig::duration(
@@ -746,19 +749,17 @@ impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
                 .sni_hostname()
                 .unwrap_or(&self.config.server)
                 .to_string();
-            self.h3 = Some(Arc::new(
-                crate::protocols::http::http3::client::Http3Upstream::new(
-                    self.config.name.clone(),
-                    server_name,
-                    tls,
-                    settings,
-                    MuxPoolSettings {
-                        enable: self.config.pool.enable,
-                        max_connections: self.config.pool.max_connections,
-                        idle_timeout: self.config.pool.idle_timeout(),
-                    },
-                )?,
-            ));
+            self.h3 = Some(Arc::new(Http3Upstream::new(
+                self.config.name.clone(),
+                server_name,
+                tls,
+                settings,
+                MuxPoolSettings {
+                    enable: self.config.pool.enable,
+                    max_connections: self.config.pool.max_connections,
+                    idle_timeout: self.config.pool.idle_timeout(),
+                },
+            )?));
         }
         Ok(())
     }

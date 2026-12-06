@@ -1,5 +1,11 @@
 use crate::io::BufferedStream;
+#[cfg(target_os = "linux")]
+use nix::sys::socket::{Shutdown, shutdown};
 use std::io::{Error as IoError, ErrorKind as IoErrorKind};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Bidirectional copy operation builder for simultaneous data transfer in both directions
@@ -360,21 +366,21 @@ fn half_close(result: std::io::Result<()>) {
 
 /// Close the write half of a socket that is written with splice
 #[cfg(target_os = "linux")]
-fn shutdown_write<T: std::os::fd::AsRawFd>(
-    fd: &tokio::io::unix::AsyncFd<T>,
-) -> std::io::Result<()> {
-    nix::sys::socket::shutdown(fd.get_ref().as_raw_fd(), nix::sys::socket::Shutdown::Write)
-        .map_err(std::io::Error::from)
+fn shutdown_write<T: AsRawFd>(fd: &AsyncFd<T>) -> std::io::Result<()> {
+    shutdown(fd.get_ref().as_raw_fd(), Shutdown::Write).map_err(std::io::Error::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
     use std::io::Cursor;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
+    use std::time::Duration;
     use tokio::io::{AsyncRead, AsyncWrite};
+    use tokio::net::{TcpListener, TcpStream};
 
     // Advanced bidirectional mock stream for comprehensive testing
     #[derive(Debug)]
@@ -987,15 +993,15 @@ mod tests {
     }
 
     /// A connected TCP pair: (the end given to the copy, the far end)
-    async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (near, far) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let (near, far) = tokio::join!(TcpStream::connect(addr), listener.accept());
         (near.unwrap(), far.unwrap().0)
     }
 
-    async fn within<F: std::future::Future>(f: F) -> F::Output {
-        tokio::time::timeout(std::time::Duration::from_secs(5), f)
+    async fn within<F: Future>(f: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(5), f)
             .await
             .expect("timed out: EOF was not passed on")
     }
