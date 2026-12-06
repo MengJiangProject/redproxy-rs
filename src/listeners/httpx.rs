@@ -175,9 +175,10 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
     }
 
     async fn init(&mut self) -> Result<()> {
+        #[cfg(not(feature = "h3"))]
         if self.protocols.http3.enable {
             bail!(
-                "httpx listener {}: HTTP/3 is not implemented yet; disable protocols.http3",
+                "httpx listener {}: built without the h3 feature; disable protocols.http3",
                 self.name
             );
         }
@@ -260,16 +261,19 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
         if self.protocols.http3.enable && self.tls.is_none() {
             bail!("HTTP/3 requires TLS configuration");
         }
-
-        // Validate HTTP/3 UDP bind address if enabled
         if self.protocols.http3.enable {
-            if let Some(udp_bind) = &self.protocols.http3.bind {
-                // Ensure UDP port is different from TCP port
-                if udp_bind.port() == self.bind.port() {
-                    bail!("HTTP/3 UDP port must differ from TCP port");
-                }
-            } else if self.udp.enable {
-                bail!("HTTP/3 enabled but no UDP bind address specified");
+            if cfg!(not(feature = "h3")) {
+                bail!(
+                    "httpx listener {}: built without the h3 feature; disable protocols.http3",
+                    self.name
+                );
+            }
+            if self.protocols.http3.max_concurrent_streams == Some(0) {
+                bail!("HTTP/3 maxConcurrentStreams must be greater than 0");
+            }
+            if let Some(timeout) = &self.protocols.http3.max_idle_timeout {
+                parse_duration(timeout)
+                    .with_context(|| format!("invalid HTTP/3 maxIdleTimeout '{}'", timeout))?;
             }
         }
 
@@ -281,13 +285,6 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
             bail!("HTTP/2 max_concurrent_streams must be greater than 0");
         }
 
-        if self.protocols.http3.enable {
-            bail!(
-                "httpx listener {}: HTTP/3 is not implemented yet; disable protocols.http3",
-                self.name
-            );
-        }
-
         Ok(())
     }
 
@@ -297,12 +294,18 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
         timeouts: Timeouts,
         queue: Sender<ContextRef>,
     ) -> Result<()> {
-        let protocols = if self.tls.is_some() {
-            "HTTP/1.1+TLS, HTTP/2, HTTP/3"
-        } else {
-            "HTTP/1.1"
-        };
-
+        let mut enabled = Vec::new();
+        if self.protocols.http1.enable {
+            enabled.push("HTTP/1.1");
+        }
+        if self.protocols.http2.enable {
+            enabled.push(if self.tls.is_some() {
+                "HTTP/2"
+            } else {
+                "HTTP/2 (h2c)"
+            });
+        }
+        let protocols = enabled.join(", ");
         info!("{} listening on {} ({})", self.name, self.bind, protocols);
 
         // Start TCP listener for HTTP/1.1 and HTTP/2
@@ -313,18 +316,37 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
         let request_timeout = std::time::Duration::from_secs(timeouts.idle);
         tokio::spawn(this_tcp.accept(tcp_listener, contexts.clone(), tcp_queue, request_timeout));
 
-        // Start UDP listener for HTTP/3 if enabled
-        if self.protocols.http3.enable
-            && self.udp.enable
-            && let Some(udp_bind) = &self.protocols.http3.bind
-        {
-            info!("{} HTTP/3 listening on UDP {}", self.name, udp_bind);
-            // TODO: Implement actual HTTP/3 UDP listener
-            // This would require QUIC integration which is a separate feature
-            warn!(
-                "{} HTTP/3 UDP binding configured but not yet implemented",
-                self.name
-            );
+        // HTTP/3 runs over QUIC on a UDP socket, by default on the same port as TCP
+        #[cfg(feature = "h3")]
+        if self.protocols.http3.enable {
+            use crate::protocols::http::http3;
+            let tls = self
+                .tls
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("HTTP/3 requires TLS configuration"))?;
+            let settings = http3::ServerSettings {
+                max_concurrent_streams: self.protocols.http3.max_concurrent_streams,
+                max_idle_timeout: self
+                    .protocols
+                    .http3
+                    .max_idle_timeout
+                    .as_deref()
+                    .map(parse_duration)
+                    .transpose()?,
+            };
+            let config = http3::server_config(tls, &settings, request_timeout)?;
+            let udp_bind = self.protocols.http3.bind.unwrap_or(self.bind);
+            let endpoint = quinn::Endpoint::server(config, udp_bind)
+                .with_context(|| format!("{}: HTTP/3 bind on UDP {}", self.name, udp_bind))?;
+            info!("{} listening on UDP {} (HTTP/3)", self.name, udp_bind);
+            tokio::spawn(http3::serve_endpoint(
+                endpoint,
+                contexts.clone(),
+                queue.clone(),
+                self.name.clone(),
+                Some(self.auth.clone()),
+                request_timeout,
+            ));
         }
 
         Ok(())
@@ -487,6 +509,26 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
     }
 }
 
+/// Parse a duration such as `500ms`, `30s`, `5m`, `1h`, or a plain number of seconds
+fn parse_duration(text: &str) -> Result<std::time::Duration> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let number: u64 = number
+        .parse()
+        .map_err(|_| anyhow::anyhow!("expected a number followed by ms, s, m or h"))?;
+    let duration = match unit.trim() {
+        "ms" => std::time::Duration::from_millis(number),
+        "" | "s" => std::time::Duration::from_secs(number),
+        "m" => std::time::Duration::from_secs(number * 60),
+        "h" => std::time::Duration::from_secs(number * 3600),
+        other => bail!("unknown unit '{}'; use ms, s, m or h", other),
+    };
+    Ok(duration)
+}
+
 /// Determine HTTP protocol handler from ALPN result
 pub fn negotiate_http_protocol(alpn_result: Option<&str>) -> HttpVersion {
     match alpn_result {
@@ -633,6 +675,51 @@ mod tests {
                 .to_string()
                 .contains("HTTP/3 requires TLS configuration")
         );
+    }
+
+    #[test]
+    fn durations_parse_with_units_or_as_seconds() {
+        use std::time::Duration;
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration("5m").unwrap(), Duration::from_secs(300));
+        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
+        assert_eq!(parse_duration(" 45 ").unwrap(), Duration::from_secs(45));
+        assert!(parse_duration("10d").is_err());
+        assert!(parse_duration("s").is_err());
+    }
+
+    #[cfg(feature = "h3")]
+    #[tokio::test]
+    async fn http3_settings_are_verified() {
+        let tls: TlsServerConfig =
+            serde_yaml_ng::from_str("cert: /dev/null\nkey: /dev/null\n").unwrap();
+        let verify = |edit: fn(&mut HttpxListenerConfig)| {
+            let mut config = create_test_config();
+            config.protocols.http3.enable = true;
+            config.tls = Some(tls.clone());
+            edit(&mut config);
+            async move {
+                create_test_listener(config, Arc::new(MockSocketOps::new()))
+                    .verify()
+                    .await
+            }
+        };
+        // UDP and TCP ports are separate: the same port number is the normal setup
+        verify(|c| c.protocols.http3.bind = Some(c.bind))
+            .await
+            .unwrap();
+        // Without a bind address, HTTP/3 uses the TCP one
+        verify(|c| c.protocols.http3.bind = None).await.unwrap();
+        assert!(
+            verify(|c| c.protocols.http3.max_concurrent_streams = Some(0))
+                .await
+                .is_err()
+        );
+        let err = verify(|c| c.protocols.http3.max_idle_timeout = Some("forever".into()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("maxIdleTimeout"), "{err}");
     }
 
     #[test]

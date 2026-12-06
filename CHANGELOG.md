@@ -9,9 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **`httpx` listener and connector**: unified HTTP/1.1 implementation with keep-alive, CONNECT tunnels, forward proxying, WebSocket upgrade handling and proxy authentication.
-- **HTTP/2 on the `httpx` listener**: ALPN `h2` on TLS and h2c prior knowledge on cleartext, on the same port as HTTP/1.1. Each HTTP/2 stream is its own request context (rules, connectors, statistics, access log). `CONNECT` streams become tunnels; other requests are forwarded to the next hop as HTTP/1.1, with `100 Continue` relayed. `maxConcurrentStreams` and `initialWindowSize` apply. HTTP/3 is not implemented yet and is rejected at configuration load time.
+- **HTTP/2 on the `httpx` listener**: ALPN `h2` on TLS and h2c prior knowledge on cleartext, on the same port as HTTP/1.1. Each HTTP/2 stream is its own request context (rules, connectors, statistics, access log). `CONNECT` streams become tunnels; other requests are forwarded to the next hop as HTTP/1.1, with `100 Continue` relayed. `maxConcurrentStreams` and `initialWindowSize` apply.
+- **HTTP/3 on the `httpx` listener** (`h3` cargo feature, on by default): QUIC on a UDP socket, by default on the same port number as the TCP listener, with the listener's TLS configuration. HTTP/3 requests are handled like HTTP/2 ones (tunnels, forwarding as HTTP/1.1, 100 Continue).
 
 ### Changed
+- `httpx` listener: `http3.bind` defaults to the TCP `bind` address, and may use the same port number; `udp.enable` no longer gates HTTP/3.
 - Updated all locked dependencies; adapted to rand 0.10.
 - **Breaking**: `http` and `httpx` listeners only accept proxy credentials in `Proxy-Authorization`. The fallback to `Authorization` is removed, because that header was also forwarded to the origin server and leaked the proxy credentials. 407 responses now include `Proxy-Authenticate: Basic realm="redproxy"`.
 - `http` listener no longer forwards the client's `Proxy-Authorization` header. It was sent on to the origin or upstream proxy; when the next hop is an upstream proxy, the connector's configured credentials are sent instead.

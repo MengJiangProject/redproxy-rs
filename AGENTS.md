@@ -5,7 +5,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 ## Development Commands
 
 ### Building and Testing
-- `cargo build` - Build the project (features: quic, metrics, embedded-ui enabled by default)
+- `cargo build` - Build the project (features: quic, h3, metrics, embedded-ui, ssh enabled by default)
 - `cargo build --release` - Build optimized release version
 - `cargo test` - Run all tests
 - `cargo test --package milu` - Run tests for the Milu language parser specifically
