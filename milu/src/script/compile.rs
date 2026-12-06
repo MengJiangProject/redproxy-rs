@@ -21,6 +21,7 @@ use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use regex::Regex;
@@ -43,6 +44,9 @@ pub const MAX_CHECK_DEPTH: usize = 512;
 /// in a function body checked for new argument types, and so on). Each
 /// level costs much more stack than an expression level.
 const MAX_INSTANTIATION_DEPTH: usize = 64;
+
+/// Source of the ids that tie function types to their compilation.
+static NEXT_PROGRAM: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum number of function instantiations type checked per program.
 pub const MAX_INSTANTIATIONS: usize = 4096;
@@ -219,6 +223,7 @@ pub fn compile_expr(expr: &Expr, src: &str, env: &Env) -> Result<Program, Compil
     let lets: Vec<LetDef> = lw.lets.into_iter().flatten().collect();
 
     let mut ck = Checker {
+        program: NEXT_PROGRAM.fetch_add(1, Ordering::Relaxed),
         src,
         env,
         fns: &fns,
@@ -868,6 +873,8 @@ enum Journal {
 }
 
 struct Checker<'a> {
+    /// Identifies this compilation in the function types it creates.
+    program: u64,
     src: &'a str,
     env: &'a Env,
     fns: &'a [FnDef],
@@ -894,8 +901,15 @@ impl Typer for Checker<'_> {
                 FnKind::Signature { params, ret } => signature_call(params, ret, &args),
                 FnKind::Builtin(b) => builtin_call(*b, &args, self),
                 FnKind::Closure {
-                    fn_id, arity, env, ..
+                    program,
+                    fn_id,
+                    arity,
+                    env,
+                    name,
                 } => {
+                    if *program != self.program {
+                        return Err(foreign_function(name));
+                    }
                     if args.len() != *arity {
                         return Err(arity_error(*arity, args.len()));
                     }
@@ -933,6 +947,14 @@ fn builtin_call(b: Builtin, args: &[Type], typer: &mut dyn Typer) -> Result<Type
 
 fn builtin_type(b: Builtin) -> Type {
     Type::Function(Arc::new(FunctionType(FnKind::Builtin(b))))
+}
+
+#[cold]
+#[inline(never)]
+fn foreign_function(name: &str) -> TyErr {
+    TyErr::Msg(format!(
+        "function `{name}` belongs to another program and cannot be called here"
+    ))
 }
 
 #[cold]
@@ -1385,6 +1407,7 @@ impl Checker<'_> {
     fn closure_type(&self, fn_id: usize, env: TEnv) -> Type {
         let def = &self.fns[fn_id];
         Type::Function(Arc::new(FunctionType(FnKind::Closure {
+            program: self.program,
             fn_id,
             name: def.name.clone(),
             arity: def.arity,

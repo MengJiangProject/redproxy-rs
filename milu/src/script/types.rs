@@ -185,6 +185,9 @@ pub(crate) enum FnKind {
     Builtin(Builtin),
     /// A user function `fn_id` together with the types of what it captures.
     Closure {
+        /// The compilation the function belongs to; `fn_id` and `env` only
+        /// mean something there.
+        program: u64,
         fn_id: usize,
         name: Arc<str>,
         arity: usize,

@@ -1148,3 +1148,19 @@ async fn per_call_bindings_are_not_cycles() {
         assert_eq!(e.message(), want, "{src}");
     }
 }
+
+/// Function types belong to the program they were compiled in.
+#[test]
+fn foreign_closure_types_are_rejected() {
+    let first = compile("let f(x) = x + 1 in f", &Env::new()).unwrap();
+    let env = Env::new().with_global("f", first.output_type().clone());
+    for src in ["f(1)", "map([1], f)", "let g(h) = h(1) in g(f)"] {
+        let e = compile(src, &env).unwrap_err();
+        assert!(
+            e.message().contains("belongs to another program"),
+            "{src}: {e}"
+        );
+    }
+    // merely passing it around is fine
+    assert!(compile("[f]", &env).is_ok());
+}
