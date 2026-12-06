@@ -131,7 +131,6 @@ pub struct Program {
     code: Arc<Code>,
     output_type: Type,
     globals: usize,
-    force_output: bool,
 }
 
 impl fmt::Debug for Program {
@@ -168,11 +167,7 @@ impl Program {
         }
         let mut cx = Cx::new(limits, globals);
         let v = eval::eval_root(&self.code, &mut cx).await?;
-        if self.force_output {
-            eval::force_deep(v).await
-        } else {
-            Ok(v)
-        }
+        eval::conform(v, &self.output_type, false).await
     }
 
     /// Like [`Program::eval_with_limits`], also returning the number of
@@ -241,7 +236,6 @@ pub fn compile_expr(expr: &Expr, src: &str, env: &Env) -> Result<Program, Compil
     ck.check_uncalled()?;
 
     let output_type = ty.coerced();
-    let force_output = ty.has_value_objects();
     let code = Code {
         fns,
         lets,
@@ -253,7 +247,6 @@ pub fn compile_expr(expr: &Expr, src: &str, env: &Env) -> Result<Program, Compil
         code: Arc::new(code),
         output_type,
         globals: env.globals.len(),
-        force_output,
     })
 }
 
@@ -951,16 +944,16 @@ fn builtin_type(b: Builtin) -> Type {
 
 #[cold]
 #[inline(never)]
-fn foreign_function(name: &str) -> TyErr {
-    TyErr::Msg(format!(
-        "function `{name}` belongs to another program and cannot be called here"
-    ))
+fn arity_error(want: usize, got: usize) -> TyErr {
+    TyErr::Msg(format!("expected {want} arguments, got {got}"))
 }
 
 #[cold]
 #[inline(never)]
-fn arity_error(want: usize, got: usize) -> TyErr {
-    TyErr::Msg(format!("expected {want} arguments, got {got}"))
+fn foreign_function(name: &str) -> TyErr {
+    TyErr::Msg(format!(
+        "function `{name}` belongs to another program and cannot be called here"
+    ))
 }
 
 #[cold]

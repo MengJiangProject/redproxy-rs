@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use regex::{Regex, escape};
 
 use super::compile::{TyErr, Typer, compatible, join};
-use super::eval::{Cx, RegexCache, call_value, force, new_seq, push_str, values_equal};
+use super::eval::{Cx, RegexCache, call_value, force, force_deep, new_seq, push_str, values_equal};
 use super::types::Type;
 use super::value::Value;
 
@@ -391,15 +391,15 @@ async fn call_inner(
     cx: &mut Cx<'_>,
 ) -> Result<Value> {
     let params = b.entry().2;
+    check_arity(b, args.len())?;
     let mut a = Vec::with_capacity(args.len());
     for (v, (_, p)) in args.into_iter().zip(params.iter()) {
         a.push(match p {
             P::Func => v,
+            // `to_string` prints nested values too
+            P::Any if b == B::ToString => force_deep(v).await?,
             _ => force(v).await?,
         });
-    }
-    if a.len() != params.len() {
-        check_arity(b, a.len())?;
     }
     let re = |i: usize| -> Result<Arc<Regex>> {
         match regex {

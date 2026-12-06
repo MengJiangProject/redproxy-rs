@@ -27,6 +27,7 @@ use regex::Regex;
 
 use super::builtins::{self, Builtin};
 use super::ir::{FnDef, LetDef, Node, NodeKind, Pattern};
+use super::types::Type;
 use super::value::{Closure, Function, HostFn, MAX_VALUE_DEPTH, Seq, Value};
 use crate::parser::{BinOp, UnOp};
 
@@ -270,6 +271,60 @@ pub(crate) fn force_deep(v: Value) -> BoxFut<'static, Value> {
             v => Ok(v),
         }
     })
+}
+
+/// Makes `v` fit the declared type `ty`: wherever `ty` is not an object
+/// type, host objects in `v` are replaced by their values, also inside
+/// arrays and tuples. Static types do not track where such objects may
+/// remain (an `if` or array joining an address object with a string is
+/// typed `string`), so values are conformed where they leave the program:
+/// the result of an evaluation and host function arguments. `any`
+/// positions are forced too unless `keep_any`.
+pub(crate) fn conform<'a>(v: Value, ty: &'a Type, keep_any: bool) -> BoxFut<'a, Value> {
+    Box::pin(async move {
+        match ty {
+            Type::Object(_) => Ok(v),
+            Type::Any if keep_any => Ok(v),
+            Type::Array(t) if t.mentions_objects() => match force(v).await? {
+                Value::Array(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for x in items.iter() {
+                        out.push(conform(x.clone(), t, keep_any).await?);
+                    }
+                    Ok(Value::array(out))
+                }
+                v => Ok(v),
+            },
+            Type::Tuple(ts) if ts.iter().any(Type::mentions_objects) => match force(v).await? {
+                Value::Tuple(items) if items.len() == ts.len() => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (x, t) in items.iter().zip(ts) {
+                        out.push(conform(x.clone(), t, keep_any).await?);
+                    }
+                    Ok(Value::tuple(out))
+                }
+                v => Ok(v),
+            },
+            _ => force_deep(v).await,
+        }
+    })
+}
+
+/// Whether `v` has type `t` (shallowly for functions and objects).
+pub(crate) fn has_type(v: &Value, t: &Type) -> bool {
+    match (t, v) {
+        (Type::Any | Type::Never, _) => true,
+        (Type::String, Value::String(_))
+        | (Type::Integer, Value::Integer(_))
+        | (Type::Boolean, Value::Boolean(_))
+        | (Type::Object(_), Value::Object(_))
+        | (Type::Function(_), Value::Function(_)) => true,
+        (Type::Array(t), Value::Array(items)) => items.iter().all(|x| has_type(x, t)),
+        (Type::Tuple(ts), Value::Tuple(items)) => {
+            ts.len() == items.len() && items.iter().zip(ts).all(|(x, t)| has_type(x, t))
+        }
+        _ => false,
+    }
 }
 
 /// Leaves that need no evaluation frame.
@@ -821,16 +876,31 @@ pub(crate) async fn call_value(
     }
 }
 
-/// Calls a host function, replacing host objects by their values in the
-/// arguments whose declared type has no objects.
+/// Calls a host function: checks the number and types of the arguments
+/// against its declaration (a call through an `any` value is not checked
+/// at compile time), replacing host objects by their values where the
+/// declared parameter type is not an object type or `any`.
 async fn call_host(h: &HostFn, args: Vec<Value>) -> Result<Value> {
+    if args.len() != h.params.len() {
+        bail!(
+            "`{}` expects {} arguments, got {}",
+            h.name,
+            h.params.len(),
+            args.len()
+        );
+    }
     let mut passed = Vec::with_capacity(args.len());
-    for (i, a) in args.into_iter().enumerate() {
-        if h.coerce.get(i).copied().unwrap_or(true) {
-            passed.push(force_deep(a).await?);
-        } else {
-            passed.push(a);
+    for (i, (a, t)) in args.into_iter().zip(&h.params).enumerate() {
+        let a = conform(a, t, true).await?;
+        if !has_type(&a, t) {
+            bail!(
+                "argument {} of `{}`: expected {t}, got {}",
+                i + 1,
+                h.name,
+                a.kind()
+            );
         }
+        passed.push(a);
     }
     h.imp.call(passed).await
 }

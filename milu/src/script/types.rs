@@ -66,8 +66,6 @@ impl Type {
         }
     }
 
-    /// True if values of this type may contain host objects that declare a
-    /// value (so [`Type::coerced`] differs).
     /// True if values of this type may contain host objects: it mentions
     /// an object type or `any`.
     pub(crate) fn mentions_objects(&self) -> bool {
@@ -75,16 +73,6 @@ impl Type {
             Type::Object(_) | Type::Any => true,
             Type::Array(t) => t.mentions_objects(),
             Type::Tuple(ts) => ts.iter().any(Type::mentions_objects),
-            _ => false,
-        }
-    }
-
-    pub(crate) fn has_value_objects(&self) -> bool {
-        match self {
-            Type::Object(o) => o.value.is_some(),
-            Type::Array(t) => t.has_value_objects(),
-            Type::Tuple(ts) => ts.iter().any(Type::has_value_objects),
-            Type::Any => true,
             _ => false,
         }
     }

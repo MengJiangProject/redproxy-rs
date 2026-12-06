@@ -1024,6 +1024,12 @@ async fn host_functions_receive_declared_objects() {
         // a parameter of a plain type gets the object's value
         ("of_string(request.target)", "string"),
         ("of_strings([request.target])", "[string]"),
+        // also after joining with a string in an `if` or array
+        ("of_string(if true then request.target else \"\")", "string"),
+        (
+            "of_strings([if true then request.target else \"\"])",
+            "[string]",
+        ),
         // `any` passes the argument unchanged
         ("of_any(request)", "object"),
         ("of_any(request.target)", "object"),

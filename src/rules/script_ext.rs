@@ -132,7 +132,10 @@ struct CidrMatch;
 #[async_trait]
 impl HostFunction for CidrMatch {
     async fn call(&self, args: Vec<Value>) -> Result<Value> {
-        let (s_ip, s_cidr) = (args[0].as_str()?, args[1].as_str()?);
+        let [ip, cidr] = args.as_slice() else {
+            bail!("`cidr_match` expects 2 arguments, got {}", args.len());
+        };
+        let (s_ip, s_cidr) = (ip.as_str()?, cidr.as_str()?);
         let Ok(ip) = s_ip.parse::<IpAddr>() else {
             warn!("can not parse ip: {}", s_ip);
             return Ok(false.into());
@@ -147,6 +150,9 @@ impl HostFunction for CidrMatch {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
     use super::*;
 
     fn props() -> Arc<ContextProps> {
@@ -208,5 +214,76 @@ mod tests {
         assert!(e.message().contains("has no field `nope`"), "{e}");
         let e = compile_script("requests.listener").unwrap_err();
         assert!(e.message().contains("is undefined"), "{e}");
+    }
+
+    fn hash_of(v: &Value) -> u64 {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    }
+
+    /// A value object that went through an `if`/array join with its value
+    /// type is still returned as its value.
+    #[tokio::test]
+    async fn joined_objects_are_returned_as_values() {
+        // access-log format
+        let log = compile_script(r#"`dst=${if true then request.target else ""}`"#).unwrap();
+        assert_eq!(log.output_type(), &Type::String);
+        let v = log.eval(&script_globals(props())).await.unwrap();
+        assert_eq!(v, "dst=example.com:443".into());
+        let log = compile_script(r#"if true then request.target else """#).unwrap();
+        assert_eq!(log.output_type(), &Type::String);
+        let v = log.eval(&script_globals(props())).await.unwrap();
+        assert_eq!(String::try_from(v).unwrap(), "example.com:443");
+        // hashBy: hashes like `request.target` used directly
+        let joined = eval(r#"if request.listener == "http" then request.target else """#).await;
+        let direct = eval("request.target").await;
+        assert_eq!(joined, Value::from("example.com:443"));
+        assert_eq!(hash_of(&joined), hash_of(&direct));
+        let arr = eval(r#"[if true then request.target else "", "x"]"#).await;
+        assert_eq!(
+            arr,
+            Value::array(vec!["example.com:443".into(), "x".into()])
+        );
+        let tup = eval(r#"(1, if true then request.source else "")"#).await;
+        assert_eq!(
+            tup,
+            Value::tuple(vec![1.into(), "192.168.1.23:51234".into()])
+        );
+        // comparisons and builtins see the value as well
+        assert_eq!(
+            eval(r#"[if true then request.target else ""] == ["example.com:443"]"#).await,
+            true.into()
+        );
+        assert_eq!(
+            eval(r#""example.com:443" _: [if true then request.target else ""]"#).await,
+            true.into()
+        );
+        assert_eq!(
+            eval(r#"join([if true then request.target else ""], ",")"#).await,
+            "example.com:443".into()
+        );
+        assert_eq!(
+            eval(r#"to_string([if true then request.target else ""])"#).await,
+            r#"["example.com:443"]"#.into()
+        );
+    }
+
+    /// A host function called through an `any` value with the wrong
+    /// arguments is an evaluation error, not a panic.
+    #[tokio::test]
+    async fn dynamic_host_calls_are_checked() {
+        let prog =
+            compile_script("let yes(f) = true in find([cidr_match], yes)() == true").unwrap();
+        assert_eq!(prog.output_type(), &Type::Boolean);
+        let e = prog.eval(&script_globals(props())).await.unwrap_err();
+        assert!(e.to_string().contains("expects 2 arguments, got 0"), "{e}");
+        let prog =
+            compile_script("let yes(f) = true in find([cidr_match], yes)(1, 2) == true").unwrap();
+        let e = prog.eval(&script_globals(props())).await.unwrap_err();
+        assert!(e.to_string().contains("argument 1 of `cidr_match`"), "{e}");
+        // the implementation itself does not index blindly
+        assert!(CidrMatch.call(vec![]).await.is_err());
+        assert!(CidrMatch.call(vec![1.into(), 2.into()]).await.is_err());
     }
 }

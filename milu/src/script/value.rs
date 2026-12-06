@@ -11,6 +11,7 @@ use async_trait::async_trait;
 
 use super::builtins::Builtin;
 use super::eval::{Code, Frame};
+use super::types::Type;
 
 /// Maximum nesting of runtime data: arrays and tuples in each other, and
 /// closures in the frames they capture. Dropping, comparing, hashing and
@@ -73,11 +74,11 @@ pub enum Function {
 pub struct HostFn {
     pub(crate) name: String,
     pub(crate) imp: Box<dyn HostFunction>,
-    /// Per parameter: whether host objects in the argument are replaced by
-    /// their values before the call (see [`Env::with_function`]).
+    /// Declared parameter types; arguments are checked and converted
+    /// against them before the call (see [`Env::with_function`]).
     ///
     /// [`Env::with_function`]: super::Env::with_function
-    pub(crate) coerce: Vec<bool>,
+    pub(crate) params: Vec<Type>,
 }
 
 /// A user function together with the scope it was defined in.
