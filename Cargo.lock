@@ -2415,6 +2415,7 @@ dependencies = [
  "h2",
  "hickory-resolver",
  "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",

@@ -367,7 +367,7 @@ The `httpx` listener is a unified HTTP listener that supports multiple HTTP prot
 >
 > With `http2.enable: true`, HTTP/2 is negotiated through ALPN (`h2`) on TLS listeners. On cleartext listeners, clients with prior knowledge (h2c) are detected from the HTTP/2 connection preface, and other connections are served as HTTP/1.1 on the same port. Over HTTP/2, `CONNECT` opens a tunnel; other requests (absolute `http://` URIs) are forwarded to the next hop as HTTP/1.1.
 >
-> Limitation: the listener does not send `100 Continue` on HTTP/2. A client that sends `Expect: 100-continue` proceeds with the body after its own wait, as RFC 9110 allows; the body is forwarded as soon as it arrives.
+> `Expect: 100-continue` is forwarded and the next hop's `100 Continue` is relayed to the client. `timeouts.idle` bounds the HTTP/2 handshake, ends an exchange when neither direction moves data for that long, and closes a connection that has had no open streams for that long; keepalive pings detect dead peers.
 
 -   **`type: httpx`**
 -   **Common Parameters**: `name`, `bind`.

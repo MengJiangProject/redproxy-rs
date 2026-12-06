@@ -47,6 +47,7 @@ hyper = { version = "1.10", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["full"] }
 h2 = "0.4"
 http = "1"
+http-body = "1"
 http-body-util = "0.1"
 
 # features quic

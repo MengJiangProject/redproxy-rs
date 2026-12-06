@@ -565,7 +565,7 @@ async fn h2c_context_is_not_locked_while_a_request_uploads() {
 }
 
 #[tokio::test]
-async fn h2c_split_cookies_are_joined_and_expect_is_not_forwarded() {
+async fn h2c_split_cookies_are_joined() {
     let origin = start_origin().await;
     let proxy = start_proxy().await;
     let mut client = h2_client(proxy.addr).await;
@@ -575,14 +575,12 @@ async fn h2c_split_cookies_are_joined_and_expect_is_not_forwarded() {
         .uri(format!("http://{origin}/cookies"))
         .header("cookie", "a=1")
         .header("cookie", "b=2")
-        .header("expect", "100-continue")
         .body(body(b"payload"))
         .unwrap();
     let resp = client.send_request(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let text = text(resp).await;
     assert!(text.contains("cookie-fields=1 cookie=a=1; b=2"), "{text}");
-    assert!(text.contains("expect=-"), "{text}");
     assert!(text.contains("body-bytes=7"), "{text}");
 }
 
@@ -607,4 +605,54 @@ async fn h2c_connection_without_a_request_is_closed_after_the_timeout() {
     })
     .await
     .expect("connection without a request was kept open");
+}
+
+#[tokio::test]
+async fn h2c_relays_100_continue_from_the_origin() {
+    let origin = start_origin().await;
+    let proxy = start_proxy().await;
+
+    let stream = TcpStream::connect(proxy.addr).await.unwrap();
+    let (mut client, connection) = h2::client::handshake(stream).await.unwrap();
+    tokio::spawn(connection);
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{origin}/continue"))
+        .header("expect", "100-continue")
+        .header("content-length", "7")
+        .body(())
+        .unwrap();
+    let (mut response, mut body) = client.send_request(req, false).unwrap();
+
+    // The client sends nothing until it is told to continue
+    let informational = tokio::time::timeout(
+        Duration::from_secs(3),
+        std::future::poll_fn(|cx| response.poll_informational(cx)),
+    )
+    .await
+    .expect("no 100 Continue relayed")
+    .expect("stream ended without an informational response")
+    .unwrap();
+    assert_eq!(informational.status(), StatusCode::CONTINUE);
+
+    body.send_data(Bytes::from_static(b"payload"), true)
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut recv = response.into_body();
+    let mut text = Vec::new();
+    while let Some(chunk) = recv.data().await {
+        let chunk = chunk.unwrap();
+        let _ = recv.flow_control().release_capacity(chunk.len());
+        text.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&text);
+    assert!(
+        text.contains("expect=100-continue") && text.contains("body-bytes=7"),
+        "{text}"
+    );
 }
