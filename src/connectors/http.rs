@@ -303,6 +303,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stored_connect_request_still_sends_upstream_connect() {
+        // The httpx listener stores CONNECT requests too; they must not take the forward path
+        let mock_ops = Arc::new(MockSocketOps::new_with_builder(|| {
+            http_connect_stream("example.com", 443)
+        }));
+        let connector = Arc::new(create_test_connector(
+            "192.0.2.10".to_string(),
+            8080,
+            None,
+            false,
+            mock_ops,
+        ));
+        let target = TargetAddress::DomainPort("example.com".to_string(), 443);
+        let ctx = create_test_context(target, Feature::TcpForward).await;
+        ctx.write()
+            .await
+            .set_http_request(crate::protocols::http::HttpRequest::new(
+                crate::protocols::http::HttpMethod::Connect,
+                "example.com:443".to_string(),
+                crate::protocols::http::HttpVersion::Http1_1,
+            ));
+        connector.connect(ctx.clone()).await.unwrap();
+        // Dropping the mock checks that the scripted CONNECT exchange happened
+        drop(ctx.write().await.take_server_stream());
+    }
+
+    #[tokio::test]
+    async fn forward_path_exposes_credentials_to_the_httpx_callback() {
+        use crate::protocols::http::context_ext::HttpContextExt;
+        // Forward path: no CONNECT, the listener callback writes the request itself
+        let mock_ops = Arc::new(MockSocketOps::new_with_builder(|| {
+            StreamScript::new().build()
+        }));
+        let mut connector =
+            create_test_connector("192.0.2.10".to_string(), 8080, None, false, mock_ops);
+        connector.auth = Some(HttpAuthData {
+            username: "u".to_string(),
+            password: "p".to_string(),
+        });
+        let target = TargetAddress::DomainPort("example.com".to_string(), 80);
+        let ctx = create_test_context(target, Feature::TcpForward).await;
+        ctx.write()
+            .await
+            .set_http_request(crate::protocols::http::HttpRequest::new(
+                crate::protocols::http::HttpMethod::Get,
+                "http://example.com/".to_string(),
+                crate::protocols::http::HttpVersion::Http1_1,
+            ));
+        Arc::new(connector).connect(ctx.clone()).await.unwrap();
+        let c = ctx.read().await;
+        assert!(c.http_forward_proxy());
+        assert_eq!(c.http_proxy_auth(), Some("u:p"));
+    }
+
+    #[tokio::test]
     async fn test_http_connector_connection_success() {
         let mock_ops = Arc::new(MockSocketOps::new_with_builder(|| {
             http_connect_stream("httpbin.org", 80)
@@ -392,9 +447,9 @@ mod tests {
         // Add an HTTP request to the context (simulating HTTP forward proxy scenario)
         {
             let mut ctx_lock = ctx.write().await;
-            let http_request = crate::common::http::HttpRequest::new("GET", "/")
+            let http_request = crate::common::http::HttpRequestV1::new("GET", "/")
                 .with_header("Host", "httpbin.org");
-            ctx_lock.set_http_request(http_request);
+            ctx_lock.set_http_request_v1(http_request);
         }
 
         // Connect should still use CONNECT tunneling because force_connect = true
@@ -704,9 +759,9 @@ udpProtocol: "rfc9298"
         // Add an HTTP request to the context
         {
             let mut ctx_lock = ctx.write().await;
-            let http_request = crate::common::http::HttpRequest::new("GET", "/")
+            let http_request = crate::common::http::HttpRequestV1::new("GET", "/")
                 .with_header("Host", "httpbin.org");
-            ctx_lock.set_http_request(http_request);
+            ctx_lock.set_http_request_v1(http_request);
         }
 
         // Connect should use HTTP forward proxy (no CONNECT tunneling)

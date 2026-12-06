@@ -1,7 +1,7 @@
 listeners:
   - name: quic-listener
     type: quic
-    bind: "0.0.0.0:8443"
+    bind: "[::]:8443"
     tls:
       cert: "/config/generated/server.crt"
       key: "/config/generated/server.key"

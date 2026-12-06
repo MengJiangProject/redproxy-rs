@@ -5,6 +5,20 @@ All notable changes to redproxy-rs will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`httpx` listener and connector**: unified HTTP/1.1 implementation with keep-alive, CONNECT tunnels, forward proxying, WebSocket upgrade handling and proxy authentication. HTTP/2 and HTTP/3 are not implemented yet and are rejected at configuration load time.
+
+### Changed
+- Updated all locked dependencies; adapted to rand 0.10.
+- **Breaking**: `http` and `httpx` listeners only accept proxy credentials in `Proxy-Authorization`. The fallback to `Authorization` is removed, because that header was also forwarded to the origin server and leaked the proxy credentials. 407 responses now include `Proxy-Authenticate: Basic realm="redproxy"`.
+
+- `http` listener no longer forwards the client's `Proxy-Authorization` header. It was sent on to the origin or upstream proxy; when the next hop is an upstream proxy, the connector's configured credentials are sent instead.
+
+### Fixed
+- `http` connector: CONNECT requests from an `httpx` listener are sent upstream as CONNECT instead of taking the forward-proxy path (HTTPS through this combination failed).
+
 ## [0.10.0] - 2025-09-07
 
 ### Added
