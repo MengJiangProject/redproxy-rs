@@ -660,6 +660,12 @@ fn depth_limit_is_stack_safe_on_2mib_thread() {
         "let f(n) = if n == 0 then 0 else to_integer(to_string(f(n-1))) in f(100000)",
         "let a = a in a",
         "let a = b; b = a in a",
+        // Structural comparison of a self-referential value: element evaluation
+        // releases its frames before `values_equal` recurses (PR #729 review).
+        "let a = (a, 1) in a == a",
+        "let a = (a, 1) in a != a",
+        "let a = [a] in a == a",
+        "let a = (a, 1) in (a, 2) _: [a]",
     ];
     let parsed: Vec<Value> = inputs.iter().map(|i| parse(i).unwrap()).collect();
     std::thread::Builder::new()

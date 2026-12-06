@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc; // For IsMemberOf if it takes Arc<Vec<Value>>
 
-use crate::script::{Callable, Evaluatable, ScriptContextRef, Type, Value}; // Added Evaluatable
+use crate::script::{Callable, EvalFrame, Evaluatable, ScriptContextRef, Type, Value, eval_root};
 
 // Note: The function! and function_head! macros are defined in stdlib/mod.rs
 
@@ -148,6 +148,13 @@ pub fn values_equal<'a>(
     b: &'a Value,
 ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
     Box::pin(async move {
+        // Hold an evaluation frame across the whole comparison, including the recursive
+        // calls below. Evaluating an element releases its own frames before we recurse,
+        // so without this a self-referential value such as `let a = (a, 1) in a == a`
+        // would recurse here forever, unseen by MAX_EVAL_DEPTH, and overflow the stack.
+        let Some(_frame) = EvalFrame::enter(None)? else {
+            return eval_root(values_equal(ctx, a, b)).await;
+        };
         match (a, b) {
             (Value::Integer(x), Value::Integer(y)) => Ok(x == y),
             (Value::String(x), Value::String(y)) => Ok(x == y),
