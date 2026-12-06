@@ -161,7 +161,23 @@ fn split_absolute(target: &str, asterisk: bool) -> Option<(String, String)> {
 /// absolute-form towards a proxy (with our credentials), joins split `Cookie` fields,
 /// and adds this hop to `Via` and `X-Forwarded-For`.
 pub fn prepare_request<H: RequestHead>(head: &mut H, hop: &Hop<'_>, options: WireOptions) {
+    // TE is hop-by-hop, but this proxy relays trailers on both sides, so the client's
+    // support for them is announced to the next hop again
+    let accepts_trailers = head
+        .values("te")
+        .iter()
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("trailers"));
+
     strip_hop_by_hop(head, options);
+
+    if accepts_trailers {
+        head.set("te", "trailers".to_string());
+        // A sender of TE lists it in Connection (RFC 9110 section 10.1.4)
+        let mut connection = head.values("connection");
+        connection.push("TE".to_string());
+        head.set("connection", connection.join(", "));
+    }
 
     let cookies = head.values("cookie");
     if cookies.len() > 1 {
@@ -485,6 +501,22 @@ mod tests {
     }
 
     #[test]
+    fn trailer_support_is_announced_again_to_the_next_hop() {
+        let mut r = h1(
+            "http://example.com/",
+            &[("TE", "trailers, deflate"), ("Connection", "TE")],
+        );
+        prepare_request(&mut r, &hop(NextHop::Origin), WireOptions::REFRAMED);
+        assert_eq!(r.values("te"), ["trailers"]);
+        assert_eq!(r.values("connection"), ["TE"]);
+
+        // Other transfer codings are not passed on
+        let mut r = h1("http://example.com/", &[("TE", "deflate")]);
+        prepare_request(&mut r, &hop(NextHop::Origin), WireOptions::REFRAMED);
+        assert!(r.values("te").is_empty());
+    }
+
+    #[test]
     fn hop_by_hop_fields_are_removed_including_connection_tokens() {
         let mut r = h1(
             "http://example.com/",
@@ -493,7 +525,7 @@ mod tests {
                 ("Keep-Alive", "timeout=5"),
                 ("Proxy-Connection", "keep-alive"),
                 ("X-Secret", "1"),
-                ("TE", "trailers"),
+                ("TE", "deflate"),
                 ("Transfer-Encoding", "chunked"),
                 ("X-Kept", "yes"),
             ],

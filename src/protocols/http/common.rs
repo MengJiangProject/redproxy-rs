@@ -88,31 +88,29 @@ pub fn build_request_uri(request: &HttpRequest, mode: RequestMode) -> String {
 pub fn set_connection_headers(request: &mut HttpRequest, ctx: &Context) {
     let protocol = ctx.http_protocol().unwrap_or("http/1.1");
 
-    // Check if this is a WebSocket upgrade request
-    if is_websocket_upgrade_request(request) {
+    let connection = if is_websocket_upgrade_request(request) {
         // Preserve Connection: Upgrade for WebSocket
-        request.set_header("Connection".to_string(), "Upgrade".to_string());
-        return;
-    }
-
-    match protocol {
-        "http/1.1" => {
-            if ctx.http_keep_alive() {
-                request.set_header("Connection".to_string(), "keep-alive".to_string());
-            } else {
-                request.set_header("Connection".to_string(), "close".to_string());
+        "Upgrade"
+    } else {
+        match protocol {
+            "http/1.1" if ctx.http_keep_alive() => "keep-alive",
+            "h2" | "h3" => {
+                // HTTP/2 and HTTP/3 don't use Connection header
+                request.remove_header("Connection");
+                request.remove_header("Keep-Alive");
+                return;
             }
+            // Not keep-alive, or an unknown protocol: close for safety
+            _ => "close",
         }
-        "h2" | "h3" => {
-            // HTTP/2 and HTTP/3 don't use Connection header
-            request.remove_header("Connection");
-            request.remove_header("Keep-Alive");
-        }
-        _ => {
-            // Unknown protocol - default to close for safety
-            request.set_header("Connection".to_string(), "close".to_string());
-        }
-    }
+    };
+    // A request that carries TE lists it in Connection (RFC 9110 section 10.1.4)
+    let value = if request.get_header("TE").is_some() {
+        format!("{}, TE", connection)
+    } else {
+        connection.to_string()
+    };
+    request.set_header("Connection".to_string(), value);
 }
 
 /// Extract target address from HTTP request for connection establishment

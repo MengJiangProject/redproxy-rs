@@ -987,3 +987,51 @@ async fn h2c_upload_continues_after_an_early_complete_response() {
         .unwrap();
     assert_eq!(got, 7, "the upload was cut off after the response");
 }
+
+/// Origin that sends a response trailer (hyper only does when the request has TE: trailers)
+async fn start_trailer_origin() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service =
+                    hyper::service::service_fn(|_req: Request<hyper::body::Incoming>| async {
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("x-digest", "xyz".parse().unwrap());
+                        let frames = futures::stream::iter([
+                            Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"data"))),
+                            Ok(Frame::trailers(trailers)),
+                        ]);
+                        let mut response = hyper::Response::new(StreamBody::new(frames));
+                        response
+                            .headers_mut()
+                            .insert("trailer", "x-digest".parse().unwrap());
+                        Ok::<_, Infallible>(response)
+                    });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn h2c_response_trailers_reach_a_client_that_accepts_them() {
+    let origin = start_trailer_origin().await;
+    let proxy = start_proxy().await;
+    let mut client = h2_client(proxy.addr).await;
+
+    let req = Request::builder()
+        .uri(format!("http://{origin}/trailers"))
+        .header("te", "trailers")
+        .body(body(b""))
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    let collected = resp.into_body().collect().await.unwrap();
+    let trailers = collected.trailers().cloned().expect("no trailers relayed");
+    assert_eq!(trailers.get("x-digest").unwrap(), "xyz");
+    assert_eq!(&collected.to_bytes()[..], b"data");
+}
