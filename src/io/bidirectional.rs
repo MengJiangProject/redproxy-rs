@@ -169,7 +169,11 @@ impl BidirectionalCopy {
                 // Copy A -> B using raw streams (only if not EOF)
                 result = raw_stream_a.read(&mut buf_a_to_b), if !a_eof => {
                     match result? {
-                        0 => a_eof = true, // EOF on A
+                        0 => {
+                            // EOF on A: pass the half-close on to B
+                            a_eof = true;
+                            half_close(raw_stream_b.shutdown().await);
+                        }
                         n => {
                             raw_stream_b.write_all(&buf_a_to_b[..n]).await?;
                             total_a_to_b += n as u64;
@@ -182,7 +186,11 @@ impl BidirectionalCopy {
                 // Copy B -> A using raw streams (only if not EOF)
                 result = raw_stream_b.read(&mut buf_b_to_a), if !b_eof => {
                     match result? {
-                        0 => b_eof = true, // EOF on B
+                        0 => {
+                            // EOF on B: pass the half-close on to A
+                            b_eof = true;
+                            half_close(raw_stream_a.shutdown().await);
+                        }
                         n => {
                             raw_stream_a.write_all(&buf_b_to_a[..n]).await?;
                             total_b_to_a += n as u64;
@@ -291,7 +299,10 @@ impl BidirectionalCopy {
                 // Splice A -> B
                 result = async_splice(&mut splice_a_to_b.0, &splice_a_to_b.2.1, splice_a_to_b.3, true), if !a_eof => {
                     match result? {
-                        0 => a_eof = true, // EOF on A
+                        0 => {
+                            a_eof = true;
+                            half_close(shutdown_write(&splice_a_to_b.1));
+                        }
                         bytes_read => {
                             async_splice(&mut splice_a_to_b.2.0, &splice_a_to_b.1, bytes_read, false).await?;
                             final_a_to_b += bytes_read as u64;
@@ -303,7 +314,10 @@ impl BidirectionalCopy {
                 }
                 result = async_splice(&mut splice_b_to_a.0, &splice_b_to_a.2.1, splice_b_to_a.3, true), if !b_eof => {
                     match result? {
-                        0 => b_eof = true, // EOF on B
+                        0 => {
+                            b_eof = true;
+                            half_close(shutdown_write(&splice_b_to_a.1));
+                        }
                         bytes_read => {
                             async_splice(&mut splice_b_to_a.2.0, &splice_b_to_a.1, bytes_read, false).await?;
                             final_b_to_a += bytes_read as u64;
@@ -335,6 +349,22 @@ impl BidirectionalCopy {
 
         Ok((final_a_to_b, final_b_to_a))
     }
+}
+
+/// The peer may already be gone when its half is closed; the other direction still runs
+fn half_close(result: std::io::Result<()>) {
+    if let Err(e) = result {
+        tracing::debug!("closing the write half after EOF: {}", e);
+    }
+}
+
+/// Close the write half of a socket that is written with splice
+#[cfg(target_os = "linux")]
+fn shutdown_write<T: std::os::fd::AsRawFd>(
+    fd: &tokio::io::unix::AsyncFd<T>,
+) -> std::io::Result<()> {
+    nix::sys::socket::shutdown(fd.get_ref().as_raw_fd(), nix::sys::socket::Shutdown::Write)
+        .map_err(std::io::Error::from)
 }
 
 #[cfg(test)]
@@ -954,5 +984,56 @@ mod tests {
 
         assert_eq!(&*write_data_tiny.lock().unwrap(), &empty_data);
         assert_eq!(&*write_data_empty.lock().unwrap(), &tiny_data);
+    }
+
+    /// A connected TCP pair: (the end given to the copy, the far end)
+    async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (near, far) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        (near.unwrap(), far.unwrap().0)
+    }
+
+    async fn within<F: std::future::Future>(f: F) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(5), f)
+            .await
+            .expect("timed out: EOF was not passed on")
+    }
+
+    async fn half_close_is_passed_on(use_splice: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, mut client) = tcp_pair().await;
+        let (b, mut server) = tcp_pair().await;
+        let mut copy = BidirectionalCopy::new(
+            BufferedStream::new(Box::new(a)),
+            BufferedStream::new(Box::new(b)),
+        );
+        copy.use_splice = use_splice;
+        let copy = tokio::spawn(copy.execute());
+
+        // The client finishes sending: the server sees EOF, and can still answer
+        client.write_all(b"request").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut request = Vec::new();
+        within(server.read_to_end(&mut request)).await.unwrap();
+        assert_eq!(request, b"request");
+        server.write_all(b"response").await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        within(client.read_to_end(&mut response)).await.unwrap();
+        assert_eq!(response, b"response");
+        let (up, down) = within(copy).await.unwrap().unwrap();
+        assert_eq!((up, down), (7, 8));
+    }
+
+    #[tokio::test]
+    async fn eof_is_passed_on_as_a_half_close() {
+        half_close_is_passed_on(false).await;
+    }
+
+    #[tokio::test]
+    async fn eof_is_passed_on_as_a_half_close_with_splice() {
+        // Splice is only used on Linux; elsewhere this runs the plain copy again
+        half_close_is_passed_on(true).await;
     }
 }

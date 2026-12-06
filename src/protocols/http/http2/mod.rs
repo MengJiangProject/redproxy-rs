@@ -19,6 +19,8 @@ use crate::protocols::http::HttpVersion;
 use crate::protocols::http::multiplexed::{AbortOnDrop, ListenerShared, handle_stream};
 use crate::protocols::http::stream::{RecvError, RecvHalf, SendHalf};
 
+pub mod client;
+
 /// The client connection preface that starts every HTTP/2 connection (RFC 9113 section 3.4)
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 

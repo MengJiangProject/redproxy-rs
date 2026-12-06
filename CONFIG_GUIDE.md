@@ -802,7 +802,7 @@ connectors:
 
 The `httpx` connector is an advanced HTTP proxy connector that supports modern HTTP protocols (HTTP/1.1, HTTP/2, HTTP/3) with connection pooling, advanced configuration options, and WebSocket upgrade handling.
 
-> **Status**: only `protocol.type: "http/1.1"` is implemented. `h2`, `h3` and `http1-over-quic` are rejected when the configuration is loaded. They are planned.
+> **Status**: `protocol.type: "http/1.1"` and `"h2"` are implemented. `h3` and `http1-over-quic` are rejected when the configuration is loaded. They are planned.
 
 -   **`type: httpx`**
 -   `server` (string): The hostname or IP address of the upstream HTTP proxy server.
@@ -816,8 +816,10 @@ The `httpx` connector is an advanced HTTP proxy connector that supports modern H
             -   *Default value*: `true`.
     -   **HTTP/2 Configuration**:
         -   `type: "h2"`
-        -   `max_concurrent_streams` (integer, optional): Maximum concurrent streams per connection.
-        -   `settings` (object, optional): HTTP/2 settings frame parameters.
+        -   Every request is sent as a `CONNECT` stream (RFC 9113 section 8.5) on a connection shared with other requests; plain HTTP requests go through the tunnel to the origin, as with HTTP/1.1 and `enable_forward_proxy: false`. `enable_forward_proxy: true` is rejected.
+        -   With `tls`, the connector offers ALPN `h2`. Without `tls`, it speaks HTTP/2 with prior knowledge (h2c).
+        -   `max_concurrent_streams` (integer, optional, at least 1): Maximum tunnels per connection. The server's `SETTINGS_MAX_CONCURRENT_STREAMS` also applies; the lower limit wins.
+        -   `settings` (object, optional): HTTP/2 settings sent to the proxy: `header_table_size`, `max_frame_size` (16384 to 16777215), `initial_window_size` (at most 2147483647). Values outside these limits are rejected when the configuration is loaded. Server push is always disabled.
     -   **HTTP/3 Configuration**:
         -   `type: "h3"`
         -   `quic` (object, optional): QUIC connection settings.
@@ -830,6 +832,7 @@ The `httpx` connector is an advanced HTTP proxy connector that supports modern H
     -   *Default value*: `false`.
     -   When `true`, supports both HTTP CONNECT tunneling and HTTP forward proxy requests.
     -   When `false`, only supports HTTP CONNECT tunneling.
+    -   Only supported with `http/1.1`.
 -   `intercept_websocket_upgrades` (boolean, optional): Intercepts WebSocket upgrade requests and routes them through HTTP CONNECT tunneling.
     -   *Default value*: `false`.
     -   When `true`, requests containing WebSocket upgrade headers (`Upgrade: websocket`) are automatically tunneled through HTTP CONNECT instead of being forwarded as regular HTTP requests.
@@ -840,14 +843,33 @@ The `httpx` connector is an advanced HTTP proxy connector that supports modern H
     -   `enable` (boolean, optional): Enable connection pooling.
         -   *Default value*: `true`.
     -   `max_connections` (integer, optional): Maximum connections per target host.
-        -   *Default value*: `50`.
+        -   *Default value*: `100`.
+        -   With `h2`: connections opened to the proxy before new tunnels share a full connection (their streams then wait until the server allows another one).
     -   `idle_timeout_secs` (integer, optional): Idle timeout for pooled connections in seconds.
-        -   *Default value*: `30`.
+        -   *Default value*: `60`.
+        -   With `h2`: a connection without tunnels for this long is closed; `0` keeps it open. With `enable: false`, each tunnel has its own connection, closed with the tunnel.
 -   `tls` (object, optional): TLS configuration for HTTPS proxy connections. Structure is similar to other TLS configurations with `insecure`, `ca`, `auth`, etc.
 -   `connect_timeout_secs` (integer, optional): Connection timeout in seconds.
     -   *Default value*: `10`.
 -   `resolve_timeout_secs` (integer, optional): DNS resolution timeout in seconds.
     -   *Default value*: `5`.
+
+HTTP/2 example:
+```yaml
+connectors:
+  - name: httpx-h2
+    type: httpx
+    server: "proxy.example.com"
+    port: 443
+    protocol:
+      type: "h2"
+      max_concurrent_streams: 100
+    tls:
+      insecure: false
+    auth:
+      username: "user"
+      password: "secret"
+```
 
 Example:
 ```yaml

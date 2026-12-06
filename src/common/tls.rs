@@ -355,6 +355,9 @@ pub struct TlsClientConfig {
     client_config: Option<Arc<ClientConfig>>,
     #[serde(default)]
     disable_early_data: bool,
+    /// ALPN protocols offered, set by the connector for its protocol before `init`
+    #[serde(skip)]
+    alpn_protocols: Vec<Vec<u8>>,
 }
 
 impl TlsClientConfig {
@@ -463,12 +466,17 @@ impl TlsClientConfig {
             builder.with_no_client_auth()
         };
 
-        // ALPN protocols are managed internally by protocol handlers
-        // Client config uses default ALPN negotiation
+        let mut config = config;
+        config.alpn_protocols = self.alpn_protocols.clone();
 
         let config = Arc::new(config);
         self.client_config = Some(config);
         Ok(())
+    }
+
+    /// Protocols to offer with ALPN; takes effect at the next `init`
+    pub fn set_alpn_protocols(&mut self, protocols: Vec<Vec<u8>>) {
+        self.alpn_protocols = protocols;
     }
 
     pub fn connector(&self) -> Result<TlsConnector> {
