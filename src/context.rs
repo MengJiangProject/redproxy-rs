@@ -382,6 +382,12 @@ impl ContextStatistics {
         self.last_read
             .store(SystemTime::now().unix_timestamp(), Ordering::Relaxed)
     }
+    /// Record activity without transferring data, e.g. when a new phase of an exchange
+    /// starts after a period in which only the other direction was busy
+    pub fn mark_active(&self) {
+        self.last_read
+            .store(SystemTime::now().unix_timestamp(), Ordering::Relaxed)
+    }
     pub fn is_timeout(&self, timeout: Duration) -> bool {
         if timeout.is_zero() {
             return false;

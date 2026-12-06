@@ -1663,6 +1663,32 @@ mod response_handling {
         );
     }
 
+    #[test(tokio::test)]
+    async fn chunked_response_after_long_quiet_period_is_not_timed_out() {
+        // idle timeout 1s; the server side was quiet for 2s (e.g. during a long upload)
+        let h = harness(get(HttpMethod::Get), 1).await;
+        let Harness {
+            ctx,
+            mut client,
+            mut origin,
+        } = h;
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        let io = tokio::spawn(async move { http_io_loop(ctx, &IoParams::default()).await });
+        origin
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        origin.write_all(b"2\r\nok\r\n0\r\n\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), io)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("response must not be cut off by stale idle accounting");
+        let out = read_until_contains(&mut client, "0\r\n\r\n", Duration::from_secs(1)).await;
+        assert!(out.contains("2\r\nok\r\n"), "{out}");
+    }
+
     #[test]
     fn framing_rules() {
         let resp = |status: u16, headers: &[(&str, &str)]| {

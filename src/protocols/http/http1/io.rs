@@ -241,6 +241,9 @@ async fn forward_chunked_body(
     let mut buffer = BytesMut::with_capacity(params.buffer_size);
     buffer.resize(params.buffer_size, 0);
     let mut interval = tokio::time::interval(Duration::from_secs(1));
+    // The body starts now. Without this, time spent in the other direction (for example a
+    // long upload before this response) would count as inactivity of this direction.
+    stats.stat.mark_active();
 
     loop {
         let chunk_size_line = read_line_bounded(
