@@ -57,7 +57,8 @@ Milu supports the following fundamental data types:
             -   `\` followed by whitespace: Consumes the backslash and all subsequent whitespace until a non-whitespace character (e.g., `"a\   b"` becomes `"ab"`).
     -   **Template Strings**: Enclosed in backticks (`` ` ``). Allow for embedding expressions.
         -   Example: `` `Hello, ${name}!` ``
-        -   Embedded expressions: `${expression}`. The `expression` is any valid Milu expression; whitespace and comments around it are allowed (`${ name }`).
+        -   Embedded expressions: `${expression}`. The `expression` is any Milu expression of type string (or a host object that stands for a string, such as `request.target`); whitespace and comments around it are allowed (`${ name }`). Other types are a compile error (`template interpolation: expected string, got integer`); convert them with `to_string`.
+        -   Examples: `` `a${"b"}c` `` evaluates to `"abc"`, `` `1 + 1 = ${to_string(1 + 1)}` `` evaluates to `"1 + 1 = 2"`, `` `x${1}` `` fails with `expected string, got integer`, and `` `cost: \$5, ${ "ok" /* note */ }` `` evaluates to `"cost: $5, ok"`.
         -   Escape sequences within template strings:
             -   Same as standard strings (`\n`, `\t`, `\u{XXXX}`, etc.).
             -   Additionally: `\\`` (for a literal backtick), `\$` (for a literal dollar sign not starting an expression).
@@ -96,9 +97,9 @@ Milu supports a rich set of operators with defined precedence and associativity.
 | Precedence | Operator             | Associativity | Syntax Example(s)        | Notes                                      |
 |------------|----------------------|---------------|--------------------------|--------------------------------------------|
 | 99         | Grouping             | N/A           | `(expression)`           | Used to control evaluation order.          |
-| 8          | Member Access        | left-to-right | `object.property`        | Access property of NativeObject.           |
+| 8          | Member Access        | left-to-right | `object.property`        | Field of a host object.                    |
 | 8          | Tuple Index          | left-to-right | `my_tuple.0`, `my_tuple.1` | Accesses element at 0-based index N. e.g., `(10, "hi").0` is `10`, `(10, "hi").1` is `"hi"`. |
-| 8          | Array/Index Access   | left-to-right | `array[index]`           | Access element of Array or Indexable NativeObject. 0-based index. |
+| 8          | Array/Index Access   | left-to-right | `array[index]`           | Element of an array. 0-based; negative counts from the end. Only arrays can be indexed. |
 | 8          | Function Call        | left-to-right | `func(arg1, arg2)`       | Calls a function.                          |
 | 7          | Logical NOT          | right-to-left | `!condition`             |                                            |
 | 7          | Bitwise NOT          | right-to-left | `~integer`               |                                            |
@@ -230,14 +231,14 @@ Milu provides conditional evaluation through `if-then-else` expressions.
     -   `index` is 0-based.
     -   Negative indices are supported: `-1` refers to the last element, `-2` to the second last, and so on.
     -   Accessing an out-of-bounds index results in a runtime error.
-    -   Example: `let arr = [10, 20, 30] in arr[1]` (evaluates to `20`), `arr[-1]` (evaluates to `30`).
+    -   Examples: `let arr = [10, 20, 30] in arr[1]` evaluates to `20`, and `let arr = [10, 20, 30] in arr[-1]` evaluates to `30`.
 
 -   **Tuple Element Access**:
     -   Syntax: `my_tuple.N` (e.g., `my_tuple.0`, `my_tuple.1`)
     -   Description: Accesses the element at the 0-based position `N` in the tuple.
-    -   Example: `let t = (10, "x", true) in t.0` (evaluates to `10`), `t.1` (evaluates to `"x"`).
+    -   Examples: `let t = (10, "x", true) in t.0` evaluates to `10`, and `let t = (10, "x", true) in t.1` evaluates to `"x"`.
 
--   **Native Object Property Access**:
+-   **Host Object Field Access**:
     -   Syntax: `my_object.property_name`
     -   Example: `request.source.host`
 
@@ -277,7 +278,7 @@ Runtime errors that remain are those that depend on values: division by zero, in
 
 ## Part 2: Standard Library and Operators
 
-Milu provides a set of built-in operators and functions for common operations. Operators are the primary way to perform these actions. Underlying functions (like `Plus`, `Not`, etc.) implement these operators but are not typically called directly by name.
+Milu provides a set of built-in operators and functions for common operations. Operators are syntax, not functions: they cannot be passed as values (use a `let`-defined function such as `let add(a, b) = a + b in ...`). Some runtime error messages name the operation (`integer overflow in Plus`, `Shift amount for ShiftLeft ...`).
 
 ### 2.1. Unary Operators
 
@@ -286,21 +287,18 @@ Milu provides a set of built-in operators and functions for common operations. O
     -   Operand: `condition` must be a Boolean.
     -   Description: Returns the logical negation of the `condition`.
     -   Example: `!true` evaluates to `false`.
-    -   *(Internal function: `Not`)*
 
 -   **Bitwise NOT (`~`)**
     -   Syntax: `~integer`
     -   Operand: `integer` must be an Integer.
     -   Description: Returns the bitwise complement of the `integer`.
     -   Example: `~0` evaluates to `-1`.
-    -   *(Internal function: `BitNot`)*
 
 -   **Unary Negation (`-`)**
     -   Syntax: `-number`
     -   Operand: `number` must be an Integer.
     -   Description: Returns the negation of the `number`.
     -   Example: `-5` evaluates to `-5`; `-(-5)` evaluates to `5`.
-    -   *(Internal function: `Negative`)*
 
 ### 2.2. Arithmetic Operators
 
@@ -320,7 +318,6 @@ These operators work on Integer operands.
         -   `5 + 3` evaluates to `8`.
         -   `5 - 3` evaluates to `2`.
     -   Errors: division or remainder by zero, and any result that does not fit in a signed 64-bit integer (e.g. `9223372036854775807 + 1`, `(-9223372036854775807 - 1) / -1`, `-(-9223372036854775807 - 1)`), are runtime errors such as `integer overflow in Plus`. Unary negation is checked the same way.
-    -   *(Internal functions: `Multiply`, `Divide`, `Mod`, `Plus`, `Minus`)*
 
 ### 2.3. Bitwise Shift Operators
 
@@ -337,7 +334,6 @@ These operators work on Integer operands.
         -   `-8 >>> 1` evaluates to `9223372036854775804` (`(-8 as u64) >> 1`).
         -   `8 >>> 1` evaluates to `4`. (Same as `8 >> 1` for positive numbers).
     -   Errors: a shift amount outside `0..=63` is a runtime error (`Shift amount for ShiftLeft ...`). Shifting bits out of the value is not an overflow error.
-    -   *(Internal functions: `ShiftLeft`, `ShiftRight`, `ShiftRightUnsigned`)*
 
 ### 2.4. Comparison Operators
 
@@ -353,10 +349,11 @@ These operators compare two values. For `==` and `!=`, if types are different, t
     -   Return Type: Boolean.
     -   Examples:
         -   `5 > 3` evaluates to `true`.
+        -   `3 >= 3` evaluates to `true`; `3 <= 2` evaluates to `false`.
+        -   `"apple" < "banana"` evaluates to `true` (strings compare by Unicode code points); `false < true` evaluates to `true`.
         -   `"apple" == "apple"` evaluates to `true`.
         -   `5 == "5"` evaluates to `false` (different types).
         -   `5 != "5"` evaluates to `true`.
-    -   *(Internal functions: `Lesser`, `LesserOrEqual`, `Greater`, `GreaterOrEqual`, `Equal`, `NotEqual`)*
 
 ### 2.5. Regex Operators
 
@@ -366,14 +363,12 @@ These operators compare two values. For `==` and `!=`, if types are different, t
     -   Error: If `pattern` is an invalid regex (a compile error for a literal pattern, a runtime error for a computed one).
     -   A literal pattern is compiled once, when the program is compiled; a computed pattern (`text =~ p` where `p` is built at run time) is compiled on use and kept in a small per-program cache (16 patterns).
     -   Example: `"hello" =~ "^h"` evaluates to `true`.
-    -   *(Internal function: `Like`)*
 
 -   **Regex Not Match (`!~`)**: `text !~ pattern`
     -   Operands: `text` (String) and `pattern` (String, a valid regex).
     -   Description: Returns `true` if `text` does not match the regex `pattern`.
     -   Error: If `pattern` is an invalid regex.
     -   Example: `"hello" !~ "^h"` evaluates to `false`.
-    -   *(Internal function: `NotLike`)*
 
 ### 2.6. Membership Operator
 
@@ -382,7 +377,6 @@ These operators compare two values. For `==` and `!=`, if types are different, t
     -   Description: Checks if `element` is present in the `list`. Requires `element` to be of the same type as the elements in `list`.
     -   Example: `2 _: [1, 2, 3]` evaluates to `true`.
     -   Membership uses the same structural equality as `==`, so `[1, 2] _: [[0], [1, 2]]` and `(1, 2) _: [(3, 4), (1, 2)]` are `true`.
-    -   *(Internal function: `IsMemberOf`)*
 
 ### 2.7. Bitwise Logical Operators
 
@@ -397,7 +391,6 @@ These operators work on Integer operands.
         -   `5 & 3` (binary `101 & 011`) evaluates to `1`.
         -   `5 ^ 3` (binary `101 ^ 011`) evaluates to `6`.
         -   `5 | 3` (binary `101 | 011`) evaluates to `7`.
-    -   *(Internal functions: `BitAnd`, `BitXor`, `BitOr`)*
 
 ### 2.8. Logical Operators
 
@@ -412,53 +405,234 @@ These operators work on Boolean operands. They also have keyword aliases (`and`,
     -   Examples:
         -   `true && false` evaluates to `false`.
         -   `true or false` evaluates to `true`.
-    -   *(Internal functions: `And`, `Xor`, `Or`)*
 
 ### 2.9. Built-in Functions
 
-These functions are called by their names and do not have direct operator syntax.
+These functions are called by their names and do not have operator syntax. The reference below is generated from the builtin table in `milu/src/script/builtins.rs`, and every example in it is run by the tests.
 
--   **`to_string(value: Any) => String`**
-    -   Description: Converts any Milu value to its string representation.
+<!-- BEGIN GENERATED: builtins -->
+<!-- Rendered from milu/src/script/builtins.rs by milu::script::builtin_reference_markdown(). Do not edit by hand: run `MILU_BLESS=1 cargo test -p milu --test guide` to update. -->
+
+All parameters are required. In signatures, `T` and `U` stand for any type, `[T]` is an array of `T`, and `T => U` is a function taking a `T` and returning a `U` (a builtin, a host function or a function defined with `let`; builtins are values too, e.g. `map(xs, to_string)`). Indices count from 0, and positions in strings count Unicode characters, not bytes. Besides the errors listed, every builtin that builds a string or an array fails when the result exceeds the value limits (§1.6). A `let` binding with the name of a builtin shadows it.
+
+#### Conversion
+
+-   **`to_string(value: any) => string`**
+    -   Prints `value` as text: integers and booleans as written, strings quoted and escaped, arrays as `[a,b]` and tuples as `(a,b)` without spaces, printing nested values the same way. A host object that stands for a value is printed as that value. Note that a string is quoted too; strings can be concatenated with templates, `strcat` or `join` instead.
     -   Examples:
         -   `to_string(123)` evaluates to `"123"`.
-        -   `to_string(true)` evaluates to `"true"`.
-        -   `to_string([1, 2])` evaluates to `"[1,2]"`.
-        -   `to_string((1, "a"))` evaluates to `"(1,"a")"`.
+        -   `to_string("a")` evaluates to `"\"a\""`.
+        -   `to_string([(1, "a")])` evaluates to `"[(1,\"a\")]"`.
 
--   **`to_integer(value: String) => Integer`**
-    -   Description: Converts a string representation of an integer to an Integer type.
-    -   Error: If the string cannot be parsed into an integer.
-    -   Example: `to_integer("123")` evaluates to `123`.
+-   **`to_integer(text: string) => integer`**
+    -   Parses `text` as a decimal integer with an optional `+` or `-` sign. Whitespace, `_` separators and `0x`/`0o`/`0b` prefixes are not accepted.
+    -   Errors: `text` is not a decimal integer or does not fit in 64 bits: `failed to parse integer: <text>`.
+    -   Examples:
+        -   `to_integer("123")` evaluates to `123`.
+        -   `to_integer("-42")` evaluates to `-42`.
+        -   `to_integer("0x10")` fails with `failed to parse integer: 0x10`.
 
--   **`split(text: String, delimiter: String) => Array[String]`**
-    -   Description: Splits the `text` string by the `delimiter` string and returns an array of substrings.
+#### Strings
+
+-   **`split(text: string, separator: string) => [string]`**
+    -   Splits `text` at every occurrence of `separator`. Adjacent separators give empty strings, and an empty `text` gives `[""]`. An empty `separator` splits between all characters and adds an empty string at both ends.
     -   Examples:
         -   `split("a,b,c", ",")` evaluates to `["a", "b", "c"]`.
-        -   `split("apple", "")` evaluates to `["", "a", "p", "p", "l", "e", ""]`.
+        -   `split("a,,b", ",")` evaluates to `["a", "", "b"]`.
+        -   `split("ab", "")` evaluates to `["", "a", "b", ""]`.
 
--   **`strcat(parts: Array[String]) => String`**
-    -   Description: Concatenates an array of strings into a single string. Useful with template strings or `Split`.
-    -   Example: `strcat(["hello", " ", "world"])` evaluates to `"hello world"`.
+-   **`strcat(parts: [string]) => string`**
+    -   Concatenates the strings in `parts` without a separator. Use `join` for a separator or for elements that are not strings.
+    -   Examples:
+        -   `strcat(["hello", " ", "world"])` evaluates to `"hello world"`.
+        -   `strcat([])` evaluates to `""`.
 
--   **String functions** (all arguments are required):
-    -   `char_at(text, index) => String`, `char_code_at(text, index) => Integer`
-    -   `ends_with(text, search_string, length) => Boolean`, `starts_with(text, search_string, position) => Boolean`, `includes(text, search_string, position) => Boolean`, `index_of(text, search_value, from_index) => Integer`
-    -   `like(text, regex) => Boolean`, `not_like(text, regex) => Boolean` (same as `=~` / `!~`), `match_str(text, regex) => Array[String]` (the first match followed by its capture groups, or `[]`), `replace(text, pattern, replacement) => String`, `replace_regex(text, regex, replacement) => String`
-    -   `slice(text, begin_index, end_index) => String`, `substring(text, index_start, index_end) => String`, `lower_case(text)`, `upper_case(text)`, `trim(text) => String`
+-   **`char_at(text: string, index: integer) => string`**
+    -   The character at position `index` of `text`, as a one-character string. Positions count Unicode characters (not bytes) from 0. An index past the end gives `""`.
+    -   Errors: A negative `index`: `Index out of bounds: index cannot be negative`.
+    -   Examples:
+        -   `char_at("héllo", 1)` evaluates to `"é"`.
+        -   `char_at("abc", 5)` evaluates to `""`.
+        -   `char_at("abc", -1)` fails with `index cannot be negative`.
 
--   **Array functions** (`f` is any function value: a builtin, a host function or a user function):
-    -   `map(array, f) => Array`, `filter(array, f) => Array` (`f` returns a Boolean), `reduce(array, initial_value, f)`, `for_each(array, f) => Boolean`
-    -   `find(array, f)` (the first element for which `f` is true, or `false`; its type is `boolean` for boolean arrays and `any` otherwise), `find_index(array, f) => Integer` (`-1` if none)
-    -   `array_index_of(array, value, from_index) => Integer`, `array_includes(array, value, from_index) => Boolean`, `join(array, separator) => String`, `array_slice(array, begin_index, end_index) => Array`
-    -   Example: `let double(x) = x * 2 in map([1, 2, 3], double)` evaluates to `[2, 4, 6]`.
+-   **`char_code_at(text: string, index: integer) => integer`**
+    -   The Unicode code point of the character at position `index` of `text` (counting characters from 0), or `-1` if `index` is past the end.
+    -   Errors: A negative `index`: `Index out of bounds: index cannot be negative`.
+    -   Examples:
+        -   `char_code_at("abc", 0)` evaluates to `97`.
+        -   `char_code_at("😂", 0)` evaluates to `128514`.
+        -   `char_code_at("abc", 3)` evaluates to `-1`.
 
--   **`cidr_match(ip_address: String, cidr_pattern: String) => Boolean`**
-    -   Description: (Context-Specific, e.g., for Rule Filters) Checks if the given `ip_address` (string) falls within the specified `cidr_pattern` (string, e.g., "192.168.1.0/24").
-    -   Returns `false` if IP address or CIDR pattern is invalid.
-    -   Example: `cidr_match(request.source.host, "192.168.0.0/16")`
+-   **`ends_with(text: string, search: string, length: integer) => boolean`**
+    -   True if the first `length` characters of `text` end with `search`. A negative `length` counts as 0 and one past the end as the length of `text`, so a large `length` tests the whole string.
+    -   Examples:
+        -   `ends_with("hello", "lo", 5)` evaluates to `true`.
+        -   `ends_with("hello", "ll", 4)` evaluates to `true`.
+        -   `ends_with("hello", "lo", 3)` evaluates to `false`.
 
-*(Note: Some internal stdlib function names like `Index`, `Access`, `If`, `Scope` correspond to syntactic constructs (`[]`, `.`, `if/?:`, `let in`) and are not called directly by these names.)*
+-   **`includes(text: string, search: string, position: integer) => boolean`**
+    -   True if `search` occurs in `text` at or after character `position`. A negative `position` counts as 0.
+    -   Examples:
+        -   `includes("hello", "ell", 0)` evaluates to `true`.
+        -   `includes("hello", "ell", 2)` evaluates to `false`.
+
+-   **`index_of(text: string, search: string, from_index: integer) => integer`**
+    -   The character position of the first occurrence of `search` in `text` at or after `from_index`, or `-1` if there is none. A negative `from_index` counts as 0. An empty `search` is found at `from_index`, or at the end of `text` if `from_index` is past it.
+    -   Examples:
+        -   `index_of("hello", "l", 0)` evaluates to `2`.
+        -   `index_of("hello", "l", 3)` evaluates to `3`.
+        -   `index_of("hello", "x", 0)` evaluates to `-1`.
+
+-   **`replace(text: string, pattern: string, replacement: string) => string`**
+    -   Replaces the first occurrence of the plain string `pattern` (not a regex) in `text` with `replacement`. An empty `pattern` returns `text` unchanged. `replacement` is expanded like in `replace_regex`: `$0` is the matched text and `$$` is a literal `$`.
+    -   Examples:
+        -   `replace("a.b.c", ".", "-")` evaluates to `"a-b.c"`.
+        -   `replace("abc", "b", "[$0]")` evaluates to `"a[b]c"`.
+
+-   **`slice(text: string, begin_index: integer, end_index: integer) => string`**
+    -   The characters of `text` from `begin_index` up to, not including, `end_index`. Negative indices count from the end of `text`; the indices are then clamped to the length, and `begin_index >= end_index` gives `""`.
+    -   Examples:
+        -   `slice("hello", 1, 3)` evaluates to `"el"`.
+        -   `slice("hello", -3, -1)` evaluates to `"ll"`.
+        -   `slice("hello", 3, 1)` evaluates to `""`.
+
+-   **`starts_with(text: string, search: string, position: integer) => boolean`**
+    -   True if `search` occurs in `text` starting at character `position`. A negative `position` counts as 0.
+    -   Examples:
+        -   `starts_with("hello", "he", 0)` evaluates to `true`.
+        -   `starts_with("hello", "ll", 2)` evaluates to `true`.
+        -   `starts_with("hello", "ll", 0)` evaluates to `false`.
+
+-   **`substring(text: string, index_start: integer, index_end: integer) => string`**
+    -   The characters of `text` between `index_start` and `index_end`. Unlike `slice`, negative indices count as 0, and the indices are swapped if `index_start` is greater than `index_end`.
+    -   Examples:
+        -   `substring("hello", 1, 3)` evaluates to `"el"`.
+        -   `substring("hello", 3, 1)` evaluates to `"el"`.
+        -   `substring("hello", -2, 2)` evaluates to `"he"`.
+
+-   **`lower_case(text: string) => string`**
+    -   `text` in lower case, using the Unicode case mapping.
+    -   Examples:
+        -   `lower_case("HeLLo")` evaluates to `"hello"`.
+
+-   **`upper_case(text: string) => string`**
+    -   `text` in upper case, using the Unicode case mapping (which can change the length).
+    -   Examples:
+        -   `upper_case("Hello")` evaluates to `"HELLO"`.
+        -   `upper_case("straße")` evaluates to `"STRASSE"`.
+
+-   **`trim(text: string) => string`**
+    -   `text` without leading and trailing whitespace (Unicode white space, including tabs and newlines).
+    -   Examples:
+        -   `trim("  hi \n")` evaluates to `"hi"`.
+
+#### Regular expressions
+
+-   **`like(text: string, pattern: string) => boolean`**
+    -   True if the regular expression `pattern` matches anywhere in `text`; anchor it with `^` and `$` to match the whole string. The same as `text =~ pattern`. Patterns use the syntax of the Rust `regex` crate (no look-around or backreferences).
+    -   Errors: An invalid `pattern` is a compile error (`invalid regex: ...`) when it is a literal, and a runtime error when it is computed.
+    -   Examples:
+        -   `like("hello", "^h")` evaluates to `true`.
+        -   `like("hello", "^e")` evaluates to `false`.
+        -   `like("hello", "(")` fails with `invalid regex`.
+
+-   **`not_like(text: string, pattern: string) => boolean`**
+    -   True if the regular expression `pattern` matches nowhere in `text`. The same as `text !~ pattern`.
+    -   Errors: An invalid `pattern` is a compile error (`invalid regex: ...`) when it is a literal, and a runtime error when it is computed.
+    -   Examples:
+        -   `not_like("hello", "x")` evaluates to `true`.
+        -   `not_like("hello", "^h")` evaluates to `false`.
+
+-   **`match_str(text: string, pattern: string) => [string]`**
+    -   Searches `text` for the first match of `pattern`. Returns the matched text followed by one element per capture group (`""` for a group that did not take part in the match), or `[]` if `pattern` does not match.
+    -   Errors: An invalid `pattern` is a compile error (`invalid regex: ...`) when it is a literal, and a runtime error when it is computed.
+    -   Examples:
+        -   `match_str("key=val", "(\\w+)=(\\w+)")` evaluates to `["key=val", "key", "val"]`.
+        -   `match_str("ab", "a(x)?")` evaluates to `["a", ""]`.
+        -   `match_str("abc", "x")` evaluates to `[]`.
+
+-   **`replace_regex(text: string, pattern: string, replacement: string) => string`**
+    -   Replaces every match of `pattern` in `text` with `replacement`. In `replacement`, `$0` is the matched text, `$1`, `$2`, ... and `$name` are capture groups (write `${1}` when a letter, digit or `_` follows), and `$$` is a literal `$`. A group that does not exist or did not take part in the match is replaced by `""`.
+    -   Errors: An invalid `pattern` is a compile error (`invalid regex: ...`) when it is a literal, and a runtime error when it is computed.
+    -   Examples:
+        -   `replace_regex("a1b22", "[0-9]+", "#")` evaluates to `"a#b#"`.
+        -   `replace_regex("john smith", "(\\w+) (\\w+)", "$2 $1")` evaluates to `"smith john"`.
+
+#### Arrays and higher-order functions
+
+-   **`map(array: [T], f: T => U) => [U]`**
+    -   Calls `f` on every element of `array`, in order, and returns the results.
+    -   Examples:
+        -   `let double(x) = x * 2 in map([1, 2, 3], double)` evaluates to `[2, 4, 6]`.
+        -   `map([1, 2], to_string)` evaluates to `["1", "2"]`.
+
+-   **`filter(array: [T], f: T => boolean) => [T]`**
+    -   The elements of `array` for which `f` returns `true`, in order.
+    -   Errors: `f` does not return a boolean: `filter function must return a boolean` (a compile error).
+    -   Examples:
+        -   `let even(x) = x % 2 == 0 in filter([1, 2, 3, 4], even)` evaluates to `[2, 4]`.
+
+-   **`reduce(array: [T], initial_value: U, f: (U, T) => U) => U`**
+    -   Folds `array` from the left: the accumulator starts as `initial_value` and becomes `f(accumulator, element)` for each element in order. Returns the final accumulator, which is `initial_value` for an empty array.
+    -   Errors: `f` returns a type that does not fit the accumulator: `reduce function returns ..., but the accumulator is ...` (a compile error).
+    -   Examples:
+        -   `let add(a, b) = a + b in reduce([1, 2, 3], 0, add)` evaluates to `6`.
+        -   `let count(n, s) = n + 1 in reduce(["a", "b"], 0, count)` evaluates to `2`.
+
+-   **`find(array: [T], f: T => boolean) => T | false`**
+    -   The first element of `array` for which `f` returns `true`, or `false` if there is none. Because the result is an element or `false`, its static type is `boolean` for a `[boolean]` array and `any` otherwise, and an `any` result cannot be used where a typed value is required (a rule filter, for example). Use `find_index` or `filter` to get a typed result.
+    -   Errors: `f` does not return a boolean: `find function must return a boolean` (a compile error).
+    -   Examples:
+        -   `let big(x) = x > 1 in find([1, 2, 3], big)` evaluates to `2`.
+        -   `let big(x) = x > 5 in find([1, 2, 3], big)` evaluates to `false`.
+
+-   **`find_index(array: [T], f: T => boolean) => integer`**
+    -   The index of the first element of `array` for which `f` returns `true`, or `-1` if there is none.
+    -   Errors: `f` does not return a boolean: `find_index function must return a boolean` (a compile error).
+    -   Examples:
+        -   `let big(x) = x > 1 in find_index([1, 2, 3], big)` evaluates to `1`.
+        -   `let big(x) = x > 5 in find_index([1, 2, 3], big)` evaluates to `-1`.
+
+-   **`for_each(array: [T], f: T => U) => boolean`**
+    -   Calls `f` on every element of `array`, in order, discards the results and returns `true`. Milu functions have no side effects, so this only checks that `f` succeeds for every element.
+    -   Examples:
+        -   `let f(x) = x * 2 in for_each([1, 2], f)` evaluates to `true`.
+
+-   **`array_index_of(array: [T], value: any, from_index: integer) => integer`**
+    -   The index of the first element of `array`, at or after `from_index`, that is equal to `value` (compared like `==`), or `-1` if there is none. A negative `from_index` counts from the end of the array (`-1` is the last element). `value` is not required to have the element type; a value of another type is never found.
+    -   Examples:
+        -   `array_index_of([1, 2, 1], 1, 1)` evaluates to `2`.
+        -   `array_index_of([1, 2, 1], 1, -1)` evaluates to `2`.
+        -   `array_index_of([1, 2], 3, 0)` evaluates to `-1`.
+
+-   **`array_includes(array: [T], value: any, from_index: integer) => boolean`**
+    -   True if an element of `array` at or after `from_index` is equal to `value` (compared like `==`). `from_index` is used like in `array_index_of`. Unlike `value _: array`, a `value` of another type than the elements is not a compile error; it is never found.
+    -   Examples:
+        -   `array_includes([1, 2, 3], 2, 0)` evaluates to `true`.
+        -   `array_includes([1, 2, 3], 1, 1)` evaluates to `false`.
+        -   `array_includes([[1], [2]], [2], 0)` evaluates to `true`.
+
+-   **`join(array: [T], separator: string) => string`**
+    -   Concatenates the elements of `array` with `separator` between them. String elements are inserted as they are; other elements are printed like `to_string` does (so strings inside arrays or tuples are quoted).
+    -   Examples:
+        -   `join(["a", "b"], ", ")` evaluates to `"a, b"`.
+        -   `join([1, 2, 3], "-")` evaluates to `"1-2-3"`.
+        -   `join([(1, "a")], ";")` evaluates to `"(1,\"a\")"`.
+
+-   **`array_slice(array: [T], begin_index: integer, end_index: integer) => [T]`**
+    -   The elements of `array` from `begin_index` up to, not including, `end_index`, with the same index rules as `slice`.
+    -   Examples:
+        -   `array_slice([1, 2, 3, 4], 1, 3)` evaluates to `[2, 3]`.
+        -   `array_slice([1, 2, 3, 4], -2, 4)` evaluates to `[3, 4]`.
+<!-- END GENERATED: builtins -->
+
+#### Host-provided functions (redproxy)
+
+These are not Milu builtins: the host program declares them, so they exist only where it does (in redproxy: rule filters, access-log formats and load-balancer `hashBy` scripts).
+
+-   **`cidr_match(ip_address: string, cidr_pattern: string) => boolean`**
+    -   True if `ip_address` (IPv4 or IPv6) falls within `cidr_pattern` (e.g. `"192.168.1.0/24"`). Returns `false`, and logs a warning, if the IP address or the CIDR pattern does not parse.
+    -   Examples: `cidr_match(request.source.host, "192.168.0.0/16")`; `cidr_match("192.168.1.10", "192.168.0.0/16")` evaluates to `true`, and `cidr_match("nope", "10.0.0.0/8")` evaluates to `false`.
 
 ## Part 3: Practical Examples
 
