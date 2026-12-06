@@ -970,3 +970,76 @@ async fn guide_examples() {
     let e = compile_err("split(\"a\")");
     assert_eq!(e.message(), "missing argument: b");
 }
+
+// ---- review fixes (PR #732) ----
+
+/// Describes the kinds of its arguments, e.g. `"object,string"`.
+struct Kinds;
+
+#[async_trait]
+impl HostFunction for Kinds {
+    async fn call(&self, args: Vec<Value>) -> Result<Value> {
+        let kinds: Vec<String> = args
+            .iter()
+            .map(|a| match a {
+                Value::Array(items) => {
+                    let inner: Vec<&str> = items.iter().map(Value::kind).collect();
+                    format!("[{}]", inner.join(","))
+                }
+                v => v.kind().to_string(),
+            })
+            .collect();
+        Ok(kinds.join(",").into())
+    }
+}
+
+fn kinds_env() -> Env {
+    let request = ObjectType::new("request")
+        .with_field("listener", Type::String)
+        .with_field("target", addr_type());
+    let request = Type::object(request);
+    Env::new()
+        .with_global("request", request.clone())
+        .with_function("of_request", vec![request], Type::String, Kinds)
+        .with_function("of_address", vec![addr_type()], Type::String, Kinds)
+        .with_function("of_string", vec![Type::String], Type::String, Kinds)
+        .with_function("of_any", vec![Type::Any], Type::String, Kinds)
+        .with_function(
+            "of_strings",
+            vec![Type::array_of(Type::String)],
+            Type::String,
+            Kinds,
+        )
+}
+
+/// Review comment 1: object parameters of host functions get the object.
+#[tokio::test]
+async fn host_functions_receive_declared_objects() {
+    let env = kinds_env();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let req = [request(&gets)];
+    for (src, want) in [
+        ("of_request(request)", "object"),
+        ("of_address(request.target)", "object"),
+        // a parameter of a plain type gets the object's value
+        ("of_string(request.target)", "string"),
+        ("of_strings([request.target])", "[string]"),
+        // `any` passes the argument unchanged
+        ("of_any(request)", "object"),
+        ("of_any(request.target)", "object"),
+        ("of_any(1)", "integer"),
+        // also when called through a function value
+        ("let f = of_request in f(request)", "object"),
+        ("map([request.target], of_string)", "[string]"),
+    ] {
+        let got = eval_in(src, &env, &req)
+            .await
+            .unwrap_or_else(|e| panic!("{src}: {e}"));
+        let want: Value = if want == "[string]" && src.starts_with("map") {
+            arr(vec!["string".into()])
+        } else {
+            want.into()
+        };
+        assert_eq!(got, want, "{src}");
+    }
+}

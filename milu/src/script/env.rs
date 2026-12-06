@@ -46,6 +46,15 @@ impl Env {
     }
 
     /// Declares host function `name` with a fixed signature.
+    ///
+    /// Arguments are passed as follows: for a parameter whose type mentions
+    /// no object type and no `any` (e.g. `string`, `[string]`), host
+    /// objects in the argument are replaced by their values; otherwise
+    /// (an object type, `any`, or a compound type containing one) the
+    /// argument is passed unchanged, so the function receives the object
+    /// and can read its fields or call [`HostObject::value`] itself.
+    ///
+    /// [`HostObject::value`]: super::HostObject::value
     pub fn with_function(
         mut self,
         name: impl Into<String>,
@@ -54,12 +63,14 @@ impl Env {
         f: impl HostFunction + 'static,
     ) -> Self {
         let name = name.into();
+        let coerce = params.iter().map(|t| !t.mentions_objects()).collect();
         self.functions.push(HostFnDecl {
             params,
             ret,
             imp: Arc::new(HostFn {
                 name,
                 imp: Box::new(f),
+                coerce,
             }),
         });
         self

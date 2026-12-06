@@ -808,12 +808,18 @@ pub(crate) async fn call_value(
     }
 }
 
+/// Calls a host function, replacing host objects by their values in the
+/// arguments whose declared type has no objects.
 async fn call_host(h: &HostFn, args: Vec<Value>) -> Result<Value> {
-    let mut forced = Vec::with_capacity(args.len());
-    for a in args {
-        forced.push(force(a).await?);
+    let mut passed = Vec::with_capacity(args.len());
+    for (i, a) in args.into_iter().enumerate() {
+        if h.coerce.get(i).copied().unwrap_or(true) {
+            passed.push(force_deep(a).await?);
+        } else {
+            passed.push(a);
+        }
     }
-    h.imp.call(forced).await
+    h.imp.call(passed).await
 }
 
 /// Calls user function `fn_id` defined in frame `env`.

@@ -73,6 +73,11 @@ pub enum Function {
 pub struct HostFn {
     pub(crate) name: String,
     pub(crate) imp: Box<dyn HostFunction>,
+    /// Per parameter: whether host objects in the argument are replaced by
+    /// their values before the call (see [`Env::with_function`]).
+    ///
+    /// [`Env::with_function`]: super::Env::with_function
+    pub(crate) coerce: Vec<bool>,
 }
 
 /// A user function together with the scope it was defined in.
