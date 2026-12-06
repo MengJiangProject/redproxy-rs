@@ -969,7 +969,7 @@ async fn guide_examples() {
         "{e}"
     );
     let e = compile_err("split(\"a\")");
-    assert_eq!(e.message(), "missing argument: b");
+    assert_eq!(e.message(), "missing argument: separator");
 }
 
 // ---- review fixes (PR #732) ----

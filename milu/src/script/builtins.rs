@@ -1,7 +1,11 @@
 //! The standard library: a static table of builtin functions with their
-//! type rules and implementations. Builtins are resolved by name at compile
-//! time; nothing is set up per evaluation.
+//! signatures, documentation and examples, and their type rules and
+//! implementations. Builtins are resolved by name at compile time; nothing
+//! is set up per evaluation. The function reference in
+//! `MILU_LANG_GUIDE.md` is rendered from the table by
+//! [`reference_markdown`].
 
+use std::fmt::Write as _;
 use std::future::Future;
 use std::mem;
 use std::pin::Pin;
@@ -51,8 +55,8 @@ pub enum Builtin {
     ArraySlice,
 }
 
-/// Parameter kinds of builtins with a fixed signature.
-#[derive(Clone, Copy)]
+/// Parameter kinds: what the compiler checks an argument against.
+#[derive(Clone, Copy, Debug)]
 enum P {
     S,
     I,
@@ -62,155 +66,616 @@ enum P {
     Func,
 }
 
-use Builtin as B;
+/// Where a builtin is listed in the reference.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Conversion,
+    String,
+    Regex,
+    Array,
+}
 
-/// A builtin with its name and its parameters' names and kinds.
-type Entry = (Builtin, &'static str, &'static [(&'static str, P)]);
+/// Sections of the reference, in order, with their headings.
+const SECTIONS: &[(Section, &str)] = &[
+    (Section::Conversion, "Conversion"),
+    (Section::String, "Strings"),
+    (Section::Regex, "Regular expressions"),
+    (Section::Array, "Arrays and higher-order functions"),
+];
+
+/// A parameter: its name (used in error messages), the kind the compiler
+/// checks and the type shown in the reference.
+struct Param {
+    name: &'static str,
+    kind: P,
+    ty: &'static str,
+}
+
+const fn p(name: &'static str, kind: P, ty: &'static str) -> Param {
+    Param { name, kind, ty }
+}
+
+/// An example in the reference; the tests run every one.
+enum Example {
+    /// The expression evaluates to the value of the second expression.
+    Is(&'static str, &'static str),
+    /// Compiling or evaluating the expression fails with an error that
+    /// contains the message.
+    Fails(&'static str, &'static str),
+}
+
+use Example::{Fails, Is};
+
+/// A builtin: its name, signature, documentation and examples. The
+/// implementation is dispatched on `builtin` in [`type_of`] and [`call`].
+struct Def {
+    builtin: Builtin,
+    name: &'static str,
+    section: Section,
+    params: &'static [Param],
+    /// The result type shown in the reference.
+    returns: &'static str,
+    doc: &'static str,
+    /// When the builtin fails, besides the value limits; empty if never.
+    errors: &'static str,
+    examples: &'static [Example],
+}
+
+use Builtin as B;
+use P::{Any, Arr, ArrS, Func, I, S};
+
+const REGEX_ERRORS: &str = "An invalid `pattern` is a compile error (`invalid regex: ...`) when it \
+     is a literal, and a runtime error when it is computed.";
 
 /// Every builtin.
-const TABLE: &[Entry] = &[
-    (B::ToString, "to_string", &[("s", P::Any)]),
-    (B::ToInteger, "to_integer", &[("s", P::S)]),
-    (B::Split, "split", &[("a", P::S), ("b", P::S)]),
-    (B::Strcat, "strcat", &[("a", P::ArrS)]),
-    (B::Like, "like", &[("a", P::S), ("b", P::S)]),
-    (B::NotLike, "not_like", &[("a", P::S), ("b", P::S)]),
-    (B::CharAt, "char_at", &[("text", P::S), ("index", P::I)]),
-    (
-        B::CharCodeAt,
-        "char_code_at",
-        &[("text", P::S), ("index", P::I)],
-    ),
-    (
-        B::EndsWith,
-        "ends_with",
-        &[("text", P::S), ("search_string", P::S), ("length", P::I)],
-    ),
-    (
-        B::Includes,
-        "includes",
-        &[("text", P::S), ("search_string", P::S), ("position", P::I)],
-    ),
-    (
-        B::IndexOf,
-        "index_of",
-        &[("text", P::S), ("search_value", P::S), ("from_index", P::I)],
-    ),
-    (
-        B::MatchStr,
-        "match_str",
-        &[("text", P::S), ("regexp_str", P::S)],
-    ),
-    (
-        B::Replace,
-        "replace",
-        &[("text", P::S), ("pattern", P::S), ("replacement", P::S)],
-    ),
-    (
-        B::ReplaceRegex,
-        "replace_regex",
-        &[
-            ("text", P::S),
-            ("regexp_pattern", P::S),
-            ("replacement", P::S),
+const TABLE: &[Def] = &[
+    // ---- conversion ----
+    Def {
+        builtin: B::ToString,
+        name: "to_string",
+        section: Section::Conversion,
+        params: &[p("value", Any, "any")],
+        returns: "string",
+        doc: "Prints `value` as text: integers and booleans as written, strings quoted and \
+              escaped, arrays as `[a,b]` and tuples as `(a,b)` without spaces, printing \
+              nested values the same way. A host object that stands for a value is printed \
+              as that value. Note that a string is quoted too; strings can be concatenated \
+              with templates, `strcat` or `join` instead.",
+        errors: "",
+        examples: &[
+            Is("to_string(123)", r#""123""#),
+            Is(r#"to_string("a")"#, r#""\"a\"""#),
+            Is(r#"to_string([(1, "a")])"#, r#""[(1,\"a\")]""#),
         ],
-    ),
-    (
-        B::Slice,
-        "slice",
-        &[("text", P::S), ("begin_index", P::I), ("end_index", P::I)],
-    ),
-    (
-        B::StartsWith,
-        "starts_with",
-        &[("text", P::S), ("search_string", P::S), ("position", P::I)],
-    ),
-    (
-        B::Substring,
-        "substring",
-        &[("text", P::S), ("index_start", P::I), ("index_end", P::I)],
-    ),
-    (B::LowerCase, "lower_case", &[("text", P::S)]),
-    (B::UpperCase, "upper_case", &[("text", P::S)]),
-    (B::Trim, "trim", &[("text", P::S)]),
-    (B::Map, "map", &[("array", P::Arr), ("func", P::Func)]),
-    (
-        B::Reduce,
-        "reduce",
-        &[
-            ("array", P::Arr),
-            ("initial_value", P::Any),
-            ("func", P::Func),
+    },
+    Def {
+        builtin: B::ToInteger,
+        name: "to_integer",
+        section: Section::Conversion,
+        params: &[p("text", S, "string")],
+        returns: "integer",
+        doc: "Parses `text` as a decimal integer with an optional `+` or `-` sign. \
+              Whitespace, `_` separators and `0x`/`0o`/`0b` prefixes are not accepted.",
+        errors: "`text` is not a decimal integer or does not fit in 64 bits: \
+                 `failed to parse integer: <text>`.",
+        examples: &[
+            Is(r#"to_integer("123")"#, "123"),
+            Is(r#"to_integer("-42")"#, "-42"),
+            Fails(r#"to_integer("0x10")"#, "failed to parse integer: 0x10"),
         ],
-    ),
-    (B::Filter, "filter", &[("array", P::Arr), ("func", P::Func)]),
-    (B::Find, "find", &[("array", P::Arr), ("func", P::Func)]),
-    (
-        B::FindIndex,
-        "find_index",
-        &[("array", P::Arr), ("func", P::Func)],
-    ),
-    (
-        B::ForEach,
-        "for_each",
-        &[("array", P::Arr), ("func", P::Func)],
-    ),
-    (
-        B::ArrayIndexOf,
-        "array_index_of",
-        &[
-            ("array", P::Arr),
-            ("search_element", P::Any),
-            ("from_index", P::I),
+    },
+    // ---- strings ----
+    Def {
+        builtin: B::Split,
+        name: "split",
+        section: Section::String,
+        params: &[p("text", S, "string"), p("separator", S, "string")],
+        returns: "[string]",
+        doc: "Splits `text` at every occurrence of `separator`. Adjacent separators give \
+              empty strings, and an empty `text` gives `[\"\"]`. An empty `separator` \
+              splits between all characters and adds an empty string at both ends.",
+        errors: "",
+        examples: &[
+            Is(r#"split("a,b,c", ",")"#, r#"["a", "b", "c"]"#),
+            Is(r#"split("a,,b", ",")"#, r#"["a", "", "b"]"#),
+            Is(r#"split("ab", "")"#, r#"["", "a", "b", ""]"#),
         ],
-    ),
-    (
-        B::ArrayIncludes,
-        "array_includes",
-        &[
-            ("array", P::Arr),
-            ("value_to_find", P::Any),
-            ("from_index", P::I),
+    },
+    Def {
+        builtin: B::Strcat,
+        name: "strcat",
+        section: Section::String,
+        params: &[p("parts", ArrS, "[string]")],
+        returns: "string",
+        doc: "Concatenates the strings in `parts` without a separator. Use `join` for a \
+              separator or for elements that are not strings.",
+        errors: "",
+        examples: &[
+            Is(r#"strcat(["hello", " ", "world"])"#, r#""hello world""#),
+            Is("strcat([])", r#""""#),
         ],
-    ),
-    (B::Join, "join", &[("array", P::Arr), ("separator", P::S)]),
-    (
-        B::ArraySlice,
-        "array_slice",
-        &[
-            ("array", P::Arr),
-            ("begin_index", P::I),
-            ("end_index", P::I),
+    },
+    Def {
+        builtin: B::CharAt,
+        name: "char_at",
+        section: Section::String,
+        params: &[p("text", S, "string"), p("index", I, "integer")],
+        returns: "string",
+        doc: "The character at position `index` of `text`, as a one-character string. \
+              Positions count Unicode characters (not bytes) from 0. An index past the end \
+              gives `\"\"`.",
+        errors: "A negative `index`: `Index out of bounds: index cannot be negative`.",
+        examples: &[
+            Is(r#"char_at("héllo", 1)"#, r#""é""#),
+            Is(r#"char_at("abc", 5)"#, r#""""#),
+            Fails(r#"char_at("abc", -1)"#, "index cannot be negative"),
         ],
-    ),
+    },
+    Def {
+        builtin: B::CharCodeAt,
+        name: "char_code_at",
+        section: Section::String,
+        params: &[p("text", S, "string"), p("index", I, "integer")],
+        returns: "integer",
+        doc: "The Unicode code point of the character at position `index` of `text` \
+              (counting characters from 0), or `-1` if `index` is past the end.",
+        errors: "A negative `index`: `Index out of bounds: index cannot be negative`.",
+        examples: &[
+            Is(r#"char_code_at("abc", 0)"#, "97"),
+            Is(r#"char_code_at("😂", 0)"#, "128514"),
+            Is(r#"char_code_at("abc", 3)"#, "-1"),
+        ],
+    },
+    Def {
+        builtin: B::EndsWith,
+        name: "ends_with",
+        section: Section::String,
+        params: &[
+            p("text", S, "string"),
+            p("search", S, "string"),
+            p("length", I, "integer"),
+        ],
+        returns: "boolean",
+        doc: "True if the first `length` characters of `text` end with `search`. A \
+              negative `length` counts as 0 and one past the end as the length of `text`, \
+              so a large `length` tests the whole string.",
+        errors: "",
+        examples: &[
+            Is(r#"ends_with("hello", "lo", 5)"#, "true"),
+            Is(r#"ends_with("hello", "ll", 4)"#, "true"),
+            Is(r#"ends_with("hello", "lo", 3)"#, "false"),
+        ],
+    },
+    Def {
+        builtin: B::Includes,
+        name: "includes",
+        section: Section::String,
+        params: &[
+            p("text", S, "string"),
+            p("search", S, "string"),
+            p("position", I, "integer"),
+        ],
+        returns: "boolean",
+        doc: "True if `search` occurs in `text` at or after character `position`. A \
+              negative `position` counts as 0.",
+        errors: "",
+        examples: &[
+            Is(r#"includes("hello", "ell", 0)"#, "true"),
+            Is(r#"includes("hello", "ell", 2)"#, "false"),
+        ],
+    },
+    Def {
+        builtin: B::IndexOf,
+        name: "index_of",
+        section: Section::String,
+        params: &[
+            p("text", S, "string"),
+            p("search", S, "string"),
+            p("from_index", I, "integer"),
+        ],
+        returns: "integer",
+        doc: "The character position of the first occurrence of `search` in `text` at or \
+              after `from_index`, or `-1` if there is none. A negative `from_index` counts \
+              as 0. An empty `search` is found at `from_index`, or at the end of `text` if \
+              `from_index` is past it.",
+        errors: "",
+        examples: &[
+            Is(r#"index_of("hello", "l", 0)"#, "2"),
+            Is(r#"index_of("hello", "l", 3)"#, "3"),
+            Is(r#"index_of("hello", "x", 0)"#, "-1"),
+        ],
+    },
+    Def {
+        builtin: B::Replace,
+        name: "replace",
+        section: Section::String,
+        params: &[
+            p("text", S, "string"),
+            p("pattern", S, "string"),
+            p("replacement", S, "string"),
+        ],
+        returns: "string",
+        doc: "Replaces the first occurrence of the plain string `pattern` (not a regex) in \
+              `text` with `replacement`. An empty `pattern` returns `text` unchanged. \
+              `replacement` is expanded like in `replace_regex`: `$0` is the matched text \
+              and `$$` is a literal `$`.",
+        errors: "",
+        examples: &[
+            Is(r#"replace("a.b.c", ".", "-")"#, r#""a-b.c""#),
+            Is(r#"replace("abc", "b", "[$0]")"#, r#""a[b]c""#),
+        ],
+    },
+    Def {
+        builtin: B::Slice,
+        name: "slice",
+        section: Section::String,
+        params: &[
+            p("text", S, "string"),
+            p("begin_index", I, "integer"),
+            p("end_index", I, "integer"),
+        ],
+        returns: "string",
+        doc: "The characters of `text` from `begin_index` up to, not including, \
+              `end_index`. Negative indices count from the end of `text`; the indices are \
+              then clamped to the length, and `begin_index >= end_index` gives `\"\"`.",
+        errors: "",
+        examples: &[
+            Is(r#"slice("hello", 1, 3)"#, r#""el""#),
+            Is(r#"slice("hello", -3, -1)"#, r#""ll""#),
+            Is(r#"slice("hello", 3, 1)"#, r#""""#),
+        ],
+    },
+    Def {
+        builtin: B::StartsWith,
+        name: "starts_with",
+        section: Section::String,
+        params: &[
+            p("text", S, "string"),
+            p("search", S, "string"),
+            p("position", I, "integer"),
+        ],
+        returns: "boolean",
+        doc: "True if `search` occurs in `text` starting at character `position`. A \
+              negative `position` counts as 0.",
+        errors: "",
+        examples: &[
+            Is(r#"starts_with("hello", "he", 0)"#, "true"),
+            Is(r#"starts_with("hello", "ll", 2)"#, "true"),
+            Is(r#"starts_with("hello", "ll", 0)"#, "false"),
+        ],
+    },
+    Def {
+        builtin: B::Substring,
+        name: "substring",
+        section: Section::String,
+        params: &[
+            p("text", S, "string"),
+            p("index_start", I, "integer"),
+            p("index_end", I, "integer"),
+        ],
+        returns: "string",
+        doc: "The characters of `text` between `index_start` and `index_end`. Unlike \
+              `slice`, negative indices count as 0, and the indices are swapped if \
+              `index_start` is greater than `index_end`.",
+        errors: "",
+        examples: &[
+            Is(r#"substring("hello", 1, 3)"#, r#""el""#),
+            Is(r#"substring("hello", 3, 1)"#, r#""el""#),
+            Is(r#"substring("hello", -2, 2)"#, r#""he""#),
+        ],
+    },
+    Def {
+        builtin: B::LowerCase,
+        name: "lower_case",
+        section: Section::String,
+        params: &[p("text", S, "string")],
+        returns: "string",
+        doc: "`text` in lower case, using the Unicode case mapping.",
+        errors: "",
+        examples: &[Is(r#"lower_case("HeLLo")"#, r#""hello""#)],
+    },
+    Def {
+        builtin: B::UpperCase,
+        name: "upper_case",
+        section: Section::String,
+        params: &[p("text", S, "string")],
+        returns: "string",
+        doc: "`text` in upper case, using the Unicode case mapping (which can change the \
+              length).",
+        errors: "",
+        examples: &[
+            Is(r#"upper_case("Hello")"#, r#""HELLO""#),
+            Is(r#"upper_case("straße")"#, r#""STRASSE""#),
+        ],
+    },
+    Def {
+        builtin: B::Trim,
+        name: "trim",
+        section: Section::String,
+        params: &[p("text", S, "string")],
+        returns: "string",
+        doc: "`text` without leading and trailing whitespace (Unicode white space, \
+              including tabs and newlines).",
+        errors: "",
+        examples: &[Is(r#"trim("  hi \n")"#, r#""hi""#)],
+    },
+    // ---- regular expressions ----
+    Def {
+        builtin: B::Like,
+        name: "like",
+        section: Section::Regex,
+        params: &[p("text", S, "string"), p("pattern", S, "string")],
+        returns: "boolean",
+        doc: "True if the regular expression `pattern` matches anywhere in `text`; anchor \
+              it with `^` and `$` to match the whole string. The same as `text =~ pattern`. \
+              Patterns use the syntax of the Rust `regex` crate (no look-around or \
+              backreferences).",
+        errors: REGEX_ERRORS,
+        examples: &[
+            Is(r#"like("hello", "^h")"#, "true"),
+            Is(r#"like("hello", "^e")"#, "false"),
+            Fails(r#"like("hello", "(")"#, "invalid regex"),
+        ],
+    },
+    Def {
+        builtin: B::NotLike,
+        name: "not_like",
+        section: Section::Regex,
+        params: &[p("text", S, "string"), p("pattern", S, "string")],
+        returns: "boolean",
+        doc: "True if the regular expression `pattern` matches nowhere in `text`. The same \
+              as `text !~ pattern`.",
+        errors: REGEX_ERRORS,
+        examples: &[
+            Is(r#"not_like("hello", "x")"#, "true"),
+            Is(r#"not_like("hello", "^h")"#, "false"),
+        ],
+    },
+    Def {
+        builtin: B::MatchStr,
+        name: "match_str",
+        section: Section::Regex,
+        params: &[p("text", S, "string"), p("pattern", S, "string")],
+        returns: "[string]",
+        doc: "Searches `text` for the first match of `pattern`. Returns the matched text \
+              followed by one element per capture group (`\"\"` for a group that did not \
+              take part in the match), or `[]` if `pattern` does not match.",
+        errors: REGEX_ERRORS,
+        examples: &[
+            Is(
+                r#"match_str("key=val", "(\\w+)=(\\w+)")"#,
+                r#"["key=val", "key", "val"]"#,
+            ),
+            Is(r#"match_str("ab", "a(x)?")"#, r#"["a", ""]"#),
+            Is(r#"match_str("abc", "x")"#, "[]"),
+        ],
+    },
+    Def {
+        builtin: B::ReplaceRegex,
+        name: "replace_regex",
+        section: Section::Regex,
+        params: &[
+            p("text", S, "string"),
+            p("pattern", S, "string"),
+            p("replacement", S, "string"),
+        ],
+        returns: "string",
+        doc: "Replaces every match of `pattern` in `text` with `replacement`. In \
+              `replacement`, `$0` is the matched text, `$1`, `$2`, ... and `$name` are \
+              capture groups (write `${1}` when a letter, digit or `_` follows), and `$$` is \
+              a literal `$`. A group that does not exist or did not take part in the match \
+              is replaced by `\"\"`.",
+        errors: REGEX_ERRORS,
+        examples: &[
+            Is(r##"replace_regex("a1b22", "[0-9]+", "#")"##, r##""a#b#""##),
+            Is(
+                r#"replace_regex("john smith", "(\\w+) (\\w+)", "$2 $1")"#,
+                r#""smith john""#,
+            ),
+        ],
+    },
+    // ---- arrays and higher-order functions ----
+    Def {
+        builtin: B::Map,
+        name: "map",
+        section: Section::Array,
+        params: &[p("array", Arr, "[T]"), p("f", Func, "T => U")],
+        returns: "[U]",
+        doc: "Calls `f` on every element of `array`, in order, and returns the results.",
+        errors: "",
+        examples: &[
+            Is(
+                "let double(x) = x * 2 in map([1, 2, 3], double)",
+                "[2, 4, 6]",
+            ),
+            Is("map([1, 2], to_string)", r#"["1", "2"]"#),
+        ],
+    },
+    Def {
+        builtin: B::Filter,
+        name: "filter",
+        section: Section::Array,
+        params: &[p("array", Arr, "[T]"), p("f", Func, "T => boolean")],
+        returns: "[T]",
+        doc: "The elements of `array` for which `f` returns `true`, in order.",
+        errors: "`f` does not return a boolean: \
+                 `filter function must return a boolean` (a compile error).",
+        examples: &[Is(
+            "let even(x) = x % 2 == 0 in filter([1, 2, 3, 4], even)",
+            "[2, 4]",
+        )],
+    },
+    Def {
+        builtin: B::Reduce,
+        name: "reduce",
+        section: Section::Array,
+        params: &[
+            p("array", Arr, "[T]"),
+            p("initial_value", Any, "U"),
+            p("f", Func, "(U, T) => U"),
+        ],
+        returns: "U",
+        doc: "Folds `array` from the left: the accumulator starts as `initial_value` and \
+              becomes `f(accumulator, element)` for each element in order. Returns the \
+              final accumulator, which is `initial_value` for an empty array.",
+        errors: "`f` returns a type that does not fit the accumulator: \
+                 `reduce function returns ..., but the accumulator is ...` (a compile \
+                 error).",
+        examples: &[
+            Is("let add(a, b) = a + b in reduce([1, 2, 3], 0, add)", "6"),
+            Is(
+                "let count(n, s) = n + 1 in reduce([\"a\", \"b\"], 0, count)",
+                "2",
+            ),
+        ],
+    },
+    Def {
+        builtin: B::Find,
+        name: "find",
+        section: Section::Array,
+        params: &[p("array", Arr, "[T]"), p("f", Func, "T => boolean")],
+        returns: "T | false",
+        doc: "The first element of `array` for which `f` returns `true`, or `false` if \
+              there is none. Because the result is an element or `false`, its static type \
+              is `boolean` for a `[boolean]` array and `any` otherwise, and an `any` \
+              result cannot be used where a typed value is required (a rule filter, for \
+              example). Use `find_index` or `filter` to get a typed result.",
+        errors: "`f` does not return a boolean: \
+                 `find function must return a boolean` (a compile error).",
+        examples: &[
+            Is("let big(x) = x > 1 in find([1, 2, 3], big)", "2"),
+            Is("let big(x) = x > 5 in find([1, 2, 3], big)", "false"),
+        ],
+    },
+    Def {
+        builtin: B::FindIndex,
+        name: "find_index",
+        section: Section::Array,
+        params: &[p("array", Arr, "[T]"), p("f", Func, "T => boolean")],
+        returns: "integer",
+        doc: "The index of the first element of `array` for which `f` returns `true`, or \
+              `-1` if there is none.",
+        errors: "`f` does not return a boolean: \
+                 `find_index function must return a boolean` (a compile error).",
+        examples: &[
+            Is("let big(x) = x > 1 in find_index([1, 2, 3], big)", "1"),
+            Is("let big(x) = x > 5 in find_index([1, 2, 3], big)", "-1"),
+        ],
+    },
+    Def {
+        builtin: B::ForEach,
+        name: "for_each",
+        section: Section::Array,
+        params: &[p("array", Arr, "[T]"), p("f", Func, "T => U")],
+        returns: "boolean",
+        doc: "Calls `f` on every element of `array`, in order, discards the results and \
+              returns `true`. Milu functions have no side effects, so this only checks \
+              that `f` succeeds for every element.",
+        errors: "",
+        examples: &[Is("let f(x) = x * 2 in for_each([1, 2], f)", "true")],
+    },
+    Def {
+        builtin: B::ArrayIndexOf,
+        name: "array_index_of",
+        section: Section::Array,
+        params: &[
+            p("array", Arr, "[T]"),
+            p("value", Any, "any"),
+            p("from_index", I, "integer"),
+        ],
+        returns: "integer",
+        doc: "The index of the first element of `array`, at or after `from_index`, that \
+              is equal to `value` (compared like `==`), or `-1` if there is none. A \
+              negative `from_index` counts from the end of the array (`-1` is the last \
+              element). `value` is not required to have the element type; a value of \
+              another type is never found.",
+        errors: "",
+        examples: &[
+            Is("array_index_of([1, 2, 1], 1, 1)", "2"),
+            Is("array_index_of([1, 2, 1], 1, -1)", "2"),
+            Is("array_index_of([1, 2], 3, 0)", "-1"),
+        ],
+    },
+    Def {
+        builtin: B::ArrayIncludes,
+        name: "array_includes",
+        section: Section::Array,
+        params: &[
+            p("array", Arr, "[T]"),
+            p("value", Any, "any"),
+            p("from_index", I, "integer"),
+        ],
+        returns: "boolean",
+        doc: "True if an element of `array` at or after `from_index` is equal to `value` \
+              (compared like `==`). `from_index` is used like in `array_index_of`. Unlike \
+              `value _: array`, a `value` of another type than the elements is not a \
+              compile error; it is never found.",
+        errors: "",
+        examples: &[
+            Is("array_includes([1, 2, 3], 2, 0)", "true"),
+            Is("array_includes([1, 2, 3], 1, 1)", "false"),
+            Is(r#"array_includes([[1], [2]], [2], 0)"#, "true"),
+        ],
+    },
+    Def {
+        builtin: B::Join,
+        name: "join",
+        section: Section::Array,
+        params: &[p("array", Arr, "[T]"), p("separator", S, "string")],
+        returns: "string",
+        doc: "Concatenates the elements of `array` with `separator` between them. String \
+              elements are inserted as they are; other elements are printed like \
+              `to_string` does (so strings inside arrays or tuples are quoted).",
+        errors: "",
+        examples: &[
+            Is(r#"join(["a", "b"], ", ")"#, r#""a, b""#),
+            Is(r#"join([1, 2, 3], "-")"#, r#""1-2-3""#),
+            Is(r#"join([(1, "a")], ";")"#, r#""(1,\"a\")""#),
+        ],
+    },
+    Def {
+        builtin: B::ArraySlice,
+        name: "array_slice",
+        section: Section::Array,
+        params: &[
+            p("array", Arr, "[T]"),
+            p("begin_index", I, "integer"),
+            p("end_index", I, "integer"),
+        ],
+        returns: "[T]",
+        doc: "The elements of `array` from `begin_index` up to, not including, \
+              `end_index`, with the same index rules as `slice`.",
+        errors: "",
+        examples: &[
+            Is("array_slice([1, 2, 3, 4], 1, 3)", "[2, 3]"),
+            Is("array_slice([1, 2, 3, 4], -2, 4)", "[3, 4]"),
+        ],
+    },
 ];
 
 impl Builtin {
     pub fn lookup(name: &str) -> Option<Builtin> {
-        TABLE
-            .iter()
-            .find(|(_, n, _)| *n == name)
-            .map(|(b, _, _)| *b)
+        TABLE.iter().find(|d| d.name == name).map(|d| d.builtin)
     }
 
-    fn entry(self) -> &'static Entry {
+    fn def(self) -> &'static Def {
         TABLE
             .iter()
-            .find(|(b, _, _)| *b == self)
+            .find(|d| d.builtin == self)
             .unwrap_or(&TABLE[0])
     }
 
     pub fn name(self) -> &'static str {
-        self.entry().1
+        self.def().name
     }
 
     pub fn arity(self) -> usize {
-        self.entry().2.len()
+        self.def().params.len()
     }
 
     /// Names of all builtins.
     pub fn names() -> impl Iterator<Item = &'static str> {
-        TABLE.iter().map(|(_, n, _)| *n)
+        TABLE.iter().map(|d| d.name)
     }
 
     /// Index of the argument that is a regex pattern, if any; a literal
@@ -223,11 +688,73 @@ impl Builtin {
     }
 }
 
+/// Text before the first section of the reference.
+const REFERENCE_INTRO: &str = "\
+All parameters are required. In signatures, `T` and `U` stand for any type, `[T]` is an array \
+of `T`, and `T => U` is a function taking a `T` and returning a `U` (a builtin, a host function \
+or a function defined with `let`; builtins are values too, e.g. `map(xs, to_string)`). Indices \
+count from 0, and positions in strings count Unicode characters, not bytes. Besides the errors \
+listed, every builtin that builds a string or an array fails when the result exceeds the value \
+limits (§1.6). A `let` binding with the name of a builtin shadows it.";
+
+/// Renders the builtin function reference as markdown: the intro, then
+/// one `####` section per group with every builtin's signature,
+/// description, errors and examples. The output only depends on the table.
+pub fn reference_markdown() -> String {
+    let mut out = String::new();
+    out.push_str(REFERENCE_INTRO);
+    out.push('\n');
+    for (section, heading) in SECTIONS {
+        let _ = write!(out, "\n#### {heading}\n");
+        for d in TABLE.iter().filter(|d| d.section == *section) {
+            render_def(&mut out, d);
+        }
+    }
+    out
+}
+
+fn render_def(out: &mut String, d: &Def) {
+    let params: Vec<String> = d
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty))
+        .collect();
+    let sig = format!("{}({}) => {}", d.name, params.join(", "), d.returns);
+    let _ = writeln!(out, "\n-   **{}**", code(&sig));
+    let _ = writeln!(out, "    -   {}", d.doc);
+    if !d.errors.is_empty() {
+        let _ = writeln!(out, "    -   Errors: {}", d.errors);
+    }
+    let _ = writeln!(out, "    -   Examples:");
+    for e in d.examples {
+        let _ = match e {
+            Is(src, want) => writeln!(
+                out,
+                "        -   {} evaluates to {}.",
+                code(src),
+                code(want)
+            ),
+            Fails(src, want) => {
+                writeln!(out, "        -   {} fails with {}.", code(src), code(want))
+            }
+        };
+    }
+}
+
+/// `s` as a markdown code span.
+fn code(s: &str) -> String {
+    if s.contains('`') {
+        format!("`` {s} ``")
+    } else {
+        format!("`{s}`")
+    }
+}
+
 /// Checks the number of arguments of a call of `b`.
 pub fn check_arity(b: Builtin, n: usize) -> Result<()> {
-    let params = b.entry().2;
+    let params = b.def().params;
     if n < params.len() {
-        bail!("missing argument: {}", params[n].0);
+        bail!("missing argument: {}", params[n].name);
     }
     if n > params.len() {
         bail!(
@@ -282,15 +809,16 @@ fn expect_bool(what: &str, t: &Type) -> Result<(), TyErr> {
 /// Result type of calling `b` with arguments of types `args` (arity
 /// already checked).
 pub fn type_of(b: Builtin, args: &[Type], typer: &mut dyn Typer) -> Result<Type, TyErr> {
-    let params = b.entry().2;
-    for ((name, p), t) in params.iter().zip(args) {
-        if matches!(p, P::Any | P::Func | P::Arr) {
+    let params = b.def().params;
+    for (param, t) in params.iter().zip(args) {
+        if matches!(param.kind, P::Any | P::Func | P::Arr) {
             continue;
         }
-        if !compatible(t, &param_type(*p)) {
+        if !compatible(t, &param_type(param.kind)) {
             return msg(format!(
-                "argument {name} type mismatch, required: {} provided: {t}",
-                param_type(*p)
+                "argument {} type mismatch, required: {} provided: {t}",
+                param.name,
+                param_type(param.kind)
             ));
         }
     }
@@ -399,11 +927,11 @@ async fn call_inner(
     cache: &RegexCache,
     cx: &mut Cx<'_>,
 ) -> Result<Value> {
-    let params = b.entry().2;
+    let params = b.def().params;
     check_arity(b, args.len())?;
     let mut a = Vec::with_capacity(args.len());
-    for (v, (_, p)) in args.into_iter().zip(params.iter()) {
-        a.push(match p {
+    for (v, param) in args.into_iter().zip(params.iter()) {
+        a.push(match param.kind {
             // `to_string` prints nested values too
             P::Any if b == B::ToString => force_deep(v).await?,
             // typed as given: a `reduce` accumulator keeps its fields, and
@@ -702,5 +1230,102 @@ async fn predicate(
     match force(r).await? {
         Value::Boolean(b) => Ok(b),
         other => bail!("{name} function must return a Boolean, got {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use anyhow::{Result, anyhow};
+
+    use super::{Def, Example, P, SECTIONS, TABLE};
+    use crate::script::{Env, Value, compile};
+
+    async fn run(src: &str) -> Result<Value> {
+        let program = compile(src, &Env::new()).map_err(|e| anyhow!("{e}"))?;
+        program.eval(&[]).await
+    }
+
+    /// Checks one example; returns a description of the failure, if any.
+    async fn check(d: &Def, e: &Example) -> Option<String> {
+        match e {
+            Example::Is(src, want) => {
+                let want = match run(want).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return Some(format!("{}: expected `{want}` fails: {err:#}", d.name));
+                    }
+                };
+                match run(src).await {
+                    Ok(got) if got == want => None,
+                    Ok(got) => Some(format!("{}: `{src}` is {got}, documented {want}", d.name)),
+                    Err(err) => Some(format!("{}: `{src}` fails: {err:#}", d.name)),
+                }
+            }
+            Example::Fails(src, needle) => match run(src).await {
+                Ok(got) => Some(format!("{}: `{src}` is {got}, documented to fail", d.name)),
+                Err(err) if format!("{err:#}").contains(needle) => None,
+                Err(err) => Some(format!(
+                    "{}: `{src}` fails with `{err:#}`, documented `{needle}`",
+                    d.name
+                )),
+            },
+        }
+    }
+
+    /// Every example in the reference compiles, runs and has the
+    /// documented result.
+    #[tokio::test]
+    async fn examples_evaluate_as_documented() {
+        let mut failures = Vec::new();
+        for d in TABLE {
+            for e in d.examples {
+                failures.extend(check(d, e).await);
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The documented parameter types agree with what the compiler checks,
+    /// and every entry is complete.
+    #[test]
+    fn table_is_consistent() {
+        let mut names = HashSet::new();
+        let mut builtins = HashSet::new();
+        for d in TABLE {
+            assert!(names.insert(d.name), "duplicate name {}", d.name);
+            assert!(
+                builtins.insert(d.builtin),
+                "duplicate builtin {:?}",
+                d.builtin
+            );
+            assert!(
+                SECTIONS.iter().any(|(s, _)| *s == d.section),
+                "{}: section not rendered",
+                d.name
+            );
+            assert!(!d.doc.is_empty() && !d.returns.is_empty(), "{}", d.name);
+            assert!(
+                (1..=3).contains(&d.examples.len()),
+                "{}: needs 1 to 3 examples",
+                d.name
+            );
+            for p in d.params {
+                let ok = match p.kind {
+                    P::S => p.ty == "string",
+                    P::I => p.ty == "integer",
+                    P::ArrS => p.ty == "[string]",
+                    P::Arr => p.ty.starts_with('[') && p.ty.ends_with(']'),
+                    P::Func => p.ty.contains(" => "),
+                    P::Any => !p.ty.is_empty(),
+                };
+                assert!(
+                    ok,
+                    "{}: parameter {} is {:?} but documented as {}",
+                    d.name, p.name, p.kind, p.ty
+                );
+            }
+        }
     }
 }
