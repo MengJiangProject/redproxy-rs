@@ -108,6 +108,10 @@ async fn start_proxy() -> Proxy {
 
 /// `listener_extra` is YAML appended to the listener entry
 async fn start_proxy_with(listener_extra: &str) -> Proxy {
+    start_proxy_cfg(listener_extra, 30).await
+}
+
+async fn start_proxy_cfg(listener_extra: &str, idle_secs: u64) -> Proxy {
     let port = free_port().await;
     let config = format!(
         r#"
@@ -126,7 +130,7 @@ rules:
   - filter: "true"
     target: direct
 timeouts:
-  idle: 30
+  idle: {idle_secs}
 "#
     );
     let mut file = NamedTempFile::new().unwrap();
@@ -409,4 +413,97 @@ rules:
     assert!(text.contains("via=2.0 redproxy-"), "{text}");
     assert!(text.contains(", 1.1 id-"), "{text}");
     assert!(text.contains("proxy-auth=-"), "{text}");
+}
+
+/// Origin that sends response headers and part of the body, then stalls
+async fn start_stalling_origin() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn h2c_stalled_response_body_is_ended_by_the_idle_timeout() {
+    let origin = start_stalling_origin().await;
+    let proxy = start_proxy_cfg("", 1).await;
+    let mut client = h2_client(proxy.addr).await;
+
+    let req = Request::builder()
+        .uri(format!("http://{origin}/stall"))
+        .body(body(b""))
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let collected = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+        .await
+        .expect("a stalled body must not hold the stream open");
+    assert!(
+        collected.is_err(),
+        "the body is incomplete, so the stream must be reset"
+    );
+}
+
+#[tokio::test]
+async fn h2c_upload_longer_than_the_idle_timeout_succeeds_while_data_flows() {
+    let origin = start_origin().await;
+    let proxy = start_proxy_cfg("", 1).await;
+    let mut client = h2_client(proxy.addr).await;
+
+    // 5 chunks, 600 ms apart: 3 s in total with the idle timeout at 1 s
+    let frames = futures::stream::unfold(0, |i| async move {
+        if i == 5 {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        Some((
+            Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"0123456789"))),
+            i + 1,
+        ))
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{origin}/slow-upload"))
+        .body(StreamBody::new(frames).boxed())
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = text(resp).await;
+    assert!(text.contains("body-bytes=50"), "{text}");
+}
+
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn h2c_forwarded_bodies_update_the_byte_counters() {
+    let origin = start_origin().await;
+    let proxy = start_proxy().await;
+    let mut client = h2_client(proxy.addr).await;
+    let metrics = redproxy_rs::copy::io_metrics();
+    let client_before = metrics.client_bytes.with_label_values(&["h2"]).get();
+    let server_before = metrics.server_bytes.with_label_values(&["direct"]).get();
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{origin}/metrics"))
+        .body(body(&[b'u'; 1000]))
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    let response_len = text(resp).await.len() as u64;
+
+    // Other tests in this binary may add to the same counters concurrently
+    assert!(metrics.client_bytes.with_label_values(&["h2"]).get() - client_before >= 1000);
+    assert!(
+        metrics.server_bytes.with_label_values(&["direct"]).get() - server_before >= response_len
+    );
 }

@@ -660,13 +660,13 @@ pub type BindTask = tokio::task::JoinHandle<Result<()>>;
 /// Work that moves a context's data when it is not a plain byte copy between the client
 /// and server streams (for example an HTTP/2 stream forwarded over a hyper connection).
 /// Set it with [`Context::set_io_task`], which also makes [`run_io_task`] the io loop.
-pub type IoTask = Pin<Box<dyn futures_util::Future<Output = Result<()>> + Send>>;
+pub type IoTask = Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
 
 /// IO loop that runs the context's [`IoTask`] until it finishes or the context is cancelled
 pub fn run_io_task(
     ctx: ContextRef,
     _params: &IoParams,
-) -> Pin<Box<dyn futures_util::Future<Output = Result<()>> + Send>> {
+) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
     Box::pin(async move {
         let (task, token) = {
             let mut c = ctx.write().await;

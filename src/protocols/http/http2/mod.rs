@@ -222,7 +222,7 @@ async fn handle_request(
                 .set_callback(ForwardCallback {
                     request: Mutex::new(Some(req)),
                     response: Mutex::new(Some(response_tx)),
-                    response_timeout: shared.request_timeout,
+                    idle_timeout: shared.request_timeout,
                 });
         }
         if let Err(e) = ctx.enqueue(&shared.queue).await {
@@ -369,7 +369,8 @@ impl ContextCallback for ConnectCallback {
 struct ForwardCallback {
     request: Mutex<Option<Request<Incoming>>>,
     response: Mutex<Option<oneshot::Sender<ResponseResult>>>,
-    response_timeout: Duration,
+    /// Ends the exchange when neither direction moves data for this long; zero disables
+    idle_timeout: Duration,
 }
 
 impl ForwardCallback {
@@ -396,12 +397,27 @@ impl ContextCallback for ForwardCallback {
         let client_stat = ctx.props().client_stat.clone();
         let server_stat = ctx.props().server_stat.clone();
         let token = ctx.cancellation_token().clone();
+        let idle = self.idle_timeout;
+        let upload = ByteCounter {
+            stat: client_stat.clone(),
+            #[cfg(feature = "metrics")]
+            metric: crate::copy::io_metrics()
+                .client_bytes
+                .with_label_values(&[ctx.props().listener.as_str()]),
+        };
+        let download = ByteCounter {
+            stat: server_stat.clone(),
+            #[cfg(feature = "metrics")]
+            metric: crate::copy::io_metrics()
+                .server_bytes
+                .with_label_values(&[ctx.props().connector.as_deref().unwrap_or("")]),
+        };
         let request = upstream_request(
             request,
             to_proxy,
             upstream_auth.as_deref(),
             client_ip,
-            client_stat,
+            upload,
         );
 
         let (mut sender, connection) =
@@ -415,42 +431,46 @@ impl ContextCallback for ForwardCallback {
                     return;
                 }
             };
-        // Drives the upstream connection until the response body has been forwarded
-        let driver = tokio::spawn(connection);
+        // Drives the upstream connection until the response body has been forwarded.
+        // Aborted when dropped, so cancelling the context also stops the upstream transfer.
+        let driver = AbortOnDrop(tokio::spawn(connection));
 
+        // The idle clock starts now; uploading the request body or receiving the response
+        // keeps the exchange alive, so long transfers are not cut off while data flows.
+        client_stat.mark_active();
+        server_stat.mark_active();
         let send = sender.send_request(request);
         let result = tokio::select! {
             biased;
             _ = token.cancelled() => Err(anyhow!("request cancelled")),
-            result = async {
-                if self.response_timeout.is_zero() {
-                    send.await.map_err(anyhow::Error::from)
-                } else {
-                    tokio::time::timeout(self.response_timeout, send)
-                        .await
-                        .map_err(|_| anyhow!("timed out waiting for the response"))?
-                        .map_err(anyhow::Error::from)
-                }
-            } => result,
+            _ = idle_expired(client_stat.clone(), server_stat.clone(), idle) => {
+                Err(anyhow!("timed out waiting for the response"))
+            }
+            result = send => result.map_err(anyhow::Error::from),
         };
         drop(sender);
 
         match result {
             Ok(response) => {
                 if let Some(tx) = self.response.lock().await.take() {
-                    let _ = tx.send(Ok(downstream_response(response, server_stat)));
+                    let _ = tx.send(Ok(downstream_response(response, download)));
                 }
                 ctx.set_io_task(Box::pin(async move {
-                    match driver.await {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(e)) => Err(anyhow!("upstream connection: {}", e)),
-                        Err(e) => Err(anyhow!("upstream connection task: {}", e)),
+                    tokio::select! {
+                        result = driver => match result {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(e)) => Err(anyhow!("upstream connection: {}", e)),
+                            Err(e) => Err(anyhow!("upstream connection task: {}", e)),
+                        },
+                        _ = idle_expired(client_stat, server_stat, idle) => {
+                            Err(anyhow!("idle timeout while forwarding the response"))
+                        }
                     }
                 }));
             }
             Err(e) => {
                 self.fail(failure_status(&e)).await;
-                driver.abort();
+                drop(driver);
                 ctx.set_io_task(Box::pin(async move { Err(e) }));
             }
         }
@@ -458,6 +478,59 @@ impl ContextCallback for ForwardCallback {
 
     async fn on_error(&self, _ctx: &mut Context, error: anyhow::Error) {
         self.fail(failure_status(&error)).await;
+    }
+}
+
+/// Aborts the task when dropped, tying its lifetime to the owner
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+/// Resolves once neither direction has moved data for `idle`; never when `idle` is zero
+async fn idle_expired(
+    client: Arc<ContextStatistics>,
+    server: Arc<ContextStatistics>,
+    idle: Duration,
+) {
+    if idle.is_zero() {
+        return std::future::pending().await;
+    }
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tick.tick().await;
+        if client.is_timeout(idle) && server.is_timeout(idle) {
+            return;
+        }
+    }
+}
+
+/// Where forwarded body bytes are counted: the context statistics (which also track
+/// activity for the idle timeout) and the Prometheus byte counters
+struct ByteCounter {
+    stat: Arc<ContextStatistics>,
+    #[cfg(feature = "metrics")]
+    metric: prometheus::IntCounter,
+}
+
+impl ByteCounter {
+    fn record(&self, bytes: usize) {
+        self.stat.incr_sent_bytes(bytes);
+        #[cfg(feature = "metrics")]
+        self.metric.inc_by(bytes as u64);
     }
 }
 
@@ -494,7 +567,7 @@ fn upstream_request(
     to_proxy: bool,
     upstream_auth: Option<&str>,
     client_ip: std::net::IpAddr,
-    client_stat: Arc<ContextStatistics>,
+    upload: ByteCounter,
 ) -> Request<ProxyBody> {
     let (mut parts, body) = request.into_parts();
     strip_connection_headers(&mut parts.headers);
@@ -533,18 +606,15 @@ fn upstream_request(
         &client_ip.to_string(),
     );
     parts.version = http::Version::HTTP_11;
-    Request::from_parts(parts, counted(body, client_stat))
+    Request::from_parts(parts, counted(body, upload))
 }
 
 /// Build the HTTP/2 response for the client from the next hop's response
-fn downstream_response(
-    response: Response<Incoming>,
-    server_stat: Arc<ContextStatistics>,
-) -> Response<ProxyBody> {
+fn downstream_response(response: Response<Incoming>, download: ByteCounter) -> Response<ProxyBody> {
     let (mut parts, body) = response.into_parts();
     strip_connection_headers(&mut parts.headers);
     parts.version = http::Version::HTTP_2;
-    Response::from_parts(parts, counted(body, server_stat))
+    Response::from_parts(parts, counted(body, download))
 }
 
 /// Add a value to a comma-separated header, keeping earlier entries
@@ -558,11 +628,11 @@ fn append_header(headers: &mut HeaderMap, name: header::HeaderName, value: &str)
     }
 }
 
-/// Count forwarded body bytes into the context statistics
-fn counted(body: Incoming, stat: Arc<ContextStatistics>) -> ProxyBody {
+/// Count forwarded body bytes as they pass
+fn counted(body: Incoming, counter: ByteCounter) -> ProxyBody {
     body.map_frame(move |frame| {
         if let Some(data) = frame.data_ref() {
-            stat.incr_sent_bytes(data.len());
+            counter.record(data.len());
         }
         frame
     })
@@ -675,6 +745,18 @@ mod tests {
     }
 
     use std::io::ErrorKind::{BrokenPipe, ConnectionReset, Other};
+
+    #[tokio::test]
+    async fn abort_on_drop_stops_the_task() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let guard = AbortOnDrop(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tx.send(());
+        }));
+        drop(guard);
+        // The sender is dropped without sending once the task is aborted
+        assert!(rx.await.is_err());
+    }
 
     #[tokio::test]
     async fn broken_pipe_on_read_is_eof_and_later_flush_errors_are_ignored() {
