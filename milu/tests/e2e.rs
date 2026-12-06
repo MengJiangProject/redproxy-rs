@@ -115,7 +115,7 @@ fn rows() -> Vec<Row> {
         string("``", ""),
         string(r#"`a${"b"}c`"#, "abc"),
         string(r#"`${"x"}${"y"}`"#, "xy"),
-        string(r#"`a${to_string(1+1)}`"#, "a2"),
+        string(r#"`a${1+1}`"#, "a2"),
         string(r#"let n = "w" in `hello ${n}!`"#, "hello w!"),
         string(r#"`$5 and \${x} and \``"#, "$5 and ${x} and `"),
         string(r#"`tab\there`"#, "tab\there"),

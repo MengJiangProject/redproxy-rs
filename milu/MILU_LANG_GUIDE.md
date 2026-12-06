@@ -57,8 +57,15 @@ Milu supports the following fundamental data types:
             -   `\` followed by whitespace: Consumes the backslash and all subsequent whitespace until a non-whitespace character (e.g., `"a\   b"` becomes `"ab"`).
     -   **Template Strings**: Enclosed in backticks (`` ` ``). Allow for embedding expressions.
         -   Example: `` `Hello, ${name}!` ``
-        -   Embedded expressions: `${expression}`. The `expression` is any Milu expression of type string (or a host object that stands for a string, such as `request.target`); whitespace and comments around it are allowed (`${ name }`). Other types are a compile error (`template interpolation: expected string, got integer`); convert them with `to_string`.
-        -   Examples: `` `a${"b"}c` `` evaluates to `"abc"`, `` `1 + 1 = ${to_string(1 + 1)}` `` evaluates to `"1 + 1 = 2"`, `` `x${1}` `` fails with `expected string, got integer`, and `` `cost: \$5, ${ "ok" /* note */ }` `` evaluates to `"cost: $5, ok"`.
+        -   Embedded expressions: `${expression}`; whitespace and comments around the expression are allowed (`${ name }`). The value is converted to text:
+            -   a string is inserted as is, without quotes;
+            -   an integer is inserted in decimal and a boolean as `true` or `false`;
+            -   a host object that stands for a value (such as `request.target`, which stands for its `"host:port"` string) is inserted as that value.
+            -   Anything else is a compile error: arrays (``cannot interpolate [string] into a template; use join(...) or to_string(...)``), tuples, functions and host objects without a value (`request`). Use `join` or `to_string` to print an array or tuple; note that `to_string` quotes strings.
+            -   A value of type `any` (such as the result of `find`) is checked when the program runs, with the same rules; an array, tuple or function there is an evaluation error.
+        -   Examples (with `request.target` being `example.com:443`): `` `a${"b"}c` `` evaluates to `"abc"`, `` `1 + 1 = ${1 + 1}` `` evaluates to `"1 + 1 = 2"`, `` `secure: ${request.target.port == 443}` `` evaluates to `"secure: true"`, `` `dst=${request.target} port=${request.target.port}` `` evaluates to `"dst=example.com:443 port=443"`, and `` `cost: \$5, ${ "ok" /* note */ }` `` evaluates to `"cost: $5, ok"`.
+        -   Errors: `` `${["a", "b"]}` `` fails with `cannot interpolate [string] into a template; use join(...) or to_string(...)`, `` `${(1, "a")}` `` fails with `cannot interpolate (integer,string) into a template; use to_string(...)`, `` `${request}` `` fails with `cannot interpolate request into a template: the object has no value`, and `` `${join(["a", "b"], ",")}` `` evaluates to `"a,b"`.
+        -   With `any`: `` let big(x) = x > 5 in `found: ${find([1, 9], big)}` `` evaluates to `"found: 9"`, `` let big(x) = x > 9 in `found: ${find([1, 9], big)}` `` evaluates to `"found: false"`, and `` let two(a) = a[0] == 2 in `${find([[1], [2, 3]], two)}` `` fails with `cannot interpolate array into a template`.
         -   Escape sequences within template strings:
             -   Same as standard strings (`\n`, `\t`, `\u{XXXX}`, etc.).
             -   Additionally: `\\`` (for a literal backtick), `\$` (for a literal dollar sign not starting an expression).

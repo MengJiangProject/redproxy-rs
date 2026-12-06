@@ -5,16 +5,18 @@
 //!   `MILU_BLESS=1 cargo test -p milu --test guide` to rewrite it.
 //! - Every example of the form `` `EXPR` evaluates to `VALUE` `` in the
 //!   guide (also `is`, `are`, `fails with`, and fenced `milu` blocks whose
-//!   last line ends in `# Evaluates to VALUE`) is compiled and evaluated.
+//!   last line ends in `# Evaluates to VALUE`) is compiled and evaluated,
+//!   with a sample `request` object like redproxy's (see [`sample_env`]).
 
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
+use async_trait::async_trait;
 use regex::Regex;
 
-use milu::script::{Env, Value, builtin_reference_markdown, compile};
+use milu::script::{Env, HostObject, ObjectType, Type, Value, builtin_reference_markdown, compile};
 
 const BEGIN: &str = "<!-- BEGIN GENERATED: builtins -->";
 const END: &str = "<!-- END GENERATED: builtins -->";
@@ -159,9 +161,72 @@ fn claims(guide: &str) -> Vec<Claim> {
     out
 }
 
+/// A `host:port` address like redproxy's `request.target`: fields `host`
+/// and `port`, and the value `"host:port"`.
+#[derive(Debug)]
+struct Address {
+    host: &'static str,
+    port: i64,
+}
+
+#[async_trait]
+impl HostObject for Address {
+    async fn get(&self, name: &str) -> Result<Value> {
+        match name {
+            "host" => Ok(self.host.into()),
+            "port" => Ok(Value::Integer(self.port)),
+            _ => bail!("no field {name}"),
+        }
+    }
+
+    async fn value(&self) -> Result<Value> {
+        Ok(format!("{}:{}", self.host, self.port).into())
+    }
+}
+
+/// A request like redproxy's: `listener`, `source` and `target`; it has
+/// no value of its own.
+#[derive(Debug)]
+struct Request;
+
+#[async_trait]
+impl HostObject for Request {
+    async fn get(&self, name: &str) -> Result<Value> {
+        match name {
+            "listener" => Ok("http_proxy".into()),
+            "source" => Ok(Value::object(Address {
+                host: "192.168.1.10",
+                port: 51000,
+            })),
+            "target" => Ok(Value::object(Address {
+                host: "example.com",
+                port: 443,
+            })),
+            _ => bail!("no field {name}"),
+        }
+    }
+}
+
+/// The names guide examples may use: a `request` whose target is
+/// `example.com:443`, source `192.168.1.10:51000` and listener
+/// `"http_proxy"`.
+fn sample_env() -> Env {
+    let address = Type::object(
+        ObjectType::new("address")
+            .with_field("host", Type::String)
+            .with_field("port", Type::Integer)
+            .with_value(Type::String),
+    );
+    let request = ObjectType::new("request")
+        .with_field("listener", Type::String)
+        .with_field("source", address.clone())
+        .with_field("target", address);
+    Env::new().with_global("request", Type::object(request))
+}
+
 async fn run(src: &str) -> Result<Value> {
-    let program = compile(src, &Env::new()).map_err(|e| anyhow!("{e}"))?;
-    program.eval(&[]).await
+    let program = compile(src, &sample_env()).map_err(|e| anyhow!("{e}"))?;
+    program.eval(&[Value::object(Request)]).await
 }
 
 /// Every example in the guide evaluates to what the guide says.

@@ -399,7 +399,7 @@ impl Lowerer<'_> {
             ExprKind::Ident(name) => self.lower_ident(name, span)?,
             ExprKind::Array(items) => NodeKind::Array(self.lower_all(items)?),
             ExprKind::Tuple(items) => NodeKind::Tuple(self.lower_all(items)?),
-            ExprKind::Template(parts) => NodeKind::Template(self.lower_all(parts)?),
+            ExprKind::Template(parts) => self.lower_template(parts)?,
             ExprKind::Unary(op, a) => NodeKind::Unary(*op, self.boxed(a)?),
             ExprKind::Binary(op, a, b) => self.lower_binary(*op, a, b)?,
             ExprKind::Chain(op, items) => NodeKind::Chain(*op, self.lower_all(items)?),
@@ -411,6 +411,24 @@ impl Lowerer<'_> {
             ExprKind::Binding(b) => return Err(self.stray_binding(b)),
         };
         Ok(Node::new(kind, span))
+    }
+
+    /// Wraps every part that is not a string constant in a
+    /// [`NodeKind::Text`] conversion.
+    #[inline(never)]
+    fn lower_template(&mut self, parts: &[Expr]) -> Result<NodeKind, CompileError> {
+        let mut out = Vec::with_capacity(parts.len());
+        for p in parts {
+            let n = self.lower(p)?;
+            out.push(match n.kind {
+                NodeKind::Const(Value::String(_)) => n,
+                _ => {
+                    let span = n.span;
+                    Node::new(NodeKind::Text(Box::new(n)), span)
+                }
+            });
+        }
+        Ok(NodeKind::Template(out))
     }
 
     #[inline(never)]
@@ -967,6 +985,30 @@ fn not_callable(t: &Type) -> TyErr {
     TyErr::Msg(format!("{t} is not callable"))
 }
 
+/// Why a value of type `t` cannot be interpolated into a template, or
+/// `None` if it can (see [`NodeKind::Text`]).
+fn interpolation_error(t: &Type) -> Option<String> {
+    match t {
+        Type::String | Type::Integer | Type::Boolean | Type::Any | Type::Never => None,
+        Type::Object(o) => match o.value() {
+            Some(v) => interpolation_error(v),
+            None => Some(format!(
+                "cannot interpolate {} into a template: the object has no value",
+                o.name()
+            )),
+        },
+        Type::Array(_) => Some(format!(
+            "cannot interpolate {t} into a template; use join(...) or to_string(...)"
+        )),
+        Type::Tuple(_) => Some(format!(
+            "cannot interpolate {t} into a template; use to_string(...)"
+        )),
+        Type::Function(_) => Some(format!(
+            "cannot interpolate {t} into a template; call the function"
+        )),
+    }
+}
+
 fn frame_at(env: &TEnv, up: u32) -> Option<&Arc<TFrame>> {
     let mut f = env.as_ref();
     for _ in 0..up {
@@ -1061,6 +1103,7 @@ impl Checker<'_> {
             NodeKind::Array(items) => self.check_array(items, env),
             NodeKind::Tuple(items) => self.check_tuple(items, env, span),
             NodeKind::Template(parts) => self.check_template(parts, env),
+            NodeKind::Text(a) => self.check_text(a, env),
             NodeKind::Unary(op, a) => self.check_unary(*op, a, env),
             NodeKind::Binary(op, a, b) => self.check_binary(*op, a, b, env),
             NodeKind::Like {
@@ -1201,9 +1244,18 @@ impl Checker<'_> {
     fn check_template(&mut self, parts: &[Node], env: &TEnv) -> Result<Type, CompileError> {
         for p in parts {
             let t = self.check(p, env)?;
-            self.expect(p, &t, &Type::String, "template interpolation")?;
+            self.expect(p, &t, &Type::String, "template part")?;
         }
         Ok(Type::String)
+    }
+
+    #[inline(never)]
+    fn check_text(&mut self, a: &Node, env: &TEnv) -> Result<Type, CompileError> {
+        let t = self.check(a, env)?;
+        match interpolation_error(&t) {
+            None => Ok(Type::String),
+            Some(msg) => Err(self.err(a.span, msg)),
+        }
     }
 
     #[inline(never)]

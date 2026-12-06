@@ -321,4 +321,47 @@ mod tests {
             assert_eq!(eval(src).await, want, "{src}");
         }
     }
+
+    #[tokio::test]
+    async fn access_log_template_interpolates_scalars_and_objects() {
+        let src = "`src=${request.source} dst=${request.target} port=${request.target.port} \
+                   tls=${request.target.port == 443} listener=${request.listener}`";
+        let prog = compile_script(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(prog.output_type(), &Type::String);
+        assert_eq!(
+            eval(src).await,
+            "src=192.168.1.23:51234 dst=example.com:443 port=443 tls=true listener=http".into()
+        );
+        // The source port and a default (empty) request work too.
+        assert_eq!(
+            eval("`${request.source.host}:${request.source.port}`").await,
+            "192.168.1.23:51234".into()
+        );
+        let v = prog
+            .eval(&script_globals(Default::default()))
+            .await
+            .unwrap();
+        assert!(matches!(v, Value::String(_)), "{v:?}");
+    }
+
+    #[test]
+    fn access_log_template_rejects_values_without_text() {
+        for (src, want) in [
+            (
+                "`${request}`",
+                "cannot interpolate request into a template: the object has no value",
+            ),
+            (
+                "`${[request.target.host]}`",
+                "cannot interpolate [string] into a template; use join(...) or to_string(...)",
+            ),
+            (
+                "`${cidr_match}`",
+                "cannot interpolate fn(string, string) -> boolean",
+            ),
+        ] {
+            let e = compile_script(src).unwrap_err();
+            assert!(e.message().contains(want), "{src}: {e}");
+        }
+    }
 }

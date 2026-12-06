@@ -150,7 +150,7 @@ const FILTER_EQ: &str = r#"request.target.host == "example.com" && request.targe
 const FILTER_REGEX: &str =
     r#"request.target.host =~ "^(.*\\.)?google\\.com$" || request.source.host =~ "^192\\.168\\.""#;
 const FILTER_LET: &str = r#"let is_google(h) = h =~ "google\\.com$"; port_ok = request.target.port == 443 in is_google(request.target.host) && port_ok"#;
-const TEMPLATE: &str = "`src=${request.source} dst=${request.target} host=${request.target.host} port=${to_string(request.target.port)} listener=${request.listener} connector=${request.connector} feature=${request.feature}`";
+const TEMPLATE: &str = "`src=${request.source} dst=${request.target} host=${request.target.host} port=${request.target.port} listener=${request.listener} connector=${request.connector} feature=${request.feature}`";
 
 fn filter_in_list() -> String {
     let items: Vec<String> = (0..20).map(|i| format!("\"host{i}.com\"")).collect();

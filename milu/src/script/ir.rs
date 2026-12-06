@@ -43,7 +43,14 @@ pub(crate) enum NodeKind {
     HostFn(u32),
     Array(Vec<Node>),
     Tuple(Vec<Node>),
+    /// A template: the parts are string constants and [`NodeKind::Text`]
+    /// conversions, so each evaluates to a string.
     Template(Vec<Node>),
+    /// An interpolated `${...}` operand converted to text: a string as is,
+    /// an integer in decimal, a boolean as `true`/`false`, a host object as
+    /// its value. Other values are rejected by the type checker, or at run
+    /// time when the operand is `any`.
+    Text(Box<Node>),
     Unary(UnOp, Box<Node>),
     /// A non-associative binary operator other than `=~`/`!~`.
     Binary(BinOp, Box<Node>, Box<Node>),
