@@ -21,8 +21,8 @@ Groups:
 
 | group | what it measures |
 |---|---|
-| `parse/*` | `parser::parse` on typical filters, the access-log template and a 2000-term sum |
-| `parse_nested/{parens,arrays}/N` | `((((1))))` / `[[[[1]]]]` at depth N; parsing is exponential in nesting today |
+| `parse/*` | `parser::parse` on typical filters, the access-log template and a 300-term sum (chains deeper than `parser::MAX_AST_DEPTH` = 320 are rejected) |
+| `parse_nested/{parens,arrays}/N` | `((((1))))` / `[[[[1]]]]` at depth N (4, 6, 8, 64, 200) |
 | `context/*` | building `ScriptContext::default()` and redproxy-style `create_context` |
 | `eval_filter/shared_ctx/*` | parse once, evaluate many against one reused context |
 | `eval_filter/fresh_ctx/*` | redproxy's per-connection path: `create_context` + evaluate |
@@ -83,6 +83,30 @@ conclusions from small deltas.
 | regex/milu_eq_same_shape | 0.42 µs |
 | regex/regex_compile_and_match | 24.4 µs |
 | regex/regex_precompiled_match | 48 ns (11 ns on rerun) |
+
+## Parser after BEA-15 (hand-written Pratt parser)
+
+Same machine, release build, measured after merging BEA-15 (the nom parser is
+gone, so these cannot be re-run against the old parser; compare with the
+baseline table above). `sum_2000_terms` became `sum_300_terms` because chains
+deeper than `parser::MAX_AST_DEPTH` (320) are now a syntax error.
+
+| benchmark | baseline (nom) | Pratt | speedup |
+|---|---:|---:|---:|
+| parse/filter_eq | 26.1 µs | 872 ns | ~30x |
+| parse/filter_regex | 26.1 µs | 871 ns | ~30x |
+| parse/filter_in_list20 | 235 µs | 2.01 µs | ~117x |
+| parse/filter_let_fn | 62.2 µs | 1.48 µs | ~42x |
+| parse/access_log_template | 213 µs | 1.89 µs | ~113x |
+| parse/sum_300_terms | (2000 terms: 10.3 ms) | 31.4 µs | n/a |
+| parse_nested/parens/4 / 6 / 8 | 185 µs / 748 µs / 3.06 ms | 225 ns / 331 ns / 413 ns | ~800x / ~2300x / ~7400x |
+| parse_nested/arrays/4 / 6 / 8 | 216 µs / 1.11 ms / 3.64 ms | 338 ns / 504 ns / 636 ns | ~640x / ~2200x / ~5700x |
+| parse_nested/parens/64 / 200 | (not measurable) | 2.91 µs / 9.24 µs | linear |
+| parse_nested/arrays/64 / 200 | (not measurable) | 5.04 µs / 16.2 µs | linear |
+
+Parsing is now linear in input size and nesting depth. Hotspot 3 below no
+longer applies; hotspots 1 and 2 (per-evaluation regex compile and per-request
+stdlib context construction) are untouched and are the targets of BEA-14.
 
 ## Hotspots observed
 

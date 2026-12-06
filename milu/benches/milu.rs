@@ -251,25 +251,27 @@ fn eval_bool(rt: &Runtime, ast: &Value, ctx: ScriptContextRef) -> bool {
 fn bench_parse(c: &mut Criterion) {
     let mut g = c.benchmark_group("parse");
     let in_list = filter_in_list();
-    let sum = long_sum(2000);
+    // Must stay below parser::MAX_AST_DEPTH (320); longer chains are rejected at parse time.
+    let sum = long_sum(300);
     for (name, src) in [
         ("filter_eq", FILTER_EQ),
         ("filter_regex", FILTER_REGEX),
         ("filter_in_list20", in_list.as_str()),
         ("filter_let_fn", FILTER_LET),
         ("access_log_template", TEMPLATE),
-        ("sum_2000_terms", sum.as_str()),
+        ("sum_300_terms", sum.as_str()),
     ] {
         parse(src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         g.bench_function(name, |b| b.iter(|| parse(black_box(src)).ok().unwrap()));
     }
     g.finish();
 
-    // Parsing is exponential in nesting depth today; keep depths small.
+    // The Pratt parser (BEA-15) is linear in nesting depth; depths 4-8 are kept for
+    // comparison with the nom-based baseline, 64 and 200 exercise deep nesting.
     let mut g = c.benchmark_group("parse_nested");
     g.sample_size(10);
     g.measurement_time(Duration::from_secs(5));
-    for depth in [4usize, 6, 8] {
+    for depth in [4usize, 6, 8, 64, 200] {
         let parens = nested_parens(depth);
         let arrays = nested_arrays(depth);
         g.bench_with_input(BenchmarkId::new("parens", depth), &parens, |b, s| {
