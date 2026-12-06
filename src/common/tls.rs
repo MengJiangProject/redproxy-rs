@@ -479,6 +479,13 @@ impl TlsClientConfig {
         self.alpn_protocols = protocols;
     }
 
+    /// The rustls configuration built by `init`
+    pub fn client_config(&self) -> Result<Arc<ClientConfig>> {
+        self.client_config
+            .clone()
+            .ok_or_else(|| anyhow!("TlsClientConfig not initialized"))
+    }
+
     pub fn connector(&self) -> Result<TlsConnector> {
         if let Some(config) = &self.client_config {
             Ok(TlsConnector::from(config.clone()))

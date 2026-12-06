@@ -44,3 +44,23 @@ pub fn into_unspecified(source: SocketAddr) -> SocketAddr {
         SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
     }
 }
+
+/// Parse a duration such as `500ms`, `30s`, `5m`, `1h`, or a plain number of seconds
+pub fn parse_duration(text: &str) -> anyhow::Result<std::time::Duration> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let number: u64 = number
+        .parse()
+        .map_err(|_| anyhow::anyhow!("expected a number followed by ms, s, m or h"))?;
+    let duration = match unit.trim() {
+        "ms" => std::time::Duration::from_millis(number),
+        "" | "s" => std::time::Duration::from_secs(number),
+        "m" => std::time::Duration::from_secs(number * 60),
+        "h" => std::time::Duration::from_secs(number * 3600),
+        other => anyhow::bail!("unknown unit '{}'; use ms, s, m or h", other),
+    };
+    Ok(duration)
+}

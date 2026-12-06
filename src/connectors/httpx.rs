@@ -1,16 +1,18 @@
+#[cfg(feature = "h3")]
+use crate::protocols::http::http3::client::{ClientSettings as Http3ClientSettings, Http3Upstream};
 use crate::{
     TargetAddress,
     common::{
         connection_pool::{ConnectionManager, ConnectionPool, DefaultConnectionPool},
+        parse_duration,
         socket_ops::SocketOps,
         tls::TlsClientConfig,
     },
     connectors::{Connector, ConnectorRef},
-    context::{ContextRef, IOBufStream, make_buffered_stream},
+    context::{ContextRef, IOBufStream, IOStream, make_buffered_stream},
     protocols::http::context_ext::HttpContextExt,
-    protocols::http::http2::client::{
-        ClientSettings, Http2Upstream, PoolSettings as Http2PoolSettings,
-    },
+    protocols::http::http2::client::{ClientSettings, Http2Upstream},
+    protocols::http::upstream::PoolSettings as MuxPoolSettings,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -26,13 +28,26 @@ pub struct Http2Settings {
     pub initial_window_size: Option<u32>,
 }
 
-/// QUIC configuration for HTTP/3
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// QUIC configuration for HTTP/3. Durations are a number with `ms`, `s`, `m` or `h`,
+/// or plain seconds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QuicConfig {
-    pub max_idle_timeout: Option<Duration>,
-    pub keep_alive_interval: Option<Duration>,
+    /// QUIC idle timeout; zero disables it
+    pub max_idle_timeout: Option<String>,
+    /// Interval of QUIC keep-alive packets
+    pub keep_alive_interval: Option<String>,
+    /// Tunnels per connection
     pub max_bi_streams: Option<u32>,
-    pub max_uni_streams: Option<u32>,
+}
+
+impl QuicConfig {
+    fn duration(value: &Option<String>, field: &str) -> Result<Option<Duration>> {
+        value
+            .as_deref()
+            .map(parse_duration)
+            .transpose()
+            .with_context(|| format!("quic.{field}"))
+    }
 }
 
 /// Connection pool configuration
@@ -208,6 +223,9 @@ where
     h1_pool: Option<Arc<DefaultConnectionPool<Http1ConnectionManager>>>,
     /// Connections to an HTTP/2 upstream, which carry the tunnels as streams
     h2: Option<Arc<Http2Upstream>>,
+    /// Connections to an HTTP/3 upstream; built by `init`, which sets up TLS
+    #[cfg(feature = "h3")]
+    h3: Option<Arc<Http3Upstream>>,
 }
 
 impl<S: SocketOps> std::fmt::Debug for HttpxConnector<S> {
@@ -259,7 +277,7 @@ impl<S: SocketOps> HttpxConnector<S> {
                         initial_window_size: settings.initial_window_size,
                         max_concurrent_streams: *max_concurrent_streams,
                     },
-                    Http2PoolSettings {
+                    MuxPoolSettings {
                         enable: config.pool.enable,
                         max_connections: config.pool.max_connections,
                         idle_timeout: config.pool.idle_timeout(),
@@ -274,6 +292,8 @@ impl<S: SocketOps> HttpxConnector<S> {
             socket_ops,
             h1_pool,
             h2,
+            #[cfg(feature = "h3")]
+            h3: None,
         }
     }
 
@@ -319,8 +339,39 @@ impl<S: SocketOps> HttpxConnector<S> {
                     );
                 }
             }
+            HttpProtocolConfig::Http3 { quic } => {
+                if cfg!(not(feature = "h3")) {
+                    bail!(
+                        "{}: protocol 'h3' needs a build with the 'h3' feature",
+                        self.config.name
+                    );
+                }
+                let quic = quic.clone().unwrap_or_default();
+                QuicConfig::duration(&quic.max_idle_timeout, "max_idle_timeout")?;
+                if QuicConfig::duration(&quic.keep_alive_interval, "keep_alive_interval")?
+                    .is_some_and(|d| d.is_zero())
+                {
+                    bail!(
+                        "{}: quic.keep_alive_interval must not be zero",
+                        self.config.name
+                    );
+                }
+                if quic.max_bi_streams == Some(0) {
+                    bail!(
+                        "{}: quic.max_bi_streams must be at least 1",
+                        self.config.name
+                    );
+                }
+                if self.config.enable_forward_proxy {
+                    bail!(
+                        "{}: enable_forward_proxy is not supported with protocol 'h3' yet; \
+                         requests are sent through CONNECT tunnels",
+                        self.config.name
+                    );
+                }
+            }
             other => bail!(
-                "{}: protocol '{}' is not implemented yet; only http/1.1 and h2 are supported",
+                "{}: protocol '{}' is not implemented yet; only http/1.1, h2 and h3 are supported",
                 self.config.name,
                 other.protocol_id()
             ),
@@ -336,7 +387,7 @@ impl<S: SocketOps> HttpxConnector<S> {
     }
 
     /// Open a transport to the upstream proxy: TCP, then TLS if configured
-    async fn dial(&self) -> Result<Box<dyn crate::context::IOStream>> {
+    async fn dial(&self) -> Result<Box<dyn IOStream>> {
         let socket_ops = self.socket_ops.as_ref();
         let addrs = resolve_with_timeout(
             socket_ops,
@@ -590,33 +641,53 @@ impl<S: SocketOps> HttpxConnector<S> {
         Ok(())
     }
 
-    /// Connect using HTTP/3 protocol
+    /// Connect using HTTP/3: a `CONNECT` stream on a shared QUIC connection to the proxy.
+    /// Every request goes through the tunnel, as with HTTP/2.
+    #[cfg(feature = "h3")]
     async fn connect_http3(&self, ctx: ContextRef, target: &TargetAddress) -> Result<()> {
-        debug!("{}: Connecting via HTTP/3 to {}", self.config.name, target);
+        let upstream = self.h3.as_ref().ok_or_else(|| {
+            anyhow!(
+                "{}: HTTP/3 is not set up (the connector was not initialized)",
+                self.config.name
+            )
+        })?;
+        debug!(
+            "{}: Opening HTTP/3 CONNECT tunnel to {} through {}:{}",
+            self.config.name, target, self.config.server, self.config.port
+        );
+        let credentials = self
+            .config
+            .auth
+            .as_ref()
+            .map(|auth| format!("{}:{}", auth.username, auth.password));
+        let resolve = || async {
+            let addrs = resolve_with_timeout(
+                self.socket_ops.as_ref(),
+                &self.config.server,
+                self.config.resolve_timeout_secs,
+            )
+            .await?;
+            let ip = addrs.first().ok_or_else(|| {
+                anyhow!("No address found for proxy server {}", self.config.server)
+            })?;
+            Ok(std::net::SocketAddr::new(*ip, self.config.port))
+        };
+        let stream = upstream
+            .connect(&target.to_string(), credentials.as_deref(), resolve)
+            .await?;
 
-        // Set HTTP/3 context properties for when implementation is complete
-        {
-            let mut ctx_write = ctx.write().await;
-            ctx_write
-                .set_http_protocol(self.config.protocol.protocol_id())
-                .set_http_forward_proxy(self.config.enable_forward_proxy)
-                .set_http_keep_alive(self.config.protocol.supports_keep_alive());
+        let mut ctx_write = ctx.write().await;
+        ctx_write.set_server_stream(stream);
+        ctx_write
+            .set_http_protocol(self.config.protocol.protocol_id())
+            .set_http_forward_proxy(false)
+            .set_http_keep_alive(false);
+        Ok(())
+    }
 
-            // Set HTTP/3 specific properties from protocol config
-            if let HttpProtocolConfig::Http3 { quic } = &self.config.protocol
-                && let Some(quic_config) = quic
-                && let Some(max_bi_streams) = quic_config.max_bi_streams
-            {
-                ctx_write.set_http3_max_bi_streams(max_bi_streams);
-            }
-
-            // Set connection pool key
-            let pool_key = format!("h3://{}", target);
-            ctx_write.set_http_pool_key(&pool_key);
-        }
-
-        // TODO: Implement HTTP/3 connection with h3/quinn crates
-        todo!("HTTP/3 connector implementation with h3/quinn crates");
+    #[cfg(not(feature = "h3"))]
+    async fn connect_http3(&self, _ctx: ContextRef, _target: &TargetAddress) -> Result<()> {
+        bail!("{}: built without HTTP/3 support", self.config.name)
     }
 
     /// Connect using HTTP/1.1 over QUIC (legacy)
@@ -658,6 +729,37 @@ impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
             tls.init()?;
             // The connection pools were built with a copy of the uninitialized config
             *self = Self::new(self.config.clone(), self.socket_ops.clone());
+        }
+        #[cfg(feature = "h3")]
+        if let HttpProtocolConfig::Http3 { quic } = &self.config.protocol {
+            let tls =
+                self.config.tls.as_ref().ok_or_else(|| {
+                    anyhow!("{}: h3 requires TLS configuration", self.config.name)
+                })?;
+            let quic = quic.clone().unwrap_or_default();
+            let settings = Http3ClientSettings {
+                max_streams: quic.max_bi_streams,
+                max_idle_timeout: QuicConfig::duration(&quic.max_idle_timeout, "max_idle_timeout")?,
+                keep_alive_interval: QuicConfig::duration(
+                    &quic.keep_alive_interval,
+                    "keep_alive_interval",
+                )?,
+            };
+            let server_name = tls
+                .sni_hostname()
+                .unwrap_or(&self.config.server)
+                .to_string();
+            self.h3 = Some(Arc::new(Http3Upstream::new(
+                self.config.name.clone(),
+                server_name,
+                tls,
+                settings,
+                MuxPoolSettings {
+                    enable: self.config.pool.enable,
+                    max_connections: self.config.pool.max_connections,
+                    idle_timeout: self.config.pool.idle_timeout(),
+                },
+            )?));
         }
         Ok(())
     }
@@ -922,11 +1024,32 @@ mod tests {
 
     #[test]
     fn test_unimplemented_protocols_rejected_at_config_load() {
-        for proto in ["h3", "http1-over-quic"] {
-            let yaml = format!("name: t\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: {proto}\n");
-            let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
-            // Must fail with an error, never reach a todo!() at connect time.
-            assert!(from_value(&value).is_err(), "{proto} should be rejected");
+        let yaml = "name: t\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: http1-over-quic\n";
+        let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
+        // Must fail with an error, never reach a todo!() at connect time.
+        assert!(from_value(&value).is_err());
+    }
+
+    #[test]
+    fn h3_is_accepted_with_tls_and_valid_quic_settings() {
+        let load = |extra: &str| {
+            let yaml =
+                format!("name: t\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: h3\n{extra}");
+            from_value(&serde_yaml_ng::from_str(&yaml).unwrap())
+        };
+        assert!(load("tls: {}\n").is_ok());
+        assert!(
+            load("  quic:\n    max_idle_timeout: 30s\n    keep_alive_interval: 5s\n    max_bi_streams: 10\ntls: {}\n")
+                .is_ok()
+        );
+        for bad in [
+            "",
+            "tls: {}\nenable_forward_proxy: true\n",
+            "  quic:\n    max_idle_timeout: forever\ntls: {}\n",
+            "  quic:\n    keep_alive_interval: 0s\ntls: {}\n",
+            "  quic:\n    max_bi_streams: 0\ntls: {}\n",
+        ] {
+            assert!(load(bad).is_err(), "{bad:?}");
         }
     }
 

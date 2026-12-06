@@ -10,6 +10,7 @@ pub mod http3;
 pub mod http_context;
 pub mod multiplexed;
 pub mod stream;
+pub mod upstream;
 
 /// HTTP version enumeration
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -399,6 +399,7 @@ The `httpx` listener is a unified HTTP listener that supports multiple HTTP prot
     -   `enable` (boolean, optional): Enable UDP support.
         -   *Default value*: `true`.
 -   `loopDetect` (object, optional): Loop detection configuration to prevent proxy loops.
+    -   > Not enforced yet: the settings are accepted but have no effect (#723).
     -   `enable` (boolean, optional): Enable loop detection.
         -   *Default value*: `false`.
     -   `maxHops` (integer, optional): Maximum allowed proxy hops before rejecting request.
@@ -802,7 +803,7 @@ connectors:
 
 The `httpx` connector is an advanced HTTP proxy connector that supports modern HTTP protocols (HTTP/1.1, HTTP/2, HTTP/3) with connection pooling, advanced configuration options, and WebSocket upgrade handling.
 
-> **Status**: `protocol.type: "http/1.1"` and `"h2"` are implemented. `h3` and `http1-over-quic` are rejected when the configuration is loaded. They are planned.
+> **Status**: `protocol.type: "http/1.1"`, `"h2"` and `"h3"` are implemented (`h3` needs the `h3` cargo feature, on by default). `http1-over-quic` is rejected when the configuration is loaded.
 
 -   **`type: httpx`**
 -   `server` (string): The hostname or IP address of the upstream HTTP proxy server.
@@ -822,7 +823,15 @@ The `httpx` connector is an advanced HTTP proxy connector that supports modern H
         -   `settings` (object, optional): HTTP/2 settings sent to the proxy: `header_table_size`, `max_frame_size` (16384 to 16777215), `initial_window_size` (at most 2147483647). Values outside these limits are rejected when the configuration is loaded. Server push is always disabled.
     -   **HTTP/3 Configuration**:
         -   `type: "h3"`
-        -   `quic` (object, optional): QUIC connection settings.
+        -   Requests are sent as `CONNECT` streams like with `h2`, over QUIC (UDP) to `server`:`port`, sharing connections the same way. `enable_forward_proxy: true` is rejected. `tls` is required (QUIC needs TLS 1.3); the connector offers ALPN `h3`. `tls.security.sni_hostname`, if set, is the server name checked.
+        -   `quic` (object, optional): QUIC connection settings. Durations are a number with `ms`, `s`, `m` or `h`, or plain seconds.
+            -   `max_bi_streams` (integer, optional, at least 1): Maximum tunnels per connection. QUIC does not tell the client the server's limit; a tunnel above it waits for a stream.
+                -   *Default value*: `100`.
+            -   `max_idle_timeout` (string, optional): QUIC idle timeout; `0` disables it.
+                -   *Default value*: `30s`.
+            -   `keep_alive_interval` (string, optional): Interval of QUIC keep-alive packets, which keep connections open while they are idle.
+                -   *Default value*: `15s`.
+        -   The `h3` crate (0.0.8) sends `:scheme` and `:path` on `CONNECT`, which RFC 9114 section 4.4 says to omit. redproxy's own listener accepts this; a strict upstream may reject it. The fix is on h3's development branch and will come with its next release.
     -   **HTTP/1.1 over QUIC Configuration** (legacy):
         -   `type: "http1-over-quic"`
         -   `keep_alive` (boolean, optional): Enable Connection: keep-alive for connection reuse.
@@ -832,7 +841,7 @@ The `httpx` connector is an advanced HTTP proxy connector that supports modern H
     -   *Default value*: `false`.
     -   When `true`, supports both HTTP CONNECT tunneling and HTTP forward proxy requests.
     -   When `false`, only supports HTTP CONNECT tunneling.
-    -   Only supported with `http/1.1`.
+    -   Only supported with `http/1.1`; `h2` and `h3` reject it.
 -   `intercept_websocket_upgrades` (boolean, optional): Intercepts WebSocket upgrade requests and routes them through HTTP CONNECT tunneling.
     -   *Default value*: `false`.
     -   When `true`, requests containing WebSocket upgrade headers (`Upgrade: websocket`) are automatically tunneled through HTTP CONNECT instead of being forwarded as regular HTTP requests.
@@ -840,19 +849,35 @@ The `httpx` connector is an advanced HTTP proxy connector that supports modern H
     -   This option prevents HTTP proxies (like Squid) from removing WebSocket upgrade headers, ensuring proper WebSocket handshake completion.
     -   Recommended to set to `true` when using upstream HTTP proxies that don't properly handle WebSocket upgrades.
 -   `pool` (object, optional): Connection pool configuration for performance optimization.
+    -   > With `http/1.1`, connections are not reused yet: each forwarded request opens a new connection to the proxy (#722). With `h2` and `h3`, tunnels share connections as described below.
     -   `enable` (boolean, optional): Enable connection pooling.
         -   *Default value*: `true`.
     -   `max_connections` (integer, optional): Maximum connections per target host.
         -   *Default value*: `100`.
-        -   With `h2`: connections opened to the proxy before new tunnels share a full connection (their streams then wait until the server allows another one).
+        -   With `h2` and `h3`: connections opened to the proxy before new tunnels share a full connection (their streams then wait until the server allows another one).
     -   `idle_timeout_secs` (integer, optional): Idle timeout for pooled connections in seconds.
         -   *Default value*: `60`.
-        -   With `h2`: a connection without tunnels for this long is closed; `0` keeps it open. With `enable: false`, each tunnel has its own connection, closed with the tunnel.
+        -   With `h2` and `h3`: a connection without tunnels for this long is closed; `0` keeps it open. With `enable: false`, each tunnel has its own connection, closed shortly after the tunnel. Connections also close after their tunnels once the connector is dropped (for example on shutdown).
 -   `tls` (object, optional): TLS configuration for HTTPS proxy connections. Structure is similar to other TLS configurations with `insecure`, `ca`, `auth`, etc.
 -   `connect_timeout_secs` (integer, optional): Connection timeout in seconds.
     -   *Default value*: `10`.
 -   `resolve_timeout_secs` (integer, optional): DNS resolution timeout in seconds.
     -   *Default value*: `5`.
+
+HTTP/3 example:
+```yaml
+connectors:
+  - name: httpx-h3
+    type: httpx
+    server: "proxy.example.com"
+    port: 443
+    protocol:
+      type: "h3"
+      quic:
+        max_bi_streams: 100
+        keep_alive_interval: 15s
+    tls: {}
+```
 
 HTTP/2 example:
 ```yaml
