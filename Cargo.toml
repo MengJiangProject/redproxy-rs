@@ -10,8 +10,10 @@ name = "redproxy-rs"
 path = "src/main.rs"
 
 [features]
-default = ["quic","metrics","embedded-ui","ssh"]
+default = ["quic","h3","metrics","embedded-ui","ssh"]
 quic = ["quinn","futures-util","pin-project-lite"]
+# HTTP/3 on the httpx listener
+h3 = ["quic","dep:h3","dep:h3-quinn"]
 metrics = ["axum","tower","tower-http","prometheus"]
 embedded-ui = ["metrics"]
 ssh = ["dep:russh"]
@@ -50,6 +52,8 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 sync_wrapper = "1"
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
 
 # features quic
 quinn = { version = "0.11", optional = true}
@@ -77,6 +81,7 @@ winapi = {version = "0.3.9", features = ["winsock2","in6addr","inaddr","ws2def",
 # tokio-pipe = "0.2.12"
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-test = "0.4.5"
 test-log = { version = "0.2.21", default-features = false, features = ["trace"] }
 tempfile = "3.27"

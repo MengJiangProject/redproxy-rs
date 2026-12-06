@@ -264,6 +264,14 @@ impl TlsServerConfig {
         Ok(())
     }
 
+    /// The rustls configuration built by [`init`](Self::init), for transports that do
+    /// their own TLS (QUIC)
+    pub fn server_config(&self) -> Result<Arc<ServerConfig>> {
+        self.server_config
+            .clone()
+            .ok_or_else(|| anyhow!("TlsServerConfig not initialized"))
+    }
+
     pub fn acceptor(&self) -> Result<TlsAcceptor> {
         if let Some(config) = &self.server_config {
             Ok(TlsAcceptor::from(config.clone()))

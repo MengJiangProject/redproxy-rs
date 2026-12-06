@@ -1,14 +1,15 @@
 use std::fmt;
 
+pub mod common;
+pub mod context_ext;
 pub mod forward;
 pub mod http1;
 pub mod http2;
+#[cfg(feature = "h3")]
+pub mod http3;
+pub mod http_context;
 pub mod multiplexed;
 pub mod stream;
-//pub mod http3;
-pub mod common;
-pub mod context_ext;
-pub mod http_context;
 
 /// HTTP version enumeration
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

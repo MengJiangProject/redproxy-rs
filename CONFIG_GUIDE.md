@@ -363,11 +363,13 @@ listeners:
 
 The `httpx` listener is a unified HTTP listener that supports multiple HTTP protocol versions (HTTP/1.1, HTTP/2, HTTP/3) with automatic protocol negotiation via ALPN (Application-Layer Protocol Negotiation). This is an advanced listener type designed for modern HTTP proxy scenarios.
 
-> **Status**: HTTP/1.1 and HTTP/2 are implemented. HTTP/3 is planned; enabling `http3` is rejected at configuration verification.
+> **Status**: HTTP/1.1, HTTP/2 and HTTP/3 are implemented. HTTP/3 needs the `h3` cargo feature (on by default).
 >
 > With `http2.enable: true`, HTTP/2 is negotiated through ALPN (`h2`) on TLS listeners. On cleartext listeners, clients with prior knowledge (h2c) are detected from the HTTP/2 connection preface, and other connections are served as HTTP/1.1 on the same port. Over HTTP/2, `CONNECT` opens a tunnel; other requests (absolute `http://` URIs) are forwarded to the next hop as HTTP/1.1.
 >
-> `Expect: 100-continue` is forwarded and the next hop's `100 Continue` is relayed to the client. `timeouts.idle` bounds the HTTP/2 handshake, ends an exchange when neither direction moves data for that long, and closes a connection that has had no open streams for that long; keepalive pings detect dead peers.
+> With `http3.enable: true`, the listener also accepts QUIC on a UDP socket, by default on the same port number as `bind` (TCP and UDP ports are separate). HTTP/3 requests are handled like HTTP/2 ones, with the same TLS configuration (certificates, client authentication, SNI).
+>
+> `Expect: 100-continue` is forwarded and the next hop's `100 Continue` is relayed to the client. `timeouts.idle` bounds the HTTP/2 and QUIC handshakes, ends an exchange when neither direction moves data for that long, and closes an HTTP/2 connection that has had no open streams for that long (HTTP/3 uses the QUIC idle timeout); HTTP/2 keepalive pings detect dead peers.
 
 -   **`type: httpx`**
 -   **Common Parameters**: `name`, `bind`.
@@ -383,16 +385,18 @@ The `httpx` listener is a unified HTTP listener that supports multiple HTTP prot
     -   `http3` (object, optional): HTTP/3 configuration.
         -   `enable` (boolean, optional): Enable HTTP/3 support.
             -   *Default value*: `false`.
-        -   `bind` (string, optional): UDP bind address for HTTP/3 (must differ from TCP port).
+        -   `bind` (string, optional): UDP bind address for HTTP/3.
+            -   *Default value*: the listener's `bind` address (same port number, over UDP).
             -   *Example*: `"0.0.0.0:8443"`
         -   `maxConcurrentStreams` (integer, optional): Maximum concurrent streams per HTTP/3 connection.
-        -   `maxIdleTimeout` (string, optional): Maximum idle timeout for HTTP/3 connections.
+        -   `maxIdleTimeout` (string, optional): QUIC idle timeout for HTTP/3 connections: a number with `ms`, `s`, `m` or `h`, or plain seconds.
+            -   *Default value*: `timeouts.idle`.
             -   *Example*: `"30s"`
 -   `tls` (object, optional): TLS configuration for HTTPS support. Structure is the same as HTTP listener TLS configuration (see Section 4.3). Required for HTTP/3. HTTP/2 works with TLS (ALPN) and without it (h2c prior knowledge).
     -   ALPN protocols are automatically configured based on enabled protocol versions.
     -   Protocol preference order: HTTP/2 → HTTP/1.1
--   `udp` (object, optional): UDP support configuration.
-    -   `enable` (boolean, optional): Enable UDP support (required for HTTP/3).
+-   `udp` (object, optional): UDP support configuration. Not needed for HTTP/3.
+    -   `enable` (boolean, optional): Enable UDP support.
         -   *Default value*: `true`.
 -   `loopDetect` (object, optional): Loop detection configuration to prevent proxy loops.
     -   `enable` (boolean, optional): Enable loop detection.
@@ -403,16 +407,14 @@ The `httpx` listener is a unified HTTP listener that supports multiple HTTP prot
 
 **Protocol Requirements**:
 - At least one HTTP protocol (http1, http2, or http3) must be enabled.
-- HTTP/3 requires TLS configuration.
-- HTTP/3 requires UDP support to be enabled.
-- HTTP/3 UDP port must differ from the TCP port.
+- HTTP/3 requires TLS configuration that allows TLS 1.3 (QUIC uses TLS 1.3 only).
 
 **ALPN Negotiation**:
 The listener automatically configures ALPN protocols on its TLS (TCP) port based on enabled versions:
 - HTTP/2: `h2`
 - HTTP/1.1: `http/1.1`, `http/1.0`
 
-HTTP/3 runs over QUIC, so `h3` is never offered on the TCP port.
+HTTP/3 runs over QUIC, so `h3` is never offered on the TCP port; the QUIC socket uses ALPN `h3`.
 
 Examples:
 
@@ -430,7 +432,7 @@ listeners:
       http3:
         enable: false
 
-  # HttpX listener with TLS (HTTP/1.1 and HTTP/2 through ALPN)
+  # HttpX listener with TLS: HTTP/1.1 and HTTP/2 through ALPN, HTTP/3 over QUIC
   - name: httpx-advanced
     type: httpx
     bind: "0.0.0.0:8801"
@@ -440,9 +442,11 @@ listeners:
       http2:
         enable: true
         maxConcurrentStreams: 100
-      # http3 is not implemented yet and must stay disabled
+      # HTTP/3 over QUIC on UDP port 8801
       http3:
-        enable: false
+        enable: true
+        maxConcurrentStreams: 100
+        maxIdleTimeout: "30s"
     tls:
       cert: server.crt
       key: server.key
