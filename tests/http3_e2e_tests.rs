@@ -51,8 +51,20 @@ async fn start_origin() -> SocketAddr {
                             header("content-length"),
                             header("transfer-encoding"),
                         );
-                        let body = req.into_body().collect().await.unwrap().to_bytes();
-                        let text = format!("{}\nbody-bytes={}\n", line, body.len());
+                        let collected = req.into_body().collect().await.unwrap();
+                        let trailer = collected
+                            .trailers()
+                            .and_then(|t| t.get("x-digest"))
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("-")
+                            .to_string();
+                        let body = collected.to_bytes();
+                        let text = format!(
+                            "{}\nbody-bytes={} trailer-x-digest={}\n",
+                            line,
+                            body.len(),
+                            trailer
+                        );
                         Ok::<_, Infallible>(hyper::Response::new(Full::new(Bytes::from(text))))
                     });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -415,4 +427,97 @@ async fn h3_and_tcp_share_the_port_number() {
     let (status, text) = exchange(&mut client, req, None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(text.contains("target=/udp"), "{text}");
+}
+
+/// Origin that answers as soon as it has the request head, then reads the body and
+/// reports its length
+async fn start_answer_first_origin() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    seen.extend_from_slice(&chunk[..n]);
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready")
+                    .await;
+                while !seen.ends_with(b"0\r\n\r\n") {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&chunk[..n]);
+                }
+                let _ = tx.send(String::from_utf8_lossy(&seen).into_owned());
+            });
+        }
+    });
+    (addr, rx)
+}
+
+#[tokio::test]
+async fn h3_request_head_is_forwarded_before_the_body_arrives() {
+    let (origin, mut seen) = start_answer_first_origin().await;
+    let proxy = start_proxy("").await;
+    let mut client = h3_client(&proxy).await;
+
+    // A duplex client: it sends its body only after the response has started
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{origin}/duplex"))
+        .body(())
+        .unwrap();
+    let mut stream = client.send_request(req).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), stream.recv_response())
+        .await
+        .expect("the request head was held back waiting for the body")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    stream
+        .send_data(Bytes::from_static(b"late body"))
+        .await
+        .unwrap();
+    stream.finish().await.unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(3), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(request.contains("late body"), "{request}");
+}
+
+#[tokio::test]
+async fn h3_trailers_of_a_request_without_data_reach_the_origin() {
+    let origin = start_origin().await;
+    let proxy = start_proxy("").await;
+    let mut client = h3_client(&proxy).await;
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{origin}/trailer-only"))
+        .header("trailer", "x-digest")
+        .body(())
+        .unwrap();
+    let mut stream = client.send_request(req).await.unwrap();
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-digest", "abc".parse().unwrap());
+    stream.send_trailers(trailers).await.unwrap();
+    stream.finish().await.unwrap();
+    let response = stream.recv_response().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut text = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+        text.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    let text = String::from_utf8_lossy(&text);
+    assert!(text.contains("body-bytes=0 trailer-x-digest=abc"), "{text}");
 }

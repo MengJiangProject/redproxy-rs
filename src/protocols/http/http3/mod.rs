@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, anyhow};
 use bytes::{Buf, Bytes};
 use h3::error::{Code, ConnectionError, StreamError};
 use h3::server::RequestStream;
-use http::{HeaderMap, Method, Response, header};
+use http::{HeaderMap, Response};
 use tokio::sync::mpsc::Sender;
 use tracing::{debug, warn};
 
@@ -52,12 +52,15 @@ pub fn server_config(
         transport.max_concurrent_bidi_streams(n.into());
     }
     let idle = settings.max_idle_timeout.unwrap_or(idle_timeout);
-    if !idle.is_zero() {
-        transport.max_idle_timeout(Some(
+    // Zero disables the timeout, as it does elsewhere; quinn would keep its default
+    transport.max_idle_timeout(if idle.is_zero() {
+        None
+    } else {
+        Some(
             idle.try_into()
                 .map_err(|_| anyhow!("HTTP/3 idle timeout {:?} is too large", idle))?,
-        ));
-    }
+        )
+    });
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
@@ -151,27 +154,11 @@ async fn serve_connection(
                     let (head, ()) = request.into_parts();
                     let (send, recv) = stream.split();
                     let mut recv = H3Recv::new(recv);
-                    // Learn whether a body follows, so it can be framed for HTTP/1.1. A
-                    // CONNECT client and one waiting for 100 Continue send nothing yet.
-                    if head.method != Method::CONNECT && !head.headers.contains_key(header::EXPECT)
-                    {
-                        let idle = shared.idle_timeout;
-                        let peek = recv.peek();
-                        let peeked = if idle.is_zero() {
-                            peek.await
-                        } else {
-                            tokio::time::timeout(idle, peek).await.unwrap_or_else(|_| {
-                                Err(anyhow!("timed out waiting for the request body"))
-                            })
-                        };
-                        if let Err(e) = peeked {
-                            debug!(
-                                "HTTP/3: reading the request body from {}: {}",
-                                shared.source, e
-                            );
-                            return;
-                        }
-                    }
+                    // See whether the body has already ended, so a body-less request is
+                    // not framed as chunked for HTTP/1.1. This never waits: a client may
+                    // send its body only after a response (CONNECT, Expect, duplex
+                    // streams), so anything not yet known counts as a body.
+                    recv.probe();
                     handle_stream(shared, head, recv, H3Send::new(send)).await;
                 });
             }
@@ -189,14 +176,22 @@ fn is_normal_close(error: &ConnectionError) -> bool {
 type QuicRecv = RequestStream<h3_quinn::RecvStream, Bytes>;
 type QuicSend = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 
+/// What is known about the trailers once the body data has ended
+enum Trailers {
+    Unknown,
+    None,
+    Peeked(HeaderMap),
+}
+
 /// The request body of an `h3` stream.
 ///
-/// `h3` cannot tell whether the body has ended without reading, so the first chunk may
-/// be read ahead with [`peek`](Self::peek) and is returned first.
+/// `h3` cannot tell whether the request has ended without reading, so
+/// [`probe`](Self::probe) checks without waiting; whatever it reads is returned first.
 struct H3Recv {
     stream: QuicRecv,
     peeked: Option<Bytes>,
-    ended: bool,
+    data_ended: bool,
+    trailers: Trailers,
 }
 
 impl H3Recv {
@@ -204,22 +199,28 @@ impl H3Recv {
         Self {
             stream,
             peeked: None,
-            ended: false,
+            data_ended: false,
+            trailers: Trailers::Unknown,
         }
     }
 
-    /// Read the first chunk of the body (or its end) ahead
-    async fn peek(&mut self) -> Result<()> {
-        match std::future::poll_fn(|cx| self.stream.poll_recv_data(cx)).await {
-            Ok(Some(mut data)) => {
+    /// Look at what has already arrived, without waiting for more
+    fn probe(&mut self) {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match self.stream.poll_recv_data(&mut cx) {
+            Poll::Ready(Ok(Some(mut data))) => {
                 self.peeked = Some(data.copy_to_bytes(data.remaining()));
-                Ok(())
+                return;
             }
-            Ok(None) => {
-                self.ended = true;
-                Ok(())
-            }
-            Err(e) => Err(anyhow!("{}", e)),
+            Poll::Ready(Ok(None)) => self.data_ended = true,
+            // Errors and data still on its way are left to the normal reads
+            Poll::Ready(Err(_)) | Poll::Pending => return,
+        }
+        // The data has ended; trailers may still follow
+        match self.stream.poll_recv_trailers(&mut cx) {
+            Poll::Ready(Ok(Some(trailers))) => self.trailers = Trailers::Peeked(trailers),
+            Poll::Ready(Ok(None)) => self.trailers = Trailers::None,
+            Poll::Ready(Err(_)) | Poll::Pending => {}
         }
     }
 }
@@ -248,7 +249,7 @@ impl RecvHalf for H3Recv {
         if let Some(data) = self.peeked.take() {
             return Poll::Ready(Some(Ok(data)));
         }
-        if self.ended {
+        if self.data_ended {
             return Poll::Ready(None);
         }
         match self.stream.poll_recv_data(cx) {
@@ -256,7 +257,7 @@ impl RecvHalf for H3Recv {
                 Poll::Ready(Some(Ok(data.copy_to_bytes(data.remaining()))))
             }
             Poll::Ready(Ok(None)) => {
-                self.ended = true;
+                self.data_ended = true;
                 Poll::Ready(None)
             }
             Poll::Ready(Err(e)) => Poll::Ready(Some(Err(recv_error(e)))),
@@ -268,11 +269,22 @@ impl RecvHalf for H3Recv {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<Option<HeaderMap>, RecvError>> {
-        self.stream.poll_recv_trailers(cx).map_err(recv_error)
+        match std::mem::replace(&mut self.trailers, Trailers::None) {
+            Trailers::Peeked(trailers) => Poll::Ready(Ok(Some(trailers))),
+            Trailers::None => Poll::Ready(Ok(None)),
+            Trailers::Unknown => {
+                let result = self.stream.poll_recv_trailers(cx).map_err(recv_error);
+                if result.is_pending() {
+                    self.trailers = Trailers::Unknown;
+                }
+                result
+            }
+        }
     }
 
+    /// Ended only when both the data and the absence of trailers are known
     fn is_end_stream(&self) -> bool {
-        self.ended && self.peeked.is_none()
+        self.data_ended && self.peeked.is_none() && matches!(self.trailers, Trailers::None)
     }
 }
 
@@ -331,5 +343,35 @@ impl SendHalf for H3Send {
             self.finished = true;
             self.stream.stop_stream(Code::H3_INTERNAL_ERROR);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_idle_timeout_disables_the_quic_idle_timeout() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        std::fs::write(&cert, certified.cert.pem()).unwrap();
+        std::fs::write(&key, certified.signing_key.serialize_pem()).unwrap();
+        let mut tls: TlsServerConfig = serde_yaml_ng::from_str(&format!(
+            "cert: {}\nkey: {}\n",
+            cert.display(),
+            key.display()
+        ))
+        .unwrap();
+        tls.init().unwrap();
+
+        let unlimited = server_config(&tls, &ServerSettings::default(), Duration::ZERO).unwrap();
+        assert!(format!("{:?}", unlimited.transport).contains("max_idle_timeout: None"));
+
+        let bounded =
+            server_config(&tls, &ServerSettings::default(), Duration::from_secs(30)).unwrap();
+        assert!(!format!("{:?}", bounded.transport).contains("max_idle_timeout: None"));
     }
 }
