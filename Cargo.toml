@@ -49,6 +49,7 @@ h2 = "0.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
+sync_wrapper = "1"
 
 # features quic
 quinn = { version = "0.11", optional = true}
