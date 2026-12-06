@@ -484,10 +484,10 @@ All parameters are required. In signatures, `T` and `U` stand for any type, `[T]
         -   `index_of("hello", "x", 0)` evaluates to `-1`.
 
 -   **`replace(text: string, pattern: string, replacement: string) => string`**
-    -   Replaces the first occurrence of the plain string `pattern` (not a regex) in `text` with `replacement`. An empty `pattern` returns `text` unchanged. `replacement` is expanded like in `replace_regex`: `$0` is the matched text and `$$` is a literal `$`.
+    -   Replaces the first occurrence of the plain string `pattern` (not a regex) in `text` with `replacement`. An empty `pattern` returns `text` unchanged. `replacement` is inserted literally: unlike in `replace_regex`, `$` has no special meaning.
     -   Examples:
         -   `replace("a.b.c", ".", "-")` evaluates to `"a-b.c"`.
-        -   `replace("abc", "b", "[$0]")` evaluates to `"a[b]c"`.
+        -   `replace("abc", "b", "[$0]")` evaluates to `"a[$0]c"`.
 
 -   **`slice(text: string, begin_index: integer, end_index: integer) => string`**
     -   The characters of `text` from `begin_index` up to, not including, `end_index`. Negative indices count from the end of `text`; the indices are then clamped to the length, and `begin_index >= end_index` gives `""`.
@@ -552,7 +552,7 @@ All parameters are required. In signatures, `T` and `U` stand for any type, `[T]
         -   `match_str("abc", "x")` evaluates to `[]`.
 
 -   **`replace_regex(text: string, pattern: string, replacement: string) => string`**
-    -   Replaces every match of `pattern` in `text` with `replacement`. In `replacement`, `$0` is the matched text, `$1`, `$2`, ... and `$name` are capture groups (write `${1}` when a letter, digit or `_` follows), and `$$` is a literal `$`. A group that does not exist or did not take part in the match is replaced by `""`.
+    -   Replaces every match of `pattern` in `text` with `replacement`. In `replacement`, `$0` is the matched text, `$1`, `$2`, ... and `$name` are capture groups (write `${1}` when a letter, digit or `_` follows), and `$$` is a literal `$`. A group that does not exist or did not take part in the match is replaced by `""`. (`replace` inserts its replacement literally.)
     -   Errors: An invalid `pattern` is a compile error (`invalid regex: ...`) when it is a literal, and a runtime error when it is computed.
     -   Examples:
         -   `replace_regex("a1b22", "[0-9]+", "#")` evaluates to `"a#b#"`.

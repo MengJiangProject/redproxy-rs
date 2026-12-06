@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use regex::{Regex, escape};
+use regex::Regex;
 
 use super::compile::{TyErr, Typer, compatible, join};
 use super::eval::{
@@ -297,12 +297,12 @@ const TABLE: &[Def] = &[
         returns: "string",
         doc: "Replaces the first occurrence of the plain string `pattern` (not a regex) in \
               `text` with `replacement`. An empty `pattern` returns `text` unchanged. \
-              `replacement` is expanded like in `replace_regex`: `$0` is the matched text \
-              and `$$` is a literal `$`.",
+              `replacement` is inserted literally: unlike in `replace_regex`, `$` has no \
+              special meaning.",
         errors: "",
         examples: &[
             Is(r#"replace("a.b.c", ".", "-")"#, r#""a-b.c""#),
-            Is(r#"replace("abc", "b", "[$0]")"#, r#""a[b]c""#),
+            Is(r#"replace("abc", "b", "[$0]")"#, r#""a[$0]c""#),
         ],
     },
     Def {
@@ -464,7 +464,7 @@ const TABLE: &[Def] = &[
               `replacement`, `$0` is the matched text, `$1`, `$2`, ... and `$name` are \
               capture groups (write `${1}` when a letter, digit or `_` follows), and `$$` is \
               a literal `$`. A group that does not exist or did not take part in the match \
-              is replaced by `\"\"`.",
+              is replaced by `\"\"`. (`replace` inserts its replacement literally.)",
         errors: REGEX_ERRORS,
         examples: &[
             Is(r##"replace_regex("a1b22", "[0-9]+", "#")"##, r##""a#b#""##),
@@ -1050,9 +1050,7 @@ async fn call_inner(
             if p.is_empty() {
                 return Ok(a[0].clone());
             }
-            let r = cache.get(&escape(p))?;
-            let out = r.replacen(s, 1, a[2].as_str()?);
-            limit(out.into_owned())?
+            limit(s.replacen(p, a[2].as_str()?, 1))?
         }
         B::ReplaceRegex => {
             let s = a[0].as_str()?;
@@ -1326,6 +1324,24 @@ mod tests {
                     d.name, p.name, p.kind, p.ty
                 );
             }
+        }
+    }
+
+    /// `replace` inserts its replacement literally; `replace_regex`
+    /// expands `$` references.
+    #[tokio::test]
+    async fn replace_is_literal_and_replace_regex_expands() {
+        let cases = [
+            (r#"replace("abc", "b", "$x")"#, "a$xc"),
+            (r#"replace("abc", "b", "$0")"#, "a$0c"),
+            (r#"replace("abc", "b", "$$")"#, "a$$c"),
+            (r#"replace("a$b", "$", "${1}")"#, "a${1}b"),
+            (r#"replace_regex("abc", "b", "$x")"#, "ac"),
+            (r#"replace_regex("abc", "b", "$0$0")"#, "abbc"),
+            (r#"replace_regex("abc", "b", "$$")"#, "a$c"),
+        ];
+        for (src, want) in cases {
+            assert_eq!(run(src).await.unwrap(), Value::from(want), "{src}");
         }
     }
 }
