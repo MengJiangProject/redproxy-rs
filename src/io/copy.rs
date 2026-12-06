@@ -52,9 +52,10 @@ impl CopyOperation {
         self
     }
 
-    /// Set idle timeout for copy operations (based on inactivity)
+    /// Set idle timeout for copy operations (based on inactivity).
+    /// Zero disables the timeout, as it does for the configured `timeouts.idle`.
     pub fn idle_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.idle_timeout = Some(timeout);
+        self.idle_timeout = (!timeout.is_zero()).then_some(timeout);
         self
     }
 
@@ -1041,5 +1042,31 @@ mod tests {
             "received {} bytes, content differs",
             received.len()
         );
+    }
+
+    #[tokio::test]
+    async fn zero_idle_timeout_disables_the_timeout() {
+        use tokio::io::AsyncWriteExt;
+        let (src_inner, mut src_feed) = tokio::io::duplex(1024);
+        let (dst_inner, _receiver) = tokio::io::duplex(1024);
+        let copy = tokio::spawn(
+            CopyOperation::new(
+                crate::io::make_buffered_stream(src_inner),
+                crate::io::make_buffered_stream(dst_inner),
+            )
+            .disable_splice()
+            .max_bytes(4)
+            .idle_timeout(std::time::Duration::ZERO)
+            .execute(),
+        );
+        // The source is quiet across several timer ticks before sending its data
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        src_feed.write_all(b"data").await.unwrap();
+        let (copied, _, _) = tokio::time::timeout(std::time::Duration::from_secs(2), copy)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("zero must mean no idle timeout");
+        assert_eq!(copied, 4);
     }
 }
