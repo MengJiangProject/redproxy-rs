@@ -55,7 +55,7 @@ Milu supports the following fundamental data types:
             -   `\` followed by whitespace: Consumes the backslash and all subsequent whitespace until a non-whitespace character (e.g., `"a\   b"` becomes `"ab"`).
     -   **Template Strings**: Enclosed in backticks (`` ` ``). Allow for embedding expressions.
         -   Example: `` `Hello, ${name}!` ``
-        -   Embedded expressions: `${expression}`. The `expression` is any valid Milu expression.
+        -   Embedded expressions: `${expression}`. The `expression` is any valid Milu expression; whitespace and comments around it are allowed (`${ name }`).
         -   Escape sequences within template strings:
             -   Same as standard strings (`\n`, `\t`, `\u{XXXX}`, etc.).
             -   Additionally: `\\`` (for a literal backtick), `\$` (for a literal dollar sign not starting an expression).
@@ -229,6 +229,23 @@ Milu provides conditional evaluation through `if-then-else` expressions.
 -   **Native Object Property Access**:
     -   Syntax: `my_object.property_name`
     -   Example: `request.source.host`
+
+### 1.8. Program Structure, Syntax Errors and Limits
+
+-   A program is one expression, optionally followed by `;;`. Whitespace and comments are allowed between any two tokens, including after the final `;;` and before the `}` that closes a template `${...}`.
+-   `(a)` is grouping, `()` is the empty tuple and a one-element tuple needs a trailing comma: `(a,)`. Arrays allow a trailing comma (`[1, 2,]`); function call arguments and parameter lists do not.
+-   Syntax errors report the 1-based line and column, what was expected and what was found:
+    ```text
+    SyntaxError at 1:6: expected expression, found ')'
+    SyntaxError at 2:3: expected expression, found '*'
+    SyntaxError at 1:12: expected 'else', found end of input
+    ```
+    Unterminated strings, templates, block comments and brackets are reported at the position where they were opened:
+    ```text
+    SyntaxError at 1:1: unterminated template literal
+    SyntaxError at 1:2: unclosed '(': expected ',' or ')', found end of input
+    ```
+-   Parsing takes time linear in the input size. Nesting (brackets, template `${}`, `if`/`let`/`?:` operands, assignments and unary operators) is limited to 256 levels (`parser::MAX_DEPTH`); deeper input is the error `expression nested too deeply (limit 256)`. The produced expression tree is also limited to 320 levels (`parser::MAX_AST_DEPTH`): every binary or unary operator in a chain adds a level even without brackets, so a chain like `a || b || ...` with more than ~320 operators is rejected with ``expression nested too deeply (limit 320); for long alternatives use `x _: [...]` ``. Such chains could not be evaluated anyway (evaluation is limited to 256 nested frames); write `host _: ["a", "b", ...]` instead.
 
 ## Part 2: Standard Library and Operators
 

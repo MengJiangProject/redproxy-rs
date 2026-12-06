@@ -4,9 +4,6 @@ version = "0.2.1"
 edition = "2024"
 
 [dependencies]
-nom = "8"
-nom_locate = "5"
-nom-language = "0.1"
 regex = "1"
 anyhow = "1.0"
 tracing = "0.1"

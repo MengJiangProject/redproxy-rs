@@ -12,6 +12,11 @@ Milu is a "[four-unlike](https://en.wikipedia.org/wiki/P%C3%A8re_David%27s_deer#
 milu's syntax is like a a bit of haskell, and a bit of ocaml, some javascript, and `_:` opreator from swift. 
 Each milu program is one and only one expression that evaluates into a value.
 
+The parser is hand-written and linear-time; syntax errors look like
+`SyntaxError at 1:6: expected expression, found ')'`. See
+[MILU_LANG_GUIDE.md](MILU_LANG_GUIDE.md) §1.8 for the error format and the
+nesting limit.
+
 ## Builtin operators and precedence
 
 |Precedence|Operator|Associativity|Syntax|

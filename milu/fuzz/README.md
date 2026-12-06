@@ -23,9 +23,9 @@ Notes:
 
 - `seeds/` is generated from the e2e test table:
   `cargo test -p milu --test e2e dump_fuzz_seeds -- --ignored`.
-- Inputs longer than 512 bytes or nested deeper than 4 brackets are skipped
-  (`fuzz_targets/common.rs`): the nom parser is exponential in nesting depth,
-  badly so for unclosed brackets (BEA-15).
+- Inputs longer than 512 bytes are skipped (`fuzz_targets/common.rs`).
+  Parsing is linear since BEA-15, so `parse` needs no timeout flags; the
+  parser rejects nesting deeper than `parser::MAX_DEPTH` (256).
 - Evaluation has a depth limit but no step budget, so exponential user
   programs (`let f(n) = ... f(n-1) + f(n-1) in f(54)`) run "forever". Use fork
   mode with `-ignore_timeouts=1` so such inputs do not stop the run.
