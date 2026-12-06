@@ -12,7 +12,7 @@ listeners:
       http1:
         enable: true
       http2:
-        enable: false
+        enable: true   # cleartext: HTTP/1.1 requests go through h2c preface detection
       http3:
         enable: false
 
@@ -24,7 +24,7 @@ listeners:
       http1:
         enable: true
       http2:
-        enable: false
+        enable: true   # cleartext: HTTP/1.1 requests go through h2c preface detection
       http3:
         enable: false
 

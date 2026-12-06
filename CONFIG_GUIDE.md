@@ -363,7 +363,9 @@ listeners:
 
 The `httpx` listener is a unified HTTP listener that supports multiple HTTP protocol versions (HTTP/1.1, HTTP/2, HTTP/3) with automatic protocol negotiation via ALPN (Application-Layer Protocol Negotiation). This is an advanced listener type designed for modern HTTP proxy scenarios.
 
-> **Status**: only HTTP/1.1 is implemented. Enabling `http2` or `http3` is rejected at configuration verification. HTTP/2 and HTTP/3 are planned.
+> **Status**: HTTP/1.1 and HTTP/2 are implemented. HTTP/3 is planned; enabling `http3` is rejected at configuration verification.
+>
+> With `http2.enable: true`, HTTP/2 is negotiated through ALPN (`h2`) on TLS listeners. On cleartext listeners, clients with prior knowledge (h2c) are detected from the HTTP/2 connection preface, and other connections are served as HTTP/1.1 on the same port. Over HTTP/2, `CONNECT` opens a tunnel; other requests (absolute `http://` URIs) are forwarded to the next hop as HTTP/1.1.
 
 -   **`type: httpx`**
 -   **Common Parameters**: `name`, `bind`.
@@ -374,26 +376,26 @@ The `httpx` listener is a unified HTTP listener that supports multiple HTTP prot
     -   `http2` (object, optional): HTTP/2 configuration.
         -   `enable` (boolean, optional): Enable HTTP/2 support.
             -   *Default value*: `false`.
-        -   `max_concurrent_streams` (integer, optional): Maximum concurrent streams per HTTP/2 connection.
-        -   `initial_window_size` (integer, optional): Initial window size for HTTP/2 flow control.
+        -   `maxConcurrentStreams` (integer, optional): Maximum concurrent streams per HTTP/2 connection.
+        -   `initialWindowSize` (integer, optional): Initial window size for HTTP/2 flow control.
     -   `http3` (object, optional): HTTP/3 configuration.
         -   `enable` (boolean, optional): Enable HTTP/3 support.
             -   *Default value*: `false`.
         -   `bind` (string, optional): UDP bind address for HTTP/3 (must differ from TCP port).
             -   *Example*: `"0.0.0.0:8443"`
-        -   `max_concurrent_streams` (integer, optional): Maximum concurrent streams per HTTP/3 connection.
-        -   `max_idle_timeout` (string, optional): Maximum idle timeout for HTTP/3 connections.
+        -   `maxConcurrentStreams` (integer, optional): Maximum concurrent streams per HTTP/3 connection.
+        -   `maxIdleTimeout` (string, optional): Maximum idle timeout for HTTP/3 connections.
             -   *Example*: `"30s"`
--   `tls` (object, optional): TLS configuration for HTTPS support. Structure is the same as HTTP listener TLS configuration (see Section 4.3). Required for HTTP/2 and HTTP/3 protocols.
+-   `tls` (object, optional): TLS configuration for HTTPS support. Structure is the same as HTTP listener TLS configuration (see Section 4.3). Required for HTTP/3. HTTP/2 works with TLS (ALPN) and without it (h2c prior knowledge).
     -   ALPN protocols are automatically configured based on enabled protocol versions.
-    -   Protocol preference order: HTTP/3 → HTTP/2 → HTTP/1.1
+    -   Protocol preference order: HTTP/2 → HTTP/1.1
 -   `udp` (object, optional): UDP support configuration.
     -   `enable` (boolean, optional): Enable UDP support (required for HTTP/3).
         -   *Default value*: `true`.
--   `loop_detect` (object, optional): Loop detection configuration to prevent proxy loops.
+-   `loopDetect` (object, optional): Loop detection configuration to prevent proxy loops.
     -   `enable` (boolean, optional): Enable loop detection.
         -   *Default value*: `false`.
-    -   `max_hops` (integer, optional): Maximum allowed proxy hops before rejecting request.
+    -   `maxHops` (integer, optional): Maximum allowed proxy hops before rejecting request.
         -   *Default value*: `5`.
 -   `auth` (object, optional): Authentication configuration. Structure is similar to SOCKS authentication (see Section 4.4).
 
@@ -404,10 +406,11 @@ The `httpx` listener is a unified HTTP listener that supports multiple HTTP prot
 - HTTP/3 UDP port must differ from the TCP port.
 
 **ALPN Negotiation**:
-The listener automatically configures ALPN protocols based on enabled versions:
-- HTTP/3: `h3`, `h3-29`
+The listener automatically configures ALPN protocols on its TLS (TCP) port based on enabled versions:
 - HTTP/2: `h2`
 - HTTP/1.1: `http/1.1`, `http/1.0`
+
+HTTP/3 runs over QUIC, so `h3` is never offered on the TCP port.
 
 Examples:
 
@@ -425,16 +428,17 @@ listeners:
       http3:
         enable: false
 
-  # HttpX listener with TLS (HTTP/1.1 over TLS)
+  # HttpX listener with TLS (HTTP/1.1 and HTTP/2 through ALPN)
   - name: httpx-advanced
     type: httpx
     bind: "0.0.0.0:8801"
     protocols:
       http1:
         enable: true
-      # http2 / http3 are not implemented yet and must stay disabled
       http2:
-        enable: false
+        enable: true
+        maxConcurrentStreams: 100
+      # http3 is not implemented yet and must stay disabled
       http3:
         enable: false
     tls:
@@ -445,9 +449,9 @@ listeners:
         required: false
     udp:
       enable: true
-    loop_detect:
+    loopDetect:
       enable: true
-      max_hops: 10
+      maxHops: 10
     auth:
       required: false
       users:
