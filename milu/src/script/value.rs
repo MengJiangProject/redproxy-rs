@@ -20,6 +20,15 @@ use super::types::Type;
 /// the stack; building it is an error ("value nested too deeply") instead.
 pub const MAX_VALUE_DEPTH: u32 = 512;
 
+/// Maximum [size](Value::size) of an array or tuple built by a program.
+/// Arrays and tuples share their parts, so without a limit a few steps
+/// could build values whose printing, comparison or hashing never ends;
+/// building a larger one is an error ("value too large").
+pub const MAX_VALUE_SIZE: u64 = 1 << 20;
+
+/// Bytes of a string counted as one unit of [`Value::size`].
+pub const STRING_SIZE_UNIT: usize = 64;
+
 /// A runtime value.
 ///
 /// Values are immutable; arrays, tuples and strings are reference counted,
@@ -143,17 +152,32 @@ pub struct Seq(Arc<SeqInner>);
 struct SeqInner {
     items: Vec<Value>,
     depth: u32,
+    size: u64,
+    objects: bool,
 }
 
 impl Seq {
     pub fn new(items: Vec<Value>) -> Self {
         let depth = 1 + items.iter().map(Value::depth).max().unwrap_or(0);
-        Seq(Arc::new(SeqInner { items, depth }))
+        let size = items.iter().fold(1u64, |n, x| n.saturating_add(x.size()));
+        let objects = items.iter().any(Value::has_objects);
+        Seq(Arc::new(SeqInner {
+            items,
+            depth,
+            size,
+            objects,
+        }))
     }
 
     /// Nesting depth: 1 for a sequence of scalars.
     pub fn depth(&self) -> u32 {
         self.0.depth
+    }
+
+    /// Size of the data as if shared parts were copied; see
+    /// [`MAX_VALUE_SIZE`].
+    pub fn size(&self) -> u64 {
+        self.0.size
     }
 
     pub fn ptr_eq(a: &Seq, b: &Seq) -> bool {
@@ -201,6 +225,28 @@ impl Value {
             Value::Tuple(_) => "tuple",
             Value::Object(_) => "object",
             Value::Function(_) => "function",
+        }
+    }
+
+    /// Size of the data with shared parts counted every time they occur:
+    /// one per value, plus one per [`STRING_SIZE_UNIT`] bytes of a string.
+    /// Walking a value (printing, comparing, hashing it) takes time
+    /// proportional to it; see [`MAX_VALUE_SIZE`].
+    pub fn size(&self) -> u64 {
+        match self {
+            Value::Array(s) | Value::Tuple(s) => s.size(),
+            Value::String(s) => 1 + (s.len() / STRING_SIZE_UNIT) as u64,
+            _ => 1,
+        }
+    }
+
+    /// True if host objects occur in the value, also inside arrays and
+    /// tuples.
+    pub(crate) fn has_objects(&self) -> bool {
+        match self {
+            Value::Object(_) => true,
+            Value::Array(s) | Value::Tuple(s) => s.0.objects,
+            _ => false,
         }
     }
 

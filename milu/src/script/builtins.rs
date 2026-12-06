@@ -11,7 +11,9 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use regex::{Regex, escape};
 
 use super::compile::{TyErr, Typer, compatible, join};
-use super::eval::{Cx, RegexCache, call_value, force, force_deep, new_seq, push_str, values_equal};
+use super::eval::{
+    Cx, RegexCache, call_value, force, force_deep, new_seq, print, push_str, values_equal,
+};
 use super::types::Type;
 use super::value::Value;
 
@@ -417,7 +419,10 @@ async fn call_inner(
         }
     };
     Ok(match b {
-        B::ToString => a[0].to_string().into(),
+        B::ToString => {
+            cx.charge(a[0].size())?;
+            print(&a[0])?.into()
+        }
         B::ToInteger => {
             let s = a[0].as_str()?;
             s.parse::<i64>()
@@ -627,6 +632,7 @@ async fn call_inner(
         }
         B::Join => {
             let items = a[0].as_seq()?.clone();
+            cx.charge(items.size())?;
             let sep = a[1].as_str()?;
             let mut out = String::new();
             for (i, item) in items.iter().enumerate() {
@@ -635,7 +641,7 @@ async fn call_inner(
                 }
                 match force(item.clone()).await? {
                     Value::String(s) => push_str(&mut out, &s)?,
-                    other => push_str(&mut out, &other.to_string())?,
+                    other => push_str(&mut out, &print(&other)?)?,
                 }
             }
             out.into()

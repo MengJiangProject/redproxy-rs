@@ -1174,6 +1174,67 @@ fn foreign_closure_types_are_rejected() {
 
 // ---- review fixes, third pass (PR #732) ----
 
+/// Arrays and tuples share their parts; walking one (printing, comparing,
+/// forcing, returning it) must not expand the sharing without limit.
+#[test]
+fn shared_values_are_bounded() {
+    on_small_stack(|| {
+        rt().block_on(async {
+            let build = "let yes(x) = true; f(n, a) = if n == 0 then a else \
+                         f(n - 1, find([[a, a]], yes)) in";
+            let quick = Duration::from_secs(5);
+            for (src, want) in [
+                // 2^31 parts: too large to build
+                (
+                    format!("{build} to_string(f(30, 0)) == \"\""),
+                    "value too large",
+                ),
+                (format!("{build} f(30, 0) == f(30, 0)"), "value too large"),
+                (format!("{build} f(30, 0)"), "value too large"),
+                // 2^19 parts: walking them takes more steps than the budget
+                (
+                    format!("{build} to_string(f(18, 0)) == \"\""),
+                    "step budget",
+                ),
+                (
+                    format!("{build} join([f(18, 0)], \",\") == \"\""),
+                    "step budget",
+                ),
+                (format!("{build} f(18, 0) == f(18, 0)"), "step budget"),
+                (format!("{build} [f(18, 0)] == [f(18, 0)]"), "step budget"),
+                (format!("{build} f(18, 0) != f(18, 0)"), "step budget"),
+            ] {
+                let started = Instant::now();
+                match eval(&src).await {
+                    Ok(_) => panic!("{src}: expected an error"),
+                    Err(e) => assert!(e.contains(want), "{src}: {e}"),
+                }
+                assert!(started.elapsed() < quick, "{src}: slow");
+            }
+            // returning one and comparing it with itself are cheap
+            for (src, want) in [
+                (format!("{build} let x = f(18, 0) in x == x"), true),
+                (
+                    format!("{build} let x = f(18, 0) in [x, 1] == [x, 1]"),
+                    true,
+                ),
+                (format!("{build} array_includes([f(18, 0)], 1, 0)"), false),
+            ] {
+                let started = Instant::now();
+                assert_eq!(eval(&src).await, Ok(want.into()), "{src}");
+                assert!(started.elapsed() < quick, "{src}: slow");
+            }
+            let started = Instant::now();
+            let v = eval(&format!("{build} f(18, 0)")).await.unwrap();
+            assert_eq!(v.size(), (1 << 19) - 1);
+            assert!(started.elapsed() < quick, "returning: slow");
+            // strings count by length
+            let s = "x".repeat(STRING_SIZE_UNIT * 100);
+            assert_eq!(Value::array(vec![s.into(), 1.into()]).size(), 1 + 101 + 1);
+        })
+    });
+}
+
 /// Types are bounded in size, so exponential types fail fast.
 #[test]
 fn large_types_are_rejected_quickly() {

@@ -15,6 +15,7 @@
 //! re-evaluate bindings when called.
 
 use std::cmp::Ordering as O;
+use std::fmt::{self, Write};
 use std::future::Future;
 use std::mem;
 use std::pin::Pin;
@@ -28,7 +29,9 @@ use regex::Regex;
 use super::builtins::{self, Builtin};
 use super::ir::{FnDef, LetDef, Node, NodeKind, Pattern};
 use super::types::Type;
-use super::value::{Closure, Function, HostFn, MAX_VALUE_DEPTH, NoValue, Seq, Value};
+use super::value::{
+    Closure, Function, HostFn, MAX_VALUE_DEPTH, MAX_VALUE_SIZE, NoValue, Seq, Value,
+};
 use crate::parser::{BinOp, UnOp};
 
 /// Default maximum nesting of evaluation frames (compound expressions being
@@ -116,6 +119,19 @@ impl<'g> Cx<'g> {
             );
         }
         self.steps += 1;
+        Ok(())
+    }
+
+    /// Charges `n` steps at once, for work proportional to the size of a
+    /// value.
+    pub fn charge(&mut self, n: u64) -> Result<()> {
+        if self.steps.saturating_add(n) > self.limits.max_steps {
+            bail!(
+                "evaluation step budget exceeded: {} steps",
+                self.limits.max_steps
+            );
+        }
+        self.steps += n;
         Ok(())
     }
 
@@ -264,11 +280,9 @@ pub(crate) fn force_deep(v: Value) -> BoxFut<'static, Value> {
     Box::pin(async move {
         match v {
             Value::Object(o) => o.value().await,
-            Value::Array(ref items) | Value::Tuple(ref items)
-                if items
-                    .iter()
-                    .any(|x| matches!(x, Value::Object(_)) || x.depth() > 0) =>
-            {
+            // only subtrees with objects are rebuilt, so shared parts
+            // without objects are not expanded
+            Value::Array(ref items) | Value::Tuple(ref items) if v.has_objects() => {
                 let is_array = matches!(v, Value::Array(_));
                 let mut out = Vec::with_capacity(items.len());
                 for x in items.iter() {
@@ -294,6 +308,9 @@ pub(crate) fn force_deep(v: Value) -> BoxFut<'static, Value> {
 /// positions are forced too unless `keep_any`.
 pub(crate) fn conform<'a>(v: Value, ty: &'a Type, keep_any: bool) -> BoxFut<'a, Value> {
     Box::pin(async move {
+        if !v.has_objects() {
+            return Ok(v);
+        }
         match ty {
             Type::Object(_) => Ok(v),
             Type::Any if keep_any => Ok(v),
@@ -665,13 +682,37 @@ async fn seq(code: &Arc<Code>, nodes: &[Node], env: &Env, cx: &mut Cx<'_>) -> Re
     new_seq(values(code, nodes, env, cx).await?)
 }
 
-/// Builds an array or tuple, enforcing [`MAX_VALUE_DEPTH`].
+/// Builds an array or tuple, enforcing [`MAX_VALUE_DEPTH`] and
+/// [`MAX_VALUE_SIZE`].
 pub(crate) fn new_seq(items: Vec<Value>) -> Result<Seq> {
     let s = Seq::new(items);
     if s.depth() > MAX_VALUE_DEPTH {
         bail!("value nested too deeply (limit {MAX_VALUE_DEPTH})");
     }
+    if s.size() > MAX_VALUE_SIZE {
+        bail!("value too large (limit {MAX_VALUE_SIZE})");
+    }
     Ok(s)
+}
+
+/// Prints `v` like `to_string` does, enforcing [`MAX_STRING_LEN`] while
+/// printing (shared parts of a value are printed every time they occur).
+pub(crate) fn print(v: &Value) -> Result<String> {
+    struct Bounded(String);
+    impl fmt::Write for Bounded {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            if self.0.len() + s.len() > MAX_STRING_LEN {
+                return Err(fmt::Error);
+            }
+            self.0.push_str(s);
+            Ok(())
+        }
+    }
+    let mut out = Bounded(String::new());
+    if write!(out, "{v}").is_err() {
+        bail!("string too long (limit {MAX_STRING_LEN} bytes)");
+    }
+    Ok(out.0)
 }
 
 /// Appends to a string built by the program, enforcing [`MAX_STRING_LEN`].
@@ -955,6 +996,9 @@ pub(crate) fn values_equal<'a>(a: &'a Value, b: &'a Value, cx: &'a mut Cx<'_>) -
         if let Some(r) = scalar_eq(a, b) {
             return Ok(r);
         }
+        // a step per compared array or tuple: shared parts are compared
+        // every time they occur
+        cx.step()?;
         cx.enter()?;
         let r = values_equal_inner(a, b, cx).await;
         cx.leave();

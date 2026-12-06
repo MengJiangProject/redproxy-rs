@@ -29,7 +29,8 @@ pub use env::Env;
 pub use eval::{DEFAULT_EVAL_STEP_BUDGET, EvalLimits, MAX_EVAL_DEPTH, MAX_STRING_LEN};
 pub use types::{FunctionType, ObjectType, Type};
 pub use value::{
-    Closure, Function, HostFn, HostFunction, HostObject, MAX_VALUE_DEPTH, NoValue, Seq, Value,
+    Closure, Function, HostFn, HostFunction, HostObject, MAX_VALUE_DEPTH, MAX_VALUE_SIZE, NoValue,
+    STRING_SIZE_UNIT, Seq, Value,
 };
 
 /// Names of the builtin functions, which every program can use.
