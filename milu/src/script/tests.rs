@@ -1100,3 +1100,51 @@ async fn local_function_identity() {
         false.into()
     );
 }
+
+/// Review comment 4: bindings inside function bodies are per call.
+#[tokio::test]
+async fn per_call_bindings_are_not_cycles() {
+    for (src, want) in [
+        (
+            "let f(n) = (let x = if n == 0 then 0 else f(n - 1) in x) in f(3)",
+            0,
+        ),
+        (
+            "let f(n) = (let x = if n == 0 then 0 else f(n - 1) + 1 in x) in f(5)",
+            5,
+        ),
+        (
+            "let even(n) = (let r = if n == 0 then 1 else odd(n - 1) in r); \
+             odd(n) = (let r = if n == 0 then 0 else even(n - 1) in r) in even(10)",
+            1,
+        ),
+        (
+            "let f(n) = (let a = b; b = if n == 0 then 7 else f(n - 1) in a) in f(4)",
+            7,
+        ),
+    ] {
+        assert_eq!(ok(src).await, want.into(), "{src}");
+    }
+    for (src, want) in [
+        ("let a = b; b = a in a", "cyclic binding: a -> b -> a"),
+        ("let x = f(1); f(n) = x + n in x", "cyclic binding: x -> x"),
+        ("let a = (a, 1) in a", "cyclic binding: a -> a"),
+        (
+            "let f(n) = (let x = x in x) in f(1)",
+            "cyclic binding: x -> x",
+        ),
+        (
+            "let f(n) = (let a = b; b = a in a) in f(1)",
+            "cyclic binding: a -> b -> a",
+        ),
+        // a cycle through a function called inside the body of a let in
+        // a function is still within one invocation
+        (
+            "let f(n) = (let x = g(); g() = x in x) in f(1)",
+            "cyclic binding: x -> x",
+        ),
+    ] {
+        let e = compile_err(src);
+        assert_eq!(e.message(), want, "{src}");
+    }
+}

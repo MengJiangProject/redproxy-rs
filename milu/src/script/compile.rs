@@ -208,6 +208,8 @@ pub fn compile_expr(expr: &Expr, src: &str, env: &Env) -> Result<Program, Compil
         lets: Vec::new(),
         slot_base: Vec::new(),
         slots: Vec::new(),
+        slot_fns: Vec::new(),
+        fn_stack: Vec::new(),
         edges: HashMap::new(),
         owners: Vec::new(),
     };
@@ -295,6 +297,11 @@ struct Lowerer<'a> {
     slot_base: Vec<usize>,
     /// Name and span of every value binding, by global slot number.
     slots: Vec<(String, Span)>,
+    /// The functions whose bodies contain each value binding (outermost
+    /// first), by global slot number.
+    slot_fns: Vec<Vec<usize>>,
+    /// The functions whose bodies are being lowered, innermost last.
+    fn_stack: Vec<usize>,
     /// Dependencies between bindings, for cycle detection.
     edges: HashMap<GNode, Vec<GNode>>,
     /// The bindings whose definitions are being lowered, innermost last.
@@ -528,6 +535,7 @@ impl Lowerer<'_> {
                 let idx = slot_names.len() as u32;
                 slot_names.push(b.name.clone());
                 self.slots.push((b.name.clone(), b.span));
+                self.slot_fns.push(self.fn_stack.clone());
                 names.push((b.name.clone(), Entry::Slot(idx)));
             }
         }
@@ -540,11 +548,13 @@ impl Lowerer<'_> {
                     let fn_id = fn_ids[next_fn];
                     next_fn += 1;
                     self.owners.push(GNode::Fn(fn_id));
+                    self.fn_stack.push(fn_id);
                     self.scopes.push(Scope::Fn {
                         params: params.clone(),
                     });
                     let body = self.lower(&b.value);
                     self.scopes.pop();
+                    self.fn_stack.pop();
                     self.owners.pop();
                     self.fns[fn_id] = Some(FnDef {
                         name: Arc::from(b.name.as_str()),
@@ -576,6 +586,14 @@ impl Lowerer<'_> {
     }
 
     /// Rejects value bindings that (may) depend on themselves.
+    ///
+    /// A binding inside a function body exists once per call of that
+    /// function, so a dependency path from the binding back to itself that
+    /// calls a function enclosing it reaches a *new* instance of the
+    /// binding: that is recursion (bounded at run time), not a cycle. So
+    /// for each binding the search ignores the functions that enclose it.
+    /// Paths through other functions (siblings in the same `let`, or
+    /// functions defined further out) stay within the same instance.
     fn check_cycles(&self) -> Result<(), CompileError> {
         let nodes: Vec<GNode> = (0..self.slots.len())
             .map(GNode::Slot)
@@ -591,65 +609,49 @@ impl Lowerer<'_> {
                     .unwrap_or_default()
             })
             .collect();
-        let comp = tarjan(&succ);
-        // For each strongly connected component: is it cyclic and which is
-        // its first value binding.
-        let mut first_slot: HashMap<usize, usize> = HashMap::new();
-        for (i, n) in nodes.iter().enumerate() {
-            if let GNode::Slot(s) = n {
-                first_slot.entry(comp[i]).or_insert(*s);
+        // Bindings grouped by the functions enclosing them; each group is
+        // checked on the graph without those functions.
+        let mut groups: HashMap<&[usize], Vec<usize>> = HashMap::new();
+        for (slot, fns) in self.slot_fns.iter().enumerate() {
+            if self.edges.contains_key(&GNode::Slot(slot)) {
+                groups.entry(fns.as_slice()).or_default().push(slot);
             }
         }
-        let mut size: HashMap<usize, usize> = HashMap::new();
-        for c in &comp {
-            *size.entry(*c).or_default() += 1;
-        }
-        let mut worst: Option<usize> = None;
-        for (c, s) in &first_slot {
-            let i = index[&GNode::Slot(*s)];
-            let cyclic = size[c] > 1 || succ[i].contains(&i);
-            if cyclic && worst.is_none_or(|w| *s < w) {
-                worst = Some(*s);
+        let mut worst: Option<(usize, Vec<usize>)> = None;
+        for (fns, slots) in groups {
+            let blocked: Vec<bool> = nodes
+                .iter()
+                .map(|n| matches!(n, GNode::Fn(f) if fns.contains(f)))
+                .collect();
+            let filtered: Vec<Vec<usize>> = succ
+                .iter()
+                .enumerate()
+                .map(|(u, vs)| {
+                    if blocked[u] {
+                        Vec::new()
+                    } else {
+                        vs.iter().copied().filter(|v| !blocked[*v]).collect()
+                    }
+                })
+                .collect();
+            let comp = tarjan(&filtered);
+            let mut size: HashMap<usize, usize> = HashMap::new();
+            for c in &comp {
+                *size.entry(*c).or_default() += 1;
             }
-        }
-        let Some(start) = worst else {
-            return Ok(());
-        };
-        // Shortest path from the binding back to itself within its component.
-        let si = index[&GNode::Slot(start)];
-        let c = comp[si];
-        let mut prev: Vec<Option<usize>> = vec![None; nodes.len()];
-        let mut queue = VecDeque::from([si]);
-        let mut seen = vec![false; nodes.len()];
-        let mut last = None;
-        'bfs: while let Some(u) = queue.pop_front() {
-            for &v in &succ[u] {
-                if comp[v] != c {
+            for s in slots {
+                if worst.as_ref().is_some_and(|(w, _)| *w < s) {
                     continue;
                 }
-                if v == si {
-                    last = Some(u);
-                    break 'bfs;
-                }
-                if !seen[v] {
-                    seen[v] = true;
-                    prev[v] = Some(u);
-                    queue.push_back(v);
+                let i = index[&GNode::Slot(s)];
+                if size[&comp[i]] > 1 || filtered[i].contains(&i) {
+                    worst = Some((s, cycle_path(&filtered, &comp, i)));
                 }
             }
         }
-        let mut path = vec![si];
-        let mut cur = last;
-        while let Some(u) = cur {
-            if u == si {
-                break;
-            }
-            path.push(u);
-            cur = prev[u];
-        }
-        path.push(si);
-        let n = path.len();
-        path[1..n - 1].reverse();
+        let Some((start, path)) = worst else {
+            return Ok(());
+        };
         let names: Vec<&str> = path
             .iter()
             .filter_map(|i| match nodes[*i] {
@@ -662,6 +664,45 @@ impl Lowerer<'_> {
             format!("cyclic binding: {}", names.join(" -> ")),
         ))
     }
+}
+
+/// Shortest path from node `si` back to itself within its strongly
+/// connected component, as node indices starting and ending with `si`.
+fn cycle_path(succ: &[Vec<usize>], comp: &[usize], si: usize) -> Vec<usize> {
+    let c = comp[si];
+    let mut prev: Vec<Option<usize>> = vec![None; succ.len()];
+    let mut queue = VecDeque::from([si]);
+    let mut seen = vec![false; succ.len()];
+    let mut last = None;
+    'bfs: while let Some(u) = queue.pop_front() {
+        for &v in &succ[u] {
+            if comp[v] != c {
+                continue;
+            }
+            if v == si {
+                last = Some(u);
+                break 'bfs;
+            }
+            if !seen[v] {
+                seen[v] = true;
+                prev[v] = Some(u);
+                queue.push_back(v);
+            }
+        }
+    }
+    let mut path = vec![si];
+    let mut cur = last;
+    while let Some(u) = cur {
+        if u == si {
+            break;
+        }
+        path.push(u);
+        cur = prev[u];
+    }
+    path.push(si);
+    let n = path.len();
+    path[1..n - 1].reverse();
+    path
 }
 
 /// Strongly connected components (iterative Tarjan); returns the component
