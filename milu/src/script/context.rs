@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -139,7 +139,7 @@ impl<T> Future for EvalScope<'_, T> {
         let _slot = StateSlot::install(&mut this.state);
         match this.fut.as_mut() {
             Some(fut) => fut.as_mut().poll(cx),
-            None => Poll::Ready(Err(anyhow::anyhow!("evaluation polled after completion"))),
+            None => Poll::Ready(Err(anyhow!("evaluation polled after completion"))),
         }
     }
 }

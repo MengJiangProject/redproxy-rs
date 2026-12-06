@@ -2,6 +2,7 @@
 //! ([`pratt`]). Parsing is linear in the input size and nesting is capped at
 //! [`MAX_DEPTH`].
 
+use std::error::Error;
 use std::fmt;
 
 use super::script::Value;
@@ -10,9 +11,6 @@ mod lexer;
 mod pratt;
 #[macro_use]
 mod test_utils;
-
-#[cfg(test)]
-mod tests;
 
 pub use lexer::is_reserved_word;
 pub use pratt::{MAX_AST_DEPTH, MAX_DEPTH};
@@ -51,7 +49,7 @@ impl SyntaxError {
     }
 }
 
-impl std::error::Error for SyntaxError {}
+impl Error for SyntaxError {}
 
 impl fmt::Display for SyntaxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -68,3 +66,6 @@ impl fmt::Debug for SyntaxError {
         fmt::Display::fmt(self, f)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -5,7 +5,10 @@ use crate::script::stdlib::{
     ShiftRightUnsigned, Xor,
 };
 use crate::script::{Evaluatable, ParsedFunction, ScriptContextRef, Value};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 // Import ALL necessary macros from crate root (exported from test_utils)
 
@@ -768,7 +771,7 @@ fn nesting_limit_fits_small_stack() {
             format!("{}1", "!~".repeat(n / 2)),
         ]
     }
-    std::thread::Builder::new()
+    thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(|| {
             // within the nesting limit; shapes that add more than one tree
@@ -827,7 +830,7 @@ fn long_operator_chains_are_capped() {
 /// A huge chain fails fast and without overflowing a small stack.
 #[test]
 fn huge_operator_chain_fails_fast() {
-    std::thread::Builder::new()
+    thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(|| {
             for src in [
@@ -835,10 +838,10 @@ fn huge_operator_chain_fails_fast() {
                 format!("a{}", " || a".repeat(100_000)),
                 format!("1{}", "*1+1".repeat(50_000)),
             ] {
-                let start = std::time::Instant::now();
+                let start = Instant::now();
                 assert!(parse(&src).is_err());
                 let took = start.elapsed();
-                assert!(took < std::time::Duration::from_millis(100), "{took:?}");
+                assert!(took < Duration::from_millis(100), "{took:?}");
             }
         })
         .unwrap()
@@ -852,7 +855,6 @@ fn huge_operator_chain_fails_fast() {
 /// tree level; `Display` is the most expensive.
 #[test]
 fn deepest_accepted_trees_are_safe_to_use() {
-    use std::hash::{DefaultHasher, Hash, Hasher};
     type Shape = fn(usize) -> String;
     let shapes: &[(&str, Shape)] = &[
         ("chain", |k| format!("1{}", "+1".repeat(k))),
@@ -879,7 +881,7 @@ fn deepest_accepted_trees_are_safe_to_use() {
             format!("{}{inner}{}", "[".repeat(100), "]".repeat(100))
         }),
     ];
-    std::thread::Builder::new()
+    thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(move || {
             for (name, shape) in shapes {

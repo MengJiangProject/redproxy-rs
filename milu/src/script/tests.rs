@@ -6,7 +6,11 @@ use crate::parser::parse;
 use crate::script::*; // This should bring in Value, Type, ScriptContext, etc.
 
 use std::collections::HashSet; // Keep for unresovled_ids test
+use std::fmt::Debug;
 use std::sync::Arc; // Keep for Arc usage in tests
+use std::thread;
+use std::time::{Duration, Instant};
+use tokio::runtime;
 
 // NativeObject impls and related structs have been moved to test_utils.rs
 
@@ -531,7 +535,7 @@ async fn eval_both(input: &str) -> (Result<Value>, Result<Type>) {
     (value, ty)
 }
 
-fn assert_err_contains<T: std::fmt::Debug>(input: &str, r: Result<T>, needle: &str) {
+fn assert_err_contains<T: Debug>(input: &str, r: Result<T>, needle: &str) {
     match r {
         Ok(v) => panic!("expected error for '{}', got Ok({:?})", input, v),
         Err(e) => assert!(
@@ -668,12 +672,10 @@ fn depth_limit_is_stack_safe_on_2mib_thread() {
         "let a = (a, 1) in (a, 2) _: [a]",
     ];
     let parsed: Vec<Value> = inputs.iter().map(|i| parse(i).unwrap()).collect();
-    std::thread::Builder::new()
+    thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap();
+            let rt = runtime::Builder::new_current_thread().build().unwrap();
             for v in parsed {
                 let ctx = ScriptContext::default_ref();
                 let err = rt
@@ -835,7 +837,7 @@ async fn step_budget_has_headroom_for_realistic_filters() {
 
 #[tokio::test]
 async fn step_budget_stops_exponential_recursion() {
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let (value, ty) = eval_both(EXPONENTIAL_PROGRAM).await;
     let elapsed = start.elapsed();
     eprintln!("exhausting the default step budget took {:?}", elapsed);
@@ -849,7 +851,7 @@ async fn step_budget_stops_exponential_recursion() {
     );
     assert_eq!(ty.unwrap(), Type::Any);
     assert!(
-        elapsed < std::time::Duration::from_secs(2),
+        elapsed < Duration::from_secs(2),
         "step budget took {:?} to trigger",
         elapsed
     );
@@ -940,12 +942,10 @@ async fn type_of_and_value_of_get_separate_step_budgets() {
 #[test]
 fn step_budget_is_stack_safe_on_2mib_thread() {
     let parsed = parse(EXPONENTIAL_PROGRAM).unwrap();
-    std::thread::Builder::new()
+    thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap();
+            let rt = runtime::Builder::new_current_thread().build().unwrap();
             let err = rt
                 .block_on(parsed.real_value_of(ScriptContext::default_ref()))
                 .unwrap_err()

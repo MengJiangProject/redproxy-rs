@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::pin::pin;
+use std::str::from_utf8;
 use std::task::{Context, Poll, Waker};
 
 /// Inputs longer than this are ignored to keep iterations fast.
@@ -12,7 +13,7 @@ pub fn accept(data: &[u8]) -> Option<&str> {
     if data.len() > MAX_LEN {
         return None;
     }
-    std::str::from_utf8(data).ok()
+    from_utf8(data).ok()
 }
 
 /// Minimal executor: milu evaluation never waits on I/O, so polling with a

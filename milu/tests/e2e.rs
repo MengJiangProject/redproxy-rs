@@ -13,8 +13,13 @@
 //! Known bugs that are out of scope are kept as `#[ignore = "BEA-xx: ..."]`
 //! tests at the bottom so they are tracked and can be un-ignored when fixed.
 
+use std::fmt::Debug;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
 
 use milu::parser::parse;
 use milu::script::{ScriptContext, Type, Value};
@@ -415,10 +420,10 @@ fn rows() -> Vec<Row> {
     ]
 }
 
-fn check<T: std::fmt::Debug + PartialEq>(
+fn check<T: Debug + PartialEq>(
     phase: &str,
     src: &str,
-    got: anyhow::Result<T>,
+    got: Result<T>,
     want: &Expect<T>,
 ) -> Option<String> {
     match (want, got) {
@@ -440,12 +445,12 @@ fn check<T: std::fmt::Debug + PartialEq>(
 }
 
 /// Runs a single source through parse + type_of + value_of.
-async fn run(src: &str) -> (anyhow::Result<Type>, anyhow::Result<Value>) {
+async fn run(src: &str) -> (Result<Type>, Result<Value>) {
     let parsed = match parse(src) {
         Ok(v) => v,
         Err(e) => {
             let msg = e.to_string();
-            return (Err(anyhow::anyhow!("{msg}")), Err(anyhow::anyhow!("{msg}")));
+            return (Err(anyhow!("{msg}")), Err(anyhow!("{msg}")));
         }
     };
     let ty = parsed.real_type_of(ScriptContext::default().into()).await;
@@ -665,10 +670,10 @@ fn e2e_syntax_error_messages() {
 #[test]
 #[ignore = "generator, not a test"]
 fn dump_fuzz_seeds() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds");
+    fs::create_dir_all(&dir).unwrap();
     for (n, r) in rows().iter().enumerate() {
-        std::fs::write(dir.join(format!("e2e_{n:03}.milu")), r.src).unwrap();
+        fs::write(dir.join(format!("e2e_{n:03}.milu")), r.src).unwrap();
     }
 }
 
