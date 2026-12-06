@@ -155,6 +155,33 @@ async fn forward_content_length_body(
     Ok((src_stream, dst_stream))
 }
 
+/// Run a write or flush to the destination, bounded by the idle timeout and cancellation.
+/// A peer that stops reading would otherwise block the forwarding task forever.
+async fn write_bounded<F>(
+    op: F,
+    idle_timeout: Duration,
+    cancellation_token: &CancellationToken,
+) -> Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    let op = async {
+        if idle_timeout.is_zero() {
+            op.await.map_err(anyhow::Error::from)
+        } else {
+            match tokio::time::timeout(idle_timeout, op).await {
+                Ok(result) => result.map_err(anyhow::Error::from),
+                Err(_) => Err(anyhow!("Idle timeout while writing chunked body")),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancellation_token.cancelled() => bail!("Operation cancelled during chunked transfer"),
+        result = op => result,
+    }
+}
+
 /// Longest chunk-size or trailer line accepted
 const MAX_CHUNK_LINE: usize = 8 * 1024;
 
@@ -225,12 +252,6 @@ async fn forward_chunked_body(
         )
         .await?;
 
-        // Forward chunk size line
-        dst_stream.write_all(chunk_size_line.as_bytes()).await?;
-
-        // Update stats for chunk size line
-        stats.record_bytes(chunk_size_line.len());
-
         let chunk_size_str = chunk_size_line
             .trim()
             .split(';')
@@ -245,6 +266,19 @@ async fn forward_chunked_body(
                 e
             )
         })?;
+        // The chunk data is followed by CRLF; reject sizes where that does not fit
+        let chunk_with_crlf = chunk_size
+            .checked_add(2)
+            .ok_or_else(|| anyhow!("HTTP/1.1: Chunk size '{}' is too large", chunk_size_str))?;
+
+        // Forward the size line only after it has been validated
+        write_bounded(
+            dst_stream.write_all(chunk_size_line.as_bytes()),
+            idle_timeout,
+            cancellation_token,
+        )
+        .await?;
+        stats.record_bytes(chunk_size_line.len());
 
         if chunk_size == 0 {
             // Read trailing headers
@@ -257,7 +291,12 @@ async fn forward_chunked_body(
                     cancellation_token,
                 )
                 .await?;
-                dst_stream.write_all(trailer_line.as_bytes()).await?;
+                write_bounded(
+                    dst_stream.write_all(trailer_line.as_bytes()),
+                    idle_timeout,
+                    cancellation_token,
+                )
+                .await?;
 
                 // Update stats for trailer
                 stats.record_bytes(trailer_line.len());
@@ -270,7 +309,7 @@ async fn forward_chunked_body(
         }
 
         // Forward chunk data + CRLF with real-time stats
-        let mut remaining = chunk_size + 2; // +2 for CRLF after chunk data
+        let mut remaining = chunk_with_crlf;
 
         while remaining > 0 {
             let to_read = buffer.len().min(remaining);
@@ -292,7 +331,12 @@ async fn forward_chunked_body(
                 bail!("Unexpected end of stream while reading chunk");
             }
 
-            dst_stream.write_all(&buffer[..bytes_read]).await?;
+            write_bounded(
+                dst_stream.write_all(&buffer[..bytes_read]),
+                idle_timeout,
+                cancellation_token,
+            )
+            .await?;
             remaining -= bytes_read;
 
             // Update statistics in real-time
@@ -301,10 +345,10 @@ async fn forward_chunked_body(
 
         // Deliver each chunk as soon as it is complete. Without this, small chunks
         // (e.g. server-sent events) sit in the write buffer until the body ends.
-        dst_stream.flush().await?;
+        write_bounded(dst_stream.flush(), idle_timeout, cancellation_token).await?;
     }
 
-    dst_stream.flush().await?;
+    write_bounded(dst_stream.flush(), idle_timeout, cancellation_token).await?;
 
     debug!("HTTP/1.1: Forwarded body with chunked encoding");
 

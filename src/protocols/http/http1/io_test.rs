@@ -1564,6 +1564,105 @@ mod response_handling {
         drop(client);
     }
 
+    /// Origin streams a large chunked body to a client that never reads it
+    async fn stalled_client(
+        idle_timeout_secs: u64,
+    ) -> (
+        crate::context::ContextRef,
+        DuplexStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let contexts = Arc::new(ContextManager::default());
+        let ctx = contexts
+            .create_context("test".to_string(), "127.0.0.1:1".parse().unwrap())
+            .await;
+        // Small client pipe so writes towards the client block quickly
+        let (proxy_client, client) = duplex(1024);
+        let (proxy_server, mut origin) = duplex(64 * 1024);
+        {
+            let mut c = ctx.write().await;
+            c.set_connector("test".to_string())
+                .set_idle_timeout(idle_timeout_secs)
+                .set_http_request(get(HttpMethod::Get))
+                .set_client_stream(make_buffered_stream(proxy_client))
+                .set_server_stream(make_buffered_stream(proxy_server));
+        }
+        let feeder = tokio::spawn(async move {
+            let _ = origin
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await;
+            let chunk = [b'x'; 4096];
+            loop {
+                if origin.write_all(b"1000\r\n").await.is_err()
+                    || origin.write_all(&chunk).await.is_err()
+                    || origin.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        (ctx, client, feeder)
+    }
+
+    #[test(tokio::test)]
+    async fn chunked_write_to_stalled_peer_times_out() {
+        let (ctx, client, feeder) = stalled_client(1).await;
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            http_io_loop(ctx, &IoParams::default()),
+        )
+        .await
+        .expect("blocked write was not timed out");
+        assert!(res.unwrap_err().to_string().contains("Idle timeout"));
+        feeder.abort();
+        drop(client);
+    }
+
+    #[test(tokio::test)]
+    async fn chunked_write_to_stalled_peer_honors_cancellation() {
+        let (ctx, client, feeder) = stalled_client(0).await;
+        let token = ctx.read().await.cancellation_token().clone();
+        let io = tokio::spawn(async move { http_io_loop(ctx, &IoParams::default()).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        token.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(2), io)
+            .await
+            .expect("cancellation was not observed")
+            .unwrap();
+        assert!(res.unwrap_err().to_string().contains("cancelled"));
+        feeder.abort();
+        drop(client);
+    }
+
+    #[test(tokio::test)]
+    async fn chunk_size_overflow_is_rejected_before_forwarding() {
+        let h = harness(get(HttpMethod::Get), 30).await;
+        let Harness {
+            ctx,
+            mut client,
+            mut origin,
+        } = h;
+        origin
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffe\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            http_io_loop(ctx, &IoParams::default()),
+        )
+        .await
+        .unwrap();
+        assert!(res.unwrap_err().to_string().contains("too large"));
+        drop(origin);
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut out)).await;
+        let out = String::from_utf8_lossy(&out);
+        assert!(
+            !out.contains("fffffffffffffffe"),
+            "invalid size line was forwarded: {out}"
+        );
+    }
+
     #[test]
     fn framing_rules() {
         let resp = |status: u16, headers: &[(&str, &str)]| {
