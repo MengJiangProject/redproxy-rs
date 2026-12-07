@@ -257,7 +257,7 @@ impl<S: SocketOps> HttpxConnector<S> {
                 max_total_connections: (config.pool.max_connections * 10) as u32,
                 max_idle_time: Duration::from_secs(config.pool.idle_timeout_secs),
                 max_lifetime: HTTP1_MAX_LIFETIME,
-                cleanup_interval: Duration::from_secs(30),
+                cleanup_interval: Duration::from_secs(config.pool.idle_timeout_secs.clamp(1, 30)),
                 max_requests_per_connection: Some(HTTP1_MAX_REQUESTS_PER_CONNECTION),
             };
             Some(Arc::new(DefaultConnectionPool::new(
@@ -754,6 +754,10 @@ impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
             tls.init()?;
             // The connection pools were built with a copy of the uninitialized config
             *self = Self::new(self.config.clone(), self.socket_ops.clone());
+        }
+        // Close idle pooled connections when no request is there to find them expired
+        if let Some(pool) = &self.h1_pool {
+            pool.start_cleanup_task();
         }
         #[cfg(feature = "h3")]
         if let HttpProtocolConfig::Http3 { quic } = &self.config.protocol {

@@ -181,15 +181,18 @@ impl<M: ConnectionManager> DefaultConnectionPool<M> {
         }
     }
 
-    /// Start background cleanup task
+    /// Start background cleanup task. The task ends once the pool is dropped.
     pub fn start_cleanup_task(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let pool = Arc::clone(self);
+        let pool = Arc::downgrade(self);
         let interval = self.config.cleanup_interval;
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(interval);
             loop {
                 interval.tick().await;
+                let Some(pool) = pool.upgrade() else {
+                    break;
+                };
                 if let Err(e) = pool.cleanup().await {
                     tracing::warn!("Connection pool cleanup failed: {}", e);
                 }

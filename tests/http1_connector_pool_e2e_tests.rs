@@ -37,6 +37,7 @@ struct Upstream {
     addr: SocketAddr,
     accepted: Arc<AtomicUsize>,
     requests: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
 }
 
 impl Upstream {
@@ -45,16 +46,20 @@ impl Upstream {
         let addr = listener.local_addr().unwrap();
         let accepted = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(AtomicUsize::new(0));
-        let (accepted_count, request_count) = (accepted.clone(), requests.clone());
+        let closed = Arc::new(AtomicUsize::new(0));
+        let (accepted_count, request_count, closed_count) =
+            (accepted.clone(), requests.clone(), closed.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 accepted_count.fetch_add(1, Ordering::SeqCst);
                 let request_count = request_count.clone();
+                let closed_count = closed_count.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            closed_count.fetch_add(1, Ordering::SeqCst);
                             return;
                         }
                         loop {
@@ -99,6 +104,7 @@ impl Upstream {
             addr,
             accepted,
             requests,
+            closed,
         }
     }
 }
@@ -116,6 +122,11 @@ impl Drop for Proxy {
 }
 
 async fn start_proxy(upstream_port: u16) -> Proxy {
+    start_proxy_with(upstream_port, "").await
+}
+
+/// `connector_extra` is YAML appended to the connector entry
+async fn start_proxy_with(upstream_port: u16, connector_extra: &str) -> Proxy {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let port = {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -137,6 +148,7 @@ connectors:
     enable_forward_proxy: true
     protocol:
       type: http/1.1
+{connector_extra}
 rules:
   - filter: "true"
     target: up
@@ -239,4 +251,27 @@ async fn stale_pooled_connection_is_replaced() {
         "{response}"
     );
     assert_eq!(upstream.accepted.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn idle_pooled_connections_are_closed_without_new_requests() {
+    let upstream = Upstream::start(Behavior::KeepAlive).await;
+    let proxy = start_proxy_with(
+        upstream.addr.port(),
+        "    pool:\n      idle_timeout_secs: 1",
+    )
+    .await;
+
+    let response = forwarded_get(proxy.addr, "/first").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(upstream.closed.load(Ordering::SeqCst), 0);
+
+    // No further request arrives, so only the pool's cleanup can close the connection
+    for _ in 0..50 {
+        if upstream.closed.load(Ordering::SeqCst) == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the idle pooled connection was not closed");
 }
