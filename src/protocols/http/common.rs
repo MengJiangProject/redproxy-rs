@@ -1,4 +1,5 @@
 use anyhow::{Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 
 use super::context_ext::HttpContextExt;
 use crate::context::{Context, TargetAddress};
@@ -219,6 +220,29 @@ pub fn host_with_default_port(host: &str, default_port: u16) -> String {
         host.to_string()
     } else {
         format!("{}:{}", host, default_port)
+    }
+}
+
+/// Loop detection configuration
+#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopDetectConfig {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default = "default_max_hops")]
+    pub max_hops: u8,
+}
+
+fn default_max_hops() -> u8 {
+    5
+}
+
+impl Default for LoopDetectConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            max_hops: 5,
+        }
     }
 }
 

@@ -7,6 +7,9 @@
 
 use std::net::IpAddr;
 
+use anyhow::{Result, bail};
+
+use crate::protocols::http::common::LoopDetectConfig;
 use crate::protocols::http::common::get_proxy_identifier;
 use crate::protocols::http::{HttpMessage, HttpRequest, HttpResponse};
 
@@ -152,6 +155,59 @@ fn split_absolute(target: &str, asterisk: bool) -> Option<(String, String)> {
     // Drop userinfo; it never belongs in Host
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     Some((authority.to_string(), path))
+}
+
+/// Split a `Via` value into hops at commas outside comments (RFC 9110 section 5.6.5):
+/// comments nest in parentheses, and a backslash inside one escapes the next character.
+fn split_via_hops(value: &str) -> Vec<&str> {
+    let mut hops = Vec::new();
+    let (mut start, mut depth, mut escaped) = (0, 0usize, false);
+    for (i, c) in value.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if depth > 0 => escaped = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                hops.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    hops.push(&value[start..]);
+    hops
+}
+
+/// Reject a request that is looping through proxies, when loop detection is enabled.
+///
+/// It is a loop when `Via` already names this proxy, or lists more than `max_hops` hops.
+pub fn check_via_loop<H: HeaderFields>(head: &H, config: &LoopDetectConfig) -> Result<()> {
+    if !config.enable {
+        return Ok(());
+    }
+    let via = head.values("via");
+    let hops: Vec<&str> = via
+        .iter()
+        .flat_map(|v| split_via_hops(v))
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .collect();
+    let own = get_proxy_identifier();
+    if hops
+        .iter()
+        .any(|h| h.split_whitespace().nth(1) == Some(own))
+    {
+        bail!("proxy loop detected: Via already contains {}", own);
+    }
+    if hops.len() > usize::from(config.max_hops) {
+        bail!(
+            "proxy loop detected: Via lists {} hops, more than maxHops {}",
+            hops.len(),
+            config.max_hops
+        );
+    }
+    Ok(())
 }
 
 /// Prepare a request head for the next hop.
@@ -673,5 +729,43 @@ mod tests {
         prepare_response(&mut ws, 101, WireOptions::HTTP1_PASSTHROUGH);
         assert_eq!(ws.values("upgrade"), ["websocket"]);
         assert_eq!(ws.values("connection"), ["Upgrade"]);
+    }
+
+    #[test]
+    fn via_loop_check_matches_own_id_and_counts_hops_across_fields() {
+        let own = get_proxy_identifier();
+        let on = LoopDetectConfig {
+            enable: true,
+            max_hops: 2,
+        };
+        let off = LoopDetectConfig {
+            enable: false,
+            max_hops: 0,
+        };
+        let own_via = format!("1.1 a, 2 {own}");
+        let looping = h1("/", &[("Via", own_via.as_str())]);
+        assert!(check_via_loop(&looping, &on).is_err());
+        assert!(check_via_loop(&looping, &off).is_ok());
+
+        // Hops split over several fields are added up; a limit of 2 allows exactly 2
+        let two = h1("/", &[("Via", "1.1 a"), ("Via", "1.1 b")]);
+        assert!(check_via_loop(&two, &on).is_ok());
+        let three = h1("/", &[("Via", "1.1 a, 1.1 b"), ("Via", "1.1 c")]);
+        assert!(check_via_loop(&three, &on).is_err());
+
+        // A similar name is not this proxy
+        let other = h1("/", &[("Via", format!("1.1 {own}x").as_str())]);
+        assert!(check_via_loop(&other, &on).is_ok());
+        assert!(check_via_loop(&h1("/", &[]), &on).is_ok());
+
+        // Commas inside comments (nested, escaped parentheses) do not start a hop
+        let one = LoopDetectConfig {
+            enable: true,
+            max_hops: 1,
+        };
+        let commented = h1("/", &[("Via", r"1.1 up (edge, (a, b) \) c, d)")]);
+        assert!(check_via_loop(&commented, &one).is_ok());
+        let two_commented = h1("/", &[("Via", "1.1 up (x, y), 1.1 other (z, w)")]);
+        assert!(check_via_loop(&two_commented, &one).is_err());
     }
 }

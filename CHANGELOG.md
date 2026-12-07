@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/1.1 forwarding also removes `Keep-Alive`, `Proxy-Connection` and fields named in `Connection`, and keeps `Trailer`. `Via` records the received version.
 
 ### Fixed
+- `httpx` listener: `loopDetect` is enforced for HTTP/1.1, HTTP/2 and HTTP/3. With `enable: true`, a request whose `Via` already names this proxy, or lists more than `maxHops` hops, is answered with `508 Loop Detected` instead of being forwarded (#723).
+=======
 - `http` listener forwarding: `Via` fields from the client are combined into one field with this proxy appended. Before, the old value was sent together with a second field that repeated it (#726).
 - Access log: entries are written to the file as soon as the queue of pending entries is empty (bursts are still batched), and the buffer is flushed when the logger stops. Before, entries sat in an 8 KiB buffer until SIGUSR1 rotation and were lost on exit (#725).
 - Tunnels and other copied connections pass a half-close on: when one side ends its stream, the other side's sending half is closed (TCP `FIN`, HTTP/2 `END_STREAM`). The other direction keeps flowing until it ends too. Before, the far side was not told, and the connection stayed open until the idle timeout. This broke with the I/O rewrite in 0.8.0 (#423).

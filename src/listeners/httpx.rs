@@ -17,6 +17,7 @@ use crate::{
     config::Timeouts,
     context::{ContextManager, ContextRef, IOStream},
     listeners::Listener,
+    protocols::http::common::LoopDetectConfig,
 };
 use std::ops::{Deref, DerefMut};
 
@@ -86,29 +87,6 @@ pub struct UdpConfig {
 impl Default for UdpConfig {
     fn default() -> Self {
         Self { enable: true }
-    }
-}
-
-/// Loop detection configuration
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct LoopDetectConfig {
-    #[serde(default)]
-    enable: bool,
-    #[serde(default = "default_max_hops")]
-    max_hops: u8,
-}
-
-fn default_max_hops() -> u8 {
-    5
-}
-
-impl Default for LoopDetectConfig {
-    fn default() -> Self {
-        Self {
-            enable: false,
-            max_hops: 5,
-        }
     }
 }
 
@@ -346,6 +324,7 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
                 queue.clone(),
                 self.name.clone(),
                 Some(self.auth.clone()),
+                self.loop_detect,
                 request_timeout,
             ));
         }
@@ -451,6 +430,7 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
                 self.name.clone(),
                 source,
                 Some(self.auth.clone()),
+                self.loop_detect,
                 &h2_settings,
                 request_timeout,
             )
@@ -496,6 +476,7 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
                     self.name.clone(),
                     source,
                     Some(self.auth.clone()),
+                    self.loop_detect,
                     request_timeout,
                 )
                 .await?;

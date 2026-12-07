@@ -399,10 +399,10 @@ The `httpx` listener is a unified HTTP listener that supports multiple HTTP prot
     -   `enable` (boolean, optional): Enable UDP support.
         -   *Default value*: `true`.
 -   `loopDetect` (object, optional): Loop detection configuration to prevent proxy loops.
-    -   > Not enforced yet: the settings are accepted but have no effect (#723).
+    -   Applies to HTTP/1.1, HTTP/2 and HTTP/3. A request that already contains this proxy's identifier in its `Via` header, or lists more than `maxHops` hops there, is rejected with `508 Loop Detected` before it is routed. Each forwarding proxy adds one `Via` entry.
     -   `enable` (boolean, optional): Enable loop detection.
         -   *Default value*: `false`.
-    -   `maxHops` (integer, optional): Maximum allowed proxy hops before rejecting request.
+    -   `maxHops` (integer, optional): Maximum number of `Via` hops a request may already carry; more are rejected.
         -   *Default value*: `5`.
 -   `auth` (object, optional): Authentication configuration. Structure is similar to SOCKS authentication (see Section 4.4).
 

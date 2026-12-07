@@ -26,10 +26,11 @@ use crate::context::{
     Feature, IOBufStream, make_buffered_stream,
 };
 use crate::io::SyncIo;
+use crate::protocols::http::common::LoopDetectConfig;
 use crate::protocols::http::common::extract_target_from_request;
 use crate::protocols::http::context_ext::HttpContextExt;
 use crate::protocols::http::forward::{
-    Hop, NextHop, WireOptions, prepare_request, prepare_response,
+    Hop, NextHop, WireOptions, check_via_loop, prepare_request, prepare_response,
 };
 use crate::protocols::http::stream::{RecvBody, RecvHalf, SendHalf, StreamIo, send_status};
 use crate::protocols::http::{HttpMessage, HttpMethod, HttpRequest, HttpVersion};
@@ -41,6 +42,7 @@ pub struct ListenerShared {
     pub listener_name: String,
     pub source: SocketAddr,
     pub auth: Option<AuthData>,
+    pub loop_detect: LoopDetectConfig,
     /// Ends an exchange when neither direction moves data for this long; zero disables
     pub idle_timeout: Duration,
     /// HTTP/2 or HTTP/3
@@ -107,6 +109,17 @@ pub async fn handle_stream<R: RecvHalf, S: SendHalf>(
             let _ = send_status(&mut send, response).await;
             return;
         }
+    }
+
+    if let Err(e) = check_via_loop(&head, &shared.loop_detect) {
+        warn!(
+            "{}: Rejecting request from {}: {}",
+            shared.protocol_id(),
+            shared.source,
+            e
+        );
+        let _ = send_status(&mut send, status_head(StatusCode::LOOP_DETECTED)).await;
+        return;
     }
 
     let request = match to_proxy_request(&head, shared.version) {

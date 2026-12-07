@@ -18,6 +18,7 @@ use crate::common::auth::AuthData;
 use crate::common::tls::TlsServerConfig;
 use crate::context::{ContextManager, ContextRef};
 use crate::protocols::http::HttpVersion;
+use crate::protocols::http::common::LoopDetectConfig;
 use crate::protocols::http::multiplexed::{ListenerShared, handle_stream};
 use crate::protocols::http::stream::{RecvError, RecvHalf, SendHalf};
 
@@ -75,6 +76,7 @@ pub async fn serve_endpoint(
     queue: Sender<ContextRef>,
     listener_name: String,
     auth: Option<AuthData>,
+    loop_detect: LoopDetectConfig,
     request_timeout: Duration,
 ) {
     while let Some(incoming) = endpoint.accept().await {
@@ -119,6 +121,7 @@ pub async fn serve_endpoint(
                 listener_name: listener_name.clone(),
                 source,
                 auth,
+                loop_detect,
                 idle_timeout: request_timeout,
                 version: HttpVersion::Http3,
             });
