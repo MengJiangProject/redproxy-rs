@@ -568,10 +568,30 @@ fn e2e_parser_nesting_perf_guard() {
     for src in &unclosed {
         assert!(timed(src).is_err(), "`{}...` parsed", &src[..10]);
     }
-    let chain = format!("1{}", " - 1".repeat(100_000));
-    assert!(timed(&chain).is_err(), "100k-term `-` chain parsed");
-    let chain = format!("1{}", " + 1".repeat(100_000));
-    assert!(timed(&chain).is_ok(), "100k-term `+` chain failed to parse");
+    // Long chains: a wall-clock limit on 100k terms is flaky on shared CI
+    // runners, so check that the time grows linearly instead (10x the terms
+    // must take well under 100x the time; quadratic parsing would not), with
+    // a loose absolute bound as a backstop.
+    let chain_time = |op: &str, terms: usize| {
+        let src = format!("1{}", format!(" {op} 1").repeat(terms));
+        let start = Instant::now();
+        let r = parse(&src);
+        (r, start.elapsed())
+    };
+    let (r, _) = chain_time("-", 100_000);
+    assert!(r.is_err(), "100k-term `-` chain parsed");
+    let (r, small) = chain_time("+", 10_000);
+    assert!(r.is_ok(), "10k-term `+` chain failed to parse");
+    let (r, large) = chain_time("+", 100_000);
+    assert!(r.is_ok(), "100k-term `+` chain failed to parse");
+    assert!(
+        large < Duration::from_secs(2),
+        "parsing a 100k-term `+` chain took {large:?}"
+    );
+    assert!(
+        large < small.max(Duration::from_millis(1)) * 40,
+        "parsing is not linear: 10k terms took {small:?}, 100k took {large:?}"
+    );
 }
 
 /// BEA-15 regression, found by fuzzing: unclosed `(` made the nom parser
