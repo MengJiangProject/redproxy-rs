@@ -4,9 +4,6 @@
 //! resolution, type check; the "type" phase checks `Program::output_type`)
 //! -> `Program::eval` with an empty `Env`. New language features should add
 //! rows here.
-//!
-//! Known bugs that are out of scope are kept as `#[ignore = "BEA-xx: ..."]`
-//! tests at the bottom so they are tracked and can be un-ignored when fixed.
 
 use std::fmt::Debug;
 use std::fs;
@@ -115,7 +112,8 @@ fn rows() -> Vec<Row> {
         string("``", ""),
         string(r#"`a${"b"}c`"#, "abc"),
         string(r#"`${"x"}${"y"}`"#, "xy"),
-        string(r#"`a${to_string(1+1)}`"#, "a2"),
+        string(r#"`a${1+1}`"#, "a2"),
+        string(r#"`ok=${1 < 2}`"#, "ok=true"),
         string(r#"let n = "w" in `hello ${n}!`"#, "hello w!"),
         string(r#"`$5 and \${x} and \``"#, "$5 and ${x} and `"),
         string(r#"`tab\there`"#, "tab\there"),
@@ -358,8 +356,6 @@ fn rows() -> Vec<Row> {
             V(arr(vec![s("a"), s("b")])),
         ),
         row("[]", Skip, V(arr(vec![]))),
-        // value_of of `[1 + 1, 2 * 2]` returns unevaluated elements (BEA-22,
-        // see known_bug_* below); observe it through == and indexing instead.
         boolean("[1 + 1, 2 * 2] == [2, 4]", true),
         int("[1 + 1, 2 * 2][1]", 4),
         row(
@@ -467,8 +463,8 @@ async fn e2e_table() {
             continue;
         }
         let (ty, val) = run(r.src).await;
-        failures.extend(check("type_of", r.src, ty, &r.ty));
-        failures.extend(check("value_of", r.src, val, &r.val));
+        failures.extend(check("type", r.src, ty, &r.ty));
+        failures.extend(check("value", r.src, val, &r.val));
     }
     assert!(
         failures.is_empty(),
@@ -572,10 +568,30 @@ fn e2e_parser_nesting_perf_guard() {
     for src in &unclosed {
         assert!(timed(src).is_err(), "`{}...` parsed", &src[..10]);
     }
-    let chain = format!("1{}", " - 1".repeat(100_000));
-    assert!(timed(&chain).is_err(), "100k-term `-` chain parsed");
-    let chain = format!("1{}", " + 1".repeat(100_000));
-    assert!(timed(&chain).is_ok(), "100k-term `+` chain failed to parse");
+    // Long chains: a wall-clock limit on 100k terms is flaky on shared CI
+    // runners, so check that the time grows linearly instead (10x the terms
+    // must take well under 100x the time; quadratic parsing would not), with
+    // a loose absolute bound as a backstop.
+    let chain_time = |op: &str, terms: usize| {
+        let src = format!("1{}", format!(" {op} 1").repeat(terms));
+        let start = Instant::now();
+        let r = parse(&src);
+        (r, start.elapsed())
+    };
+    let (r, _) = chain_time("-", 100_000);
+    assert!(r.is_err(), "100k-term `-` chain parsed");
+    let (r, small) = chain_time("+", 10_000);
+    assert!(r.is_ok(), "10k-term `+` chain failed to parse");
+    let (r, large) = chain_time("+", 100_000);
+    assert!(r.is_ok(), "100k-term `+` chain failed to parse");
+    assert!(
+        large < Duration::from_secs(2),
+        "parsing a 100k-term `+` chain took {large:?}"
+    );
+    assert!(
+        large < small.max(Duration::from_millis(1)) * 40,
+        "parsing is not linear: 10k terms took {small:?}, 100k took {large:?}"
+    );
 }
 
 /// BEA-15 regression, found by fuzzing: unclosed `(` made the nom parser
@@ -678,8 +694,8 @@ fn dump_fuzz_seeds() {
 async fn assert_value(src: &str, want: Value) {
     let (_, val) = run(src).await;
     match val {
-        Ok(v) => assert_eq!(v, want, "value_of `{src}`"),
-        Err(e) => panic!("value_of `{src}` failed: {e:#}"),
+        Ok(v) => assert_eq!(v, want, "value of `{src}`"),
+        Err(e) => panic!("`{src}` failed: {e:#}"),
     }
 }
 
@@ -775,7 +791,11 @@ async fn compile_time_errors() {
     assert_compile_error("to_string(1, 2)", "too many arguments").await;
     assert_compile_error("let f(x) = x in f(1, 2)", "expected 1 arguments, got 2").await;
     assert_compile_error("let f(x) = x + \"a\" in 1", "operand of `+`").await;
-    assert_compile_error("(a = 1)", "only allowed between `let` and `in`").await;
+    assert_compile_error(
+        "(a = 1)",
+        "SyntaxError at 1:2: unexpected assignment `a = ...`",
+    )
+    .await;
     assert_compile_error(
         "if true then 1 else [1]",
         "Condition return type must be same",
@@ -806,20 +826,4 @@ async fn let_is_lazy_and_memoized() {
     assert!(e.contains("step budget exceeded"), "{e}");
     // recursive functions stay legal
     assert_value("let f(n) = if n == 0 then 0 else f(n - 1) in f(10)", i(0)).await;
-}
-
-// ---------------------------------------------------------------------------
-// Known bugs, tracked but out of scope. Un-ignore when fixed.
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-#[ignore = "BEA-20: template interpolation of non-string values"]
-async fn known_bug_template_integer_interpolation() {
-    assert_value("`x${1+1}`", s("x2")).await;
-}
-
-#[tokio::test]
-#[ignore = "BEA-20: template interpolation of non-string values"]
-async fn known_bug_template_boolean_interpolation() {
-    assert_value("`ok=${1 < 2}`", s("ok=true")).await;
 }

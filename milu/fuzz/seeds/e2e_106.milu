@@ -1,1 +1,1 @@
-let s = "x" in s =~ "x"
+"abc" !~ "b"

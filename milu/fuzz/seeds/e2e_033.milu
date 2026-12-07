@@ -1,1 +1,1 @@
-let n = "w" in `hello ${n}!`
+`ok=${1 < 2}`

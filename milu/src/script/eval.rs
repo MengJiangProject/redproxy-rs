@@ -408,6 +408,7 @@ fn dispatch<'a>(
         NodeKind::Array(items) => Box::pin(array(code, items, false, env, cx)),
         NodeKind::Tuple(items) => Box::pin(array(code, items, true, env, cx)),
         NodeKind::Template(parts) => Box::pin(template(code, parts, env, cx)),
+        NodeKind::Text(a) => Box::pin(text(code, a, env, cx)),
         NodeKind::Unary(op, a) => Box::pin(unary(code, *op, a, env, cx)),
         NodeKind::Binary(op, a, b) => Box::pin(binary(code, *op, a, b, env, cx)),
         NodeKind::Like {
@@ -457,10 +458,42 @@ async fn array(
 async fn template(code: &Arc<Code>, parts: &[Node], env: &Env, cx: &mut Cx<'_>) -> Result<Value> {
     let mut out = String::new();
     for p in parts {
-        let v = scalar(code, p, env, cx).await?;
+        let v = value(code, p, env, cx).await?;
         push_str(&mut out, v.as_str()?)?;
     }
     Ok(out.into())
+}
+
+/// Converts an interpolated value to text (see `NodeKind::Text`). The
+/// type checker rejects everything but strings, integers, booleans and
+/// objects with such a value unless the operand is `any`.
+async fn text(code: &Arc<Code>, a: &Node, env: &Env, cx: &mut Cx<'_>) -> Result<Value> {
+    let mut v = value(code, a, env, cx).await?;
+    // An object's value may be an object again; give up after a few.
+    for _ in 0..8 {
+        let hint = match v {
+            Value::String(_) => return Ok(v),
+            Value::Integer(i) => return Ok(i.to_string().into()),
+            Value::Boolean(b) => return Ok(b.to_string().into()),
+            Value::Object(o) => {
+                v = o.value().await.map_err(|e| {
+                    if e.is::<NoValue>() {
+                        anyhow!(
+                            "cannot interpolate object into a template: the object has no value"
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+                continue;
+            }
+            Value::Array(_) => "use join(...) or to_string(...)",
+            Value::Tuple(_) => "use to_string(...)",
+            Value::Function(_) => "call the function",
+        };
+        bail!("cannot interpolate {} into a template; {hint}", v.kind());
+    }
+    bail!("cannot interpolate object into a template: its value is an object nested too deeply")
 }
 
 async fn unary(code: &Arc<Code>, op: UnOp, a: &Node, env: &Env, cx: &mut Cx<'_>) -> Result<Value> {

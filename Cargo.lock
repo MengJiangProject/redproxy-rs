@@ -1916,13 +1916,10 @@ dependencies = [
  "async-trait",
  "clap",
  "criterion",
- "nix 0.32.0",
  "regex",
  "rustyline",
  "rustyline-derive",
  "tokio",
- "tokio-test",
- "tracing",
 ]
 
 [[package]]

@@ -1,1 +1,1 @@
-x
+let n = 3; f(x) = x * n in f(4)

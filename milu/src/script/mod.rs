@@ -6,9 +6,9 @@
 //! let env = Env::new().with_global("port", Type::Integer);
 //! let program = compile("port == 443 || port == 8443", &env).unwrap();
 //! assert_eq!(program.output_type(), &Type::Boolean);
-//! let result = futures_lite_block_on(program.eval(&[Value::Integer(443)]));
+//! let result = block_on(program.eval(&[Value::Integer(443)]));
 //! assert_eq!(result.unwrap(), Value::Boolean(true));
-//! # fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {
+//! # fn block_on<F: std::future::Future>(f: F) -> F::Output {
 //! #     tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
 //! # }
 //! ```

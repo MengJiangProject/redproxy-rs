@@ -75,9 +75,6 @@ pub enum ExprKind {
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `let bindings in body`
     Let(Vec<Binding>, Box<Expr>),
-    /// An assignment outside of `let ... in` (`(a = 1)`). The grammar
-    /// accepts it; the compiler rejects it.
-    Binding(Box<Binding>),
 }
 
 /// The key after `.` in a member access.
@@ -285,7 +282,6 @@ impl fmt::Display for Expr {
                 }
                 write!(f, ") {body})")
             }
-            ExprKind::Binding(b) => write!(f, "{b}"),
         }
     }
 }

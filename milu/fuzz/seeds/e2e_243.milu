@@ -1,1 +1,1 @@
-strcat(split("a,b", ","))
+to_integer("41") + 1

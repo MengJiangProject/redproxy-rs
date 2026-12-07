@@ -335,16 +335,33 @@ fn parse_function_definition_mixed_with_vars() {
 }
 
 #[test]
-fn parse_standalone_function_assignment() {
-    // accepted by the grammar, rejected by the compiler
-    let input = "f(a) = a + 1";
-    let expected = e(ExprKind::Binding(Box::new(func(
-        "f",
-        &["a"],
-        plus!(id!("a"), int!(1)),
-    ))));
-    assert_ast(input, expected);
-    assert!(compile(input, &Env::new()).is_err());
+fn assignment_outside_let_is_a_syntax_error() {
+    for (input, at, head) in [
+        ("x = 1", "1:1", "x"),
+        ("a = 1; b = 2", "1:1", "a"),
+        ("f(a) = a + 1", "1:1", "f(a)"),
+        ("f() = 1", "1:1", "f()"),
+        ("g(a,b)=a", "1:1", "g(a, b)"),
+        ("(a = 1)", "1:2", "a"),
+        ("[1, x = ~y]", "1:5", "x"),
+        ("let a = 1 in b = a", "1:14", "b"),
+        ("c ? x = 1 : 2", "1:5", "x"),
+        ("`${ y = 2 }`", "1:5", "y"),
+        ("if c then\n  z = 3 else 1", "2:3", "z"),
+    ] {
+        let e = parse(input).expect_err(input).to_string();
+        let want = format!(
+            "SyntaxError at {at}: unexpected assignment `{head} = ...`: bindings are only \
+             allowed between `let` and `in`, as in `let {head} = ... in ...`"
+        );
+        assert_eq!(e, want, "{input:?}");
+    }
+    // Not assignments.
+    assert_ast("x =~ y", bin!(Like, id!("x"), id!("y")));
+    assert_ast("x == y", bin!(Eq, id!("x"), id!("y")));
+    assert_ast("f(a) == 1", bin!(Eq, call!(id!("f"), id!("a")), int!(1)));
+    assert_ast("f(1) == 1", bin!(Eq, call!(id!("f"), int!(1)), int!(1)));
+    assert!(compile("let x = 1 in x", &Env::new()).is_ok());
 }
 
 #[test]
@@ -821,10 +838,6 @@ fn grammar_edge_cases() {
     assert_ast("let in 1", scope(vec![], int!(1)));
     assert_ast("(1,)", tuple!(int!(1)));
     assert_ast("()", tuple!());
-    assert_ast(
-        "(a = 1)",
-        e(ExprKind::Binding(Box::new(bind("a", int!(1))))),
-    );
     // word operators need no space after a number
     assert_ast("1or 2", or!(int!(1), int!(2)));
     assert_ast("0xor 1", chain!(Xor, int!(0), int!(1)));
@@ -836,8 +849,8 @@ fn grammar_edge_cases() {
     assert_ast("a!~b", bin!(NotLike, id!("a"), id!("b")));
     // `x = ~y` binds, `x =~ y` matches
     assert_ast(
-        "x = ~y",
-        e(ExprKind::Binding(Box::new(bind("x", bit_not!(id!("y")))))),
+        "let x = ~y in x",
+        scope(vec![bind("x", bit_not!(id!("y")))], id!("x")),
     );
     assert_ast("x =~ y", bin!(Like, id!("x"), id!("y")));
     // access keys: reserved words and signed integers
@@ -870,8 +883,8 @@ fn nesting_limit_fits_small_stack() {
             format!("{}1", "if 1 then 1 else ".repeat(n)),
             format!("{}1", "1 ? 1 : ".repeat(n)),
             format!("{}1", "let a = 1 in ".repeat(n)),
-            format!("{}1", "a = ".repeat(n)),
-            format!("{}1", "f(x) = ".repeat(n)),
+            format!("{}1{}", "let a = ".repeat(n), " in a".repeat(n)),
+            format!("{}1{}", "let f(x) = ".repeat(n), " in f".repeat(n)),
             format!("{}1", "-".repeat(n)),
             format!("{}1", "!~".repeat(n / 2)),
         ]

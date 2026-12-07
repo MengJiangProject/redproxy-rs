@@ -1,1 +1,1 @@
-let a = b; b = 1 in a
+let x = 5 in let a = x + 1; b = a * 2 in a + b

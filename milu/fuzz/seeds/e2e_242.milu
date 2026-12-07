@@ -1,1 +1,1 @@
-to_integer("41") + 1
+to_string(1 + 1)

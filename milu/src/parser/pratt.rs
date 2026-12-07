@@ -7,7 +7,6 @@
 //! root    := expr ";;"? EOF
 //! expr    := "if" expr "then" expr "else" expr
 //!          | "let" (assign (";" assign)*)? ";"? "in" expr
-//!          | assign
 //!          | binary ("?" expr ":" expr)?
 //! assign  := IDENT "(" (IDENT ("," IDENT)*)? ")" "=" expr     -- function
 //!          | IDENT "=" expr                                    -- (name, value)
@@ -21,16 +20,14 @@
 //!
 //! Every construct is decided by bounded lookahead, so each byte is scanned
 //! a constant number of times. The only recursion is through [`Parser::expr`]
-//! (brackets, template `${}`, `if`/`let`/ternary/assignment operands), which
+//! (brackets, template `${}`, `if`/`let`/ternary/binding operands), which
 //! is capped at [`MAX_DEPTH`] because the process aborts on stack overflow.
 //! Unary operators, postfix chains and binary operators are loops.
 //! The depth of the produced tree is capped separately at [`MAX_AST_DEPTH`],
 //! because operator chains build deep trees without any nesting.
 //!
-//! The grammar is the one the previous nom parser accepted (checked by a
-//! differential test while both existed, BEA-15). Two inputs it rejected are
-//! accepted: blanks after the final `;;` and blanks before the `}` closing a
-//! template `${...}`.
+//! An assignment outside `let ... in` (`x = 1`, `f(a) = a`) is a syntax
+//! error that points to `let`.
 //!
 //! Chains of an associative operator become one [`ExprKind::Chain`] node
 //! (BEA-24), so `a || b || ... || z` stays one level deep however long it is.
@@ -207,8 +204,8 @@ impl<'a> Parser<'a> {
             "let" => return self.let_expr(),
             _ => {}
         }
-        if let Some(v) = self.try_assign_expr()? {
-            return Ok(v);
+        if let Some(e) = self.stray_assignment() {
+            return Err(e);
         }
         let cond = self.binary()?;
         self.cur.skip_blank()?;
@@ -285,14 +282,33 @@ impl<'a> Parser<'a> {
         self.node(ExprKind::Let(vars, Box::new(body.e)), start, d, start)
     }
 
-    /// An assignment where an expression is expected (outside `let`).
-    fn try_assign_expr(&mut self) -> PResult<Option<Node>> {
-        let Some((binding, d)) = self.try_assign()? else {
-            return Ok(None);
+    /// The error for an assignment where an expression is expected
+    /// (outside `let`), or `None` with the cursor unchanged if the input
+    /// does not start with one. The cursor is on a non-blank.
+    fn stray_assignment(&mut self) -> Option<PErr> {
+        let start = self.cur.pos;
+        let name = self.cur.peek_word();
+        if name.is_empty() || is_reserved_word(name) {
+            return None;
+        }
+        let name = name.to_string();
+        self.cur.pos = start + name.len();
+        let head = match self.lookahead_func_def() {
+            Some(params) => Some(format!("{name}({})", params.join(", "))),
+            None => {
+                self.cur.pos = start + name.len();
+                self.lookahead_assign_eq().then(|| name.clone())
+            }
         };
-        let start = binding.span.start;
-        self.node(ExprKind::Binding(Box::new(binding)), start, d, start)
-            .map(Some)
+        self.cur.pos = start;
+        let head = head?;
+        Some(self.cur.error_at(
+            start,
+            format!(
+                "unexpected assignment `{head} = ...`: bindings are only allowed between \
+                 `let` and `in`, as in `let {head} = ... in ...`"
+            ),
+        ))
     }
 
     /// `name(args) = body` or `name = value`, decided by lookahead over the

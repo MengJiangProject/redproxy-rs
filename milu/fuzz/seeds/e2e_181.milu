@@ -1,1 +1,1 @@
-let c = true in if c then c else false
+let a = b; b = 1 in a

@@ -610,6 +610,7 @@ fn compile_errors_have_positions() {
     assert!(e.is_syntax_error());
     assert!(e.to_string().starts_with("SyntaxError at 1:"), "{e}");
     let e = compile_err("a = 1");
+    assert!(e.is_syntax_error());
     assert!(
         e.message().contains("only allowed between `let` and `in`"),
         "{e}"
@@ -939,6 +940,85 @@ async fn string_length_is_limited() {
         "string too long",
     )
     .await;
+}
+
+#[tokio::test]
+async fn template_interpolation() {
+    // Scalars are converted; strings are not quoted.
+    assert_eq!(
+        ok(r#"`${"s"} ${1 + 1} ${-3} ${true} ${1 > 2}`"#).await,
+        "s 2 -3 true false".into()
+    );
+    // The conversion follows the argument types of each instantiation.
+    assert_eq!(
+        ok(r#"let f(x) = `<${x}>` in `${f(1)}${f("a")}${f(true)}`"#).await,
+        "<1><a><true>".into()
+    );
+    for (src, want) in [
+        (
+            "`${[1]}`",
+            "cannot interpolate [integer] into a template; use join(...) or to_string(...)",
+        ),
+        (
+            "`${(1, 2)}`",
+            "cannot interpolate (integer,integer) into a template; use to_string(...)",
+        ),
+        ("`${split}`", "cannot interpolate fn split into a template"),
+        (
+            "let f(x) = `${x}` in f([1])",
+            "cannot interpolate [integer]",
+        ),
+    ] {
+        let e = compile_err(src);
+        assert!(e.message().contains(want), "`{src}`: {e}");
+    }
+
+    // Host objects: by value, or a compile error without one.
+    let env = request_env();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let req = [request(&gets)];
+    assert_eq!(
+        eval_in("`${request.target}:${request.target.port}`", &env, &req)
+            .await
+            .unwrap(),
+        "example.com:443:443".into()
+    );
+    let e = compile("`${request}`", &env).unwrap_err();
+    assert!(
+        e.message()
+            .contains("cannot interpolate request into a template: the object has no value"),
+        "{e}"
+    );
+
+    // `any` is checked when the program runs.
+    let env = Env::new().with_global("x", Type::Any);
+    let run = |v: Value| {
+        let env = env.clone();
+        async move { eval_in("`<${x}>`", &env, &[v]).await }
+    };
+    assert_eq!(run(7.into()).await.unwrap(), "<7>".into());
+    assert_eq!(
+        run(Value::object(Addr { host: "h", port: 1 }))
+            .await
+            .unwrap(),
+        "<h:1>".into()
+    );
+    let e = run(arr(vec![1.into()])).await.unwrap_err();
+    assert!(
+        e.contains("cannot interpolate array into a template; use join(...)"),
+        "{e}"
+    );
+    let e = run(request(&gets)).await.unwrap_err();
+    assert!(e.contains("the object has no value"), "{e}");
+
+    // Conversions count against the step budget.
+    let prog = compile("`${1}${2}${3}${4}`", &Env::new()).unwrap();
+    let tight = EvalLimits {
+        max_depth: 256,
+        max_steps: 3,
+    };
+    let e = prog.eval_with_limits(&[], tight).await.unwrap_err();
+    assert!(e.to_string().contains("step budget exceeded"), "{e}");
 }
 
 #[tokio::test]

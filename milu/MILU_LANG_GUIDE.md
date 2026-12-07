@@ -57,8 +57,15 @@ Milu supports the following fundamental data types:
             -   `\` followed by whitespace: Consumes the backslash and all subsequent whitespace until a non-whitespace character (e.g., `"a\   b"` becomes `"ab"`).
     -   **Template Strings**: Enclosed in backticks (`` ` ``). Allow for embedding expressions.
         -   Example: `` `Hello, ${name}!` ``
-        -   Embedded expressions: `${expression}`. The `expression` is any Milu expression of type string (or a host object that stands for a string, such as `request.target`); whitespace and comments around it are allowed (`${ name }`). Other types are a compile error (`template interpolation: expected string, got integer`); convert them with `to_string`.
-        -   Examples: `` `a${"b"}c` `` evaluates to `"abc"`, `` `1 + 1 = ${to_string(1 + 1)}` `` evaluates to `"1 + 1 = 2"`, `` `x${1}` `` fails with `expected string, got integer`, and `` `cost: \$5, ${ "ok" /* note */ }` `` evaluates to `"cost: $5, ok"`.
+        -   Embedded expressions: `${expression}`; whitespace and comments around the expression are allowed (`${ name }`). The value is converted to text:
+            -   a string is inserted as is, without quotes;
+            -   an integer is inserted in decimal and a boolean as `true` or `false`;
+            -   a host object that stands for a value (such as `request.target`, which stands for its `"host:port"` string) is inserted as that value.
+            -   Anything else is a compile error: arrays (``cannot interpolate [string] into a template; use join(...) or to_string(...)``), tuples, functions and host objects without a value (`request`). Use `join` or `to_string` to print an array or tuple; note that `to_string` quotes strings.
+            -   A value of type `any` (such as the result of `find`) is checked when the program runs, with the same rules; an array, tuple or function there is an evaluation error.
+        -   Examples (with `request.target` being `example.com:443`): `` `a${"b"}c` `` evaluates to `"abc"`, `` `1 + 1 = ${1 + 1}` `` evaluates to `"1 + 1 = 2"`, `` `secure: ${request.target.port == 443}` `` evaluates to `"secure: true"`, `` `dst=${request.target} port=${request.target.port}` `` evaluates to `"dst=example.com:443 port=443"`, and `` `cost: \$5, ${ "ok" /* note */ }` `` evaluates to `"cost: $5, ok"`.
+        -   Errors: `` `${["a", "b"]}` `` fails with `cannot interpolate [string] into a template; use join(...) or to_string(...)`, `` `${(1, "a")}` `` fails with `cannot interpolate (integer,string) into a template; use to_string(...)`, `` `${request}` `` fails with `cannot interpolate request into a template: the object has no value`, and `` `${join(["a", "b"], ",")}` `` evaluates to `"a,b"`.
+        -   With `any`: `` let big(x) = x > 5 in `found: ${find([1, 9], big)}` `` evaluates to `"found: 9"`, `` let big(x) = x > 9 in `found: ${find([1, 9], big)}` `` evaluates to `"found: false"`, and `` let two(a) = a[0] == 2 in `${find([[1], [2, 3]], two)}` `` fails with `cannot interpolate array into a template`.
         -   Escape sequences within template strings:
             -   Same as standard strings (`\n`, `\t`, `\u{XXXX}`, etc.).
             -   Additionally: `\\`` (for a literal backtick), `\$` (for a literal dollar sign not starting an expression).
@@ -252,12 +259,13 @@ Milu provides conditional evaluation through `if-then-else` expressions.
     SyntaxError at 2:3: expected expression, found '*'
     SyntaxError at 1:12: expected 'else', found end of input
     ```
+    A binding outside `let ... in` is a syntax error: `x = 1` (and `a = 1; b = 2`) fails with ``unexpected assignment `x = ...`: bindings are only allowed between `let` and `in`, as in `let x = ... in ...` ``.
     Unterminated strings, templates, block comments and brackets are reported at the position where they were opened:
     ```text
     SyntaxError at 1:1: unterminated template literal
     SyntaxError at 1:2: unclosed '(': expected ',' or ')', found end of input
     ```
--   Parsing takes time linear in the input size. Nesting (brackets, template `${}`, `if`/`let`/`?:` operands, assignments and unary operators) is limited to 256 levels (`parser::MAX_DEPTH`); deeper input is the error `expression nested too deeply (limit 256)`.
+-   Parsing takes time linear in the input size. Nesting (brackets, template `${}`, `if`/`let`/`?:` operands, binding values and unary operators) is limited to 256 levels (`parser::MAX_DEPTH`); deeper input is the error `expression nested too deeply (limit 256)`.
 -   Chains of the associative operators `&&`, `||`, `^^`, `+`, `*`, `&`, `|` and `^` are flattened into one n-ary node and evaluated iteratively, left to right, so they can be arbitrarily long: a filter of 1000 `... || ...` alternatives is fine and `&&`/`||` stop at the first operand that decides the result. Other operators (`-`, `/`, `==`, `<`, ...) nest one level per operator; the expression tree is limited to 320 levels (`parser::MAX_AST_DEPTH`), so a chain like `a - b - c - ...` with more than ~320 operators is rejected with `expression nested too deeply (limit 320)`. For long lists of alternatives, `host _: ["a", "b", ...]` is still the most readable.
 
 ### 1.9. Compile-Time Checks
@@ -268,7 +276,6 @@ Before a program runs it is compiled against the names its host provides (for re
 -   **Type errors**, e.g. `if 1 then 2 else 3` (`Condition type integer is not a Boolean`), `[1, "a"]`, `1 + "a"` (``operand of `+`: expected integer, got string``), `1 < "a"` (`Comparison not implemented for these types: ...`), calling a non-function (`integer is not callable`) or a function with the wrong number of arguments (`expected 1 arguments, got 2`; for builtins `missing argument: ...` and ``too many arguments for `split` ``), passing a non-array to `map`, a callback to `filter`/`find`/`find_index` that does not return a boolean.
 -   **Cyclic value bindings**: `cyclic binding: a -> b -> a` (§1.4).
 -   **Invalid literal regexes** in `=~`, `!~`, `like`, `not_like`, `match_str` and `replace_regex`: `invalid regex: ...`. Literal patterns are compiled once; patterns computed at run time are compiled when used (with a small cache) and an invalid one is a runtime error.
--   **Assignments outside `let`**: ``binding `a` is only allowed between `let` and `in` ``.
 
 Syntax errors keep their own prefix: `SyntaxError at 1:6: ...`.
 
@@ -720,26 +727,25 @@ If using `format: {script: "..."}` for `accessLog` in `config.yaml`.
     *Output Example:*
     `src=192.168.1.50:12345 dst=example.com:80 listener=http_listener connector=direct_connector`
 
-2.  **Custom structured log using `strcat`:**
+2.  **Integers, booleans and optional parts:**
     ```milu
     # Milu script for accessLog format:
     let
-        timestamp_placeholder = "TODO_GET_TIMESTAMP_FUNCTION"; # Assuming a timestamp function isn't available yet
-        log_parts = [
-            "[", timestamp_placeholder, "] ",
-            "Source: ", request.source, ", ",
-            "Target: ", request.target, ", ",
-            "TargetType: ", request.target.type, ", ",
-            "Listener: ", request.listener,
-            if request.connector != "" then `, Connector: ${request.connector}` else ""
-        ]
+        via = if request.connector != "" then ` via ${request.connector}` else ""
     in
-        strcat(log_parts)
+        `${request.source.host} -> ${request.target.host}:${request.target.port} tls=${request.target.port == 443}${via}`
     ```
     *Output Example (if `request.connector` is set):*
-    `[TODO_GET_TIMESTAMP_FUNCTION] Source: 10.1.1.10:54321, Target: api.example.com:443, TargetType: domain, Listener: https_listener, Connector: upstream_proxy`
+    `10.1.1.10 -> api.example.com:443 tls=true via upstream_proxy`
 
     *Output Example (if `request.connector` is empty):*
-    `[TODO_GET_TIMESTAMP_FUNCTION] Source: 10.1.1.10:54321, Target: api.example.com:443, TargetType: domain, Listener: https_listener`
+    `10.1.1.10 -> api.example.com:443 tls=true`
+
+3.  **Concatenating parts with `strcat`:**
+    ```milu
+    strcat(["Source: ", request.source, ", Target: ", request.target, ", TargetType: ", request.target.type])
+    ```
+    *Output Example:*
+    `Source: 10.1.1.10:54321, Target: api.example.com:443, TargetType: domain`
 
 *(Note: The availability of specific fields like `request.connector` might depend on when the log entry is generated in the proxy's lifecycle.)*
