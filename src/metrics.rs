@@ -505,6 +505,8 @@ handler!(validate_config(
 #[serde(rename_all = "camelCase")]
 struct PutConfigResponse {
     saved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    save_error: Option<String>,
     reloaded: bool,
     config: Config,
     yaml: String,
@@ -529,7 +531,8 @@ handler!(put_config(
     };
     let yaml = returned.to_yaml_string().map_err(MyError::internal)?;
     Ok(Json(PutConfigResponse {
-        saved: save,
+        saved: summary.saved,
+        save_error: summary.save_error.clone(),
         reloaded: reload,
         config: returned,
         yaml,

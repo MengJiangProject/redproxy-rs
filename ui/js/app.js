@@ -331,7 +331,10 @@ const actions = {
       parts.push(`${s.connectorsCount ?? 0} connectors`, `${s.rulesCount ?? 0} rules`);
       if (res.saved) parts.push("saved");
 
-      toast(parts.join(" · "), "ok", t("config.appliedOk"));
+      toast(parts.join(" · "), res.saveError ? "warn" : "ok", t("config.appliedOk"));
+      if (res.saveError) {
+        toast(`Failed to save config.yaml: ${res.saveError}`, "warn");
+      }
       if (s.restartRequired?.length) {
         toast(`${t("config.restartNotice")} ${s.restartRequired.join(", ")}`, "warn");
       }
@@ -355,7 +358,10 @@ const actions = {
       store.yamlText = store.serverYaml;
       store.yamlDirty = false;
       await loadStatus();
-      toast(t("config.appliedOk"), "ok");
+      toast(t("config.appliedOk"), res.saveError ? "warn" : "ok");
+      if (res.saveError) {
+        toast(`Failed to save config.yaml: ${res.saveError}`, "warn");
+      }
       if (res.summary?.restartRequired?.length) {
         toast(`${t("config.restartNotice")} ${res.summary.restartRequired.join(", ")}`, "warn");
       }

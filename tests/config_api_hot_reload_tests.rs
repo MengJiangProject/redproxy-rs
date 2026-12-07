@@ -569,6 +569,39 @@ metrics:
     assert_eq!(server.timeouts.read().await.idle, 222);
     assert!(server.contexts.access_log().await.is_some());
 
+    // 5. Partial success: if disk save fails during reload=true, response still returns 200 with
+    //    reloaded=true, saved=false, saveError populated, and live state synchronized.
+    let mut partial_cfg = base_cfg.clone();
+    partial_cfg["timeouts"]["idle"] = json!(444);
+    tokio::fs::remove_file(&cfg_path).await?;
+    tokio::fs::create_dir(&cfg_path).await?; // make config_path unwritable as a regular file
+    let (status, partial_resp) = json_request(
+        &app,
+        Method::PUT,
+        "/config",
+        Some(json!({ "config": partial_cfg, "save": true, "reload": true })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "partial reload failed: {partial_resp}"
+    );
+    assert_eq!(partial_resp["reloaded"], true);
+    assert_eq!(partial_resp["saved"], false);
+    assert!(partial_resp["saveError"].as_str().is_some());
+    assert_eq!(server.timeouts.read().await.idle, 444);
+
+    // Whereas save-only (reload=false) still fails on unwritable destination
+    let (status, _) = json_request(
+        &app,
+        Method::PUT,
+        "/config",
+        Some(json!({ "config": partial_cfg, "save": true, "reload": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     Ok(())
 }
 

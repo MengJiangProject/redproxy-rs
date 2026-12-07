@@ -61,6 +61,9 @@ pub struct ReloadSummary {
     pub rules_count: usize,
     pub access_log_updated: bool,
     pub restart_required: Vec<String>,
+    pub saved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_error: Option<String>,
 }
 
 struct ValidatedComponents {
@@ -229,6 +232,8 @@ impl ProxyServer {
             rules_count: validated.rules.len(),
             access_log_updated: false,
             restart_required: validated.restart_required.clone(),
+            saved: false,
+            save_error: None,
         };
 
         if reload {
@@ -307,8 +312,24 @@ impl ProxyServer {
 
         // Save to disk when requested. When reload == false, keep `self.current_config`
         // unchanged so the live runtime baseline remains accurate for subsequent reloads.
+        // When reload == true, the new configuration is already live: report a save failure
+        // explicitly in `summary.save_error` (partial success) instead of failing the whole
+        // request and leaving callers out of sync with the live runtime state.
         if save && let Some(path) = &self.config_path {
-            new_cfg.save(path).await?;
+            match new_cfg.save(path).await {
+                Ok(()) => summary.saved = true,
+                Err(e) if reload => {
+                    let msg = format!("{e:#}");
+                    warn!(
+                        "Config hot-reloaded in memory, but failed to persist {}: {}",
+                        path.display(),
+                        msg
+                    );
+                    summary.saved = false;
+                    summary.save_error = Some(msg);
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         Ok(summary)
