@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `httpx` listener: `loopDetect` is enforced for HTTP/1.1, HTTP/2 and HTTP/3. With `enable: true`, a request whose `Via` already names this proxy, or lists more than `maxHops` hops, is answered with `508 Loop Detected` instead of being forwarded (#723).
+- Access log: entries are written to the file as soon as the queue of pending entries is empty (bursts are still batched), and the buffer is flushed when the logger stops. Before, entries sat in an 8 KiB buffer until SIGUSR1 rotation and were lost on exit (#725).
 - Tunnels and other copied connections pass a half-close on: when one side ends its stream, the other side's sending half is closed (TCP `FIN`, HTTP/2 `END_STREAM`). The other direction keeps flowing until it ends too. Before, the far side was not told, and the connection stayed open until the idle timeout. This broke with the I/O rewrite in 0.8.0 (#423).
 - `http` connector: CONNECT requests from an `httpx` listener are sent upstream as CONNECT instead of taking the forward-proxy path (HTTPS through this combination failed).
 
