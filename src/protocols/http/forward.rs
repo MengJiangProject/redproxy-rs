@@ -157,6 +157,28 @@ fn split_absolute(target: &str, asterisk: bool) -> Option<(String, String)> {
     Some((authority.to_string(), path))
 }
 
+/// Split a `Via` value into hops at commas outside comments (RFC 9110 section 5.6.5):
+/// comments nest in parentheses, and a backslash inside one escapes the next character.
+fn split_via_hops(value: &str) -> Vec<&str> {
+    let mut hops = Vec::new();
+    let (mut start, mut depth, mut escaped) = (0, 0usize, false);
+    for (i, c) in value.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if depth > 0 => escaped = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                hops.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    hops.push(&value[start..]);
+    hops
+}
+
 /// Reject a request that is looping through proxies, when loop detection is enabled.
 ///
 /// It is a loop when `Via` already names this proxy, or lists more than `max_hops` hops.
@@ -167,7 +189,7 @@ pub fn check_via_loop<H: HeaderFields>(head: &H, config: &LoopDetectConfig) -> R
     let via = head.values("via");
     let hops: Vec<&str> = via
         .iter()
-        .flat_map(|v| v.split(','))
+        .flat_map(|v| split_via_hops(v))
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .collect();
@@ -735,5 +757,15 @@ mod tests {
         let other = h1("/", &[("Via", format!("1.1 {own}x").as_str())]);
         assert!(check_via_loop(&other, &on).is_ok());
         assert!(check_via_loop(&h1("/", &[]), &on).is_ok());
+
+        // Commas inside comments (nested, escaped parentheses) do not start a hop
+        let one = LoopDetectConfig {
+            enable: true,
+            max_hops: 1,
+        };
+        let commented = h1("/", &[("Via", r"1.1 up (edge, (a, b) \) c, d)")]);
+        assert!(check_via_loop(&commented, &one).is_ok());
+        let two_commented = h1("/", &[("Via", "1.1 up (x, y), 1.1 other (z, w)")]);
+        assert!(check_via_loop(&two_commented, &one).is_err());
     }
 }
