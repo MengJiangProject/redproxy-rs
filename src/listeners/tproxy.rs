@@ -22,6 +22,7 @@ use std::{
     num::NonZeroUsize,
     os::unix::prelude::{AsRawFd, OwnedFd},
     sync::Arc,
+    time::Duration,
 };
 use std::{io::Result as IoResult, os::fd::AsFd};
 use tokio::{
@@ -168,7 +169,7 @@ impl Listener for TProxyListener {
             Protocol::Udp => {
                 let listener = TproxyUdpSocket::bind(self.bind).context("bind")?;
                 tokio::spawn(async move {
-                    while !shutdown.is_cancelled() {
+                    while !shutdown.is_cancelled() || self.full_cone_sessions_left() {
                         self.clone()
                             .udp_accept(&listener, &contexts, &timeouts, &queue, &shutdown)
                             .await
@@ -233,6 +234,15 @@ impl TProxyListener {
         Ok(())
     }
 
+    /// Full-cone UDP sessions receive their client packets only through the listener socket
+    fn full_cone_sessions_left(&self) -> bool {
+        self.udp_full_cone
+            && self
+                .inner
+                .as_ref()
+                .is_some_and(|inner| !inner.sessions.is_empty())
+    }
+
     async fn udp_accept(
         self: &Arc<Self>,
         listener: &TproxyUdpSocket,
@@ -242,9 +252,18 @@ impl TProxyListener {
         shutdown: &CancellationToken,
     ) -> Result<()> {
         let mut buf = BytesMut::zeroed(65536);
-        let received = tokio::select! {
-            _ = shutdown.cancelled() => return Ok(()),
-            received = listener.recv_msg(&mut buf) => received,
+        let received = if shutdown.is_cancelled() {
+            // Draining: full-cone sessions get their packets only from this socket, so keep
+            // receiving for them. Wake up regularly to see whether any are left.
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(250)) => return Ok(()),
+                received = listener.recv_msg(&mut buf) => received,
+            }
+        } else {
+            tokio::select! {
+                _ = shutdown.cancelled() => return Ok(()),
+                received = listener.recv_msg(&mut buf) => received,
+            }
         };
         let (size, src, dst) = received.context("accept")?;
         let src = try_map_v4_addr(src);
@@ -271,6 +290,9 @@ impl TProxyListener {
                 .add_frame(buf)
                 .await
                 .context("setup session failed")?;
+        } else if shutdown.is_cancelled() {
+            // No new sessions while shutting down
+            return Ok(());
         } else {
             let ctx = contexts.create_context(self.name.to_owned(), src).await;
             let (tx, rx) = channel(100);

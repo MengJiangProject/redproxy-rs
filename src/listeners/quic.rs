@@ -102,22 +102,24 @@ impl QuicListener {
             let source = conn.remote_address();
             let source = crate::common::try_map_v4_addr(source);
             debug!("{}: QUIC connected from {:?}", self.name, source);
-            match conn.await.with_context(|| "connection") {
-                Ok(conn) => {
-                    let this = self.clone();
-                    let contexts = contexts.clone();
-                    let queue = queue.clone();
-                    tokio::spawn(this.client_thread(conn, source, contexts, queue));
+            // Handshake in its own task, so a slow client cannot keep this loop from
+            // seeing the shutdown token
+            let this = self.clone();
+            let contexts = contexts.clone();
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                match conn.await.with_context(|| "connection") {
+                    Ok(conn) => this.client_thread(conn, source, contexts, queue).await,
+                    Err(e) => {
+                        warn!(
+                            "{}, Accept error: {}: cause: {:?}",
+                            this.name,
+                            e,
+                            e.source()
+                        );
+                    }
                 }
-                Err(e) => {
-                    warn!(
-                        "{}, Accept error: {}: cause: {:?}",
-                        self.name,
-                        e,
-                        e.source()
-                    );
-                }
-            }
+            });
         }
         Ok(())
     }
