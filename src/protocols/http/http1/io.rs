@@ -6,12 +6,22 @@ use crate::copy::io_metrics;
 use crate::{
     config::IoParams,
     context::{ContextRef, ContextState, ContextStatistics, IOBufStream},
+    io::{BufferedStream, IOStream},
     protocols::http::{HttpMessage, HttpMethod, HttpRequest, HttpResponse, HttpVersion},
 };
 use anyhow::{Result, anyhow, bail};
-use bytes::BytesMut;
-use std::{sync::Arc, time::Duration};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use bytes::{Bytes, BytesMut};
+use std::{
+    io::{Error as IoError, ErrorKind as IoErrorKind},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf,
+    WriteHalf, split,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -524,6 +534,25 @@ async fn read_response_bounded(
     }
 }
 
+/// Status line and message for a failed read of the server's response
+fn describe_read_error(err: ResponseReadError) -> (u16, &'static str, String) {
+    match err {
+        ResponseReadError::TimedOut => (
+            504,
+            "Gateway Timeout",
+            "timed out waiting for server response".to_string(),
+        ),
+        ResponseReadError::Cancelled => {
+            (503, "Service Unavailable", "request cancelled".to_string())
+        }
+        ResponseReadError::Failed(e) => (
+            502,
+            "Bad Gateway",
+            format!("failed to read server response: {}", e),
+        ),
+    }
+}
+
 /// Read responses from the server until a final (non-1xx) response or a 101 arrives.
 ///
 /// Informational responses are forwarded to the client (except to HTTP/1.0 clients,
@@ -539,37 +568,33 @@ async fn read_final_response(
     client_stats: &StatsContext,
     idle_timeout: Duration,
     cancellation_token: &CancellationToken,
+    mut first: Option<HttpResponse>,
 ) -> Result<(HttpResponse, StreamPair, bool)> {
     let (mut client_stream, mut server_stream) = streams;
     let mut body_pending = expects_100_continue(request);
 
     loop {
-        let response =
-            match read_response_bounded(&mut server_stream, idle_timeout, cancellation_token).await
-            {
-                Ok(resp) => resp,
-                Err(err) => {
-                    let (code, reason, detail) = match err {
-                        ResponseReadError::TimedOut => (
-                            504,
-                            "Gateway Timeout",
-                            "timed out waiting for server response".to_string(),
-                        ),
-                        ResponseReadError::Cancelled => {
-                            (503, "Service Unavailable", "request cancelled".to_string())
-                        }
-                        ResponseReadError::Failed(e) => (
-                            502,
-                            "Bad Gateway",
-                            format!("failed to read server response: {}", e),
-                        ),
-                    };
-                    let _ =
-                        send_error_response_and_close(&mut client_stream, code, reason, &detail)
-                            .await;
-                    bail!("HTTP/1.1: {}", detail);
+        let response = match first.take() {
+            Some(response) => response,
+            None => {
+                match read_response_bounded(&mut server_stream, idle_timeout, cancellation_token)
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        let (code, reason, detail) = describe_read_error(err);
+                        let _ = send_error_response_and_close(
+                            &mut client_stream,
+                            code,
+                            reason,
+                            &detail,
+                        )
+                        .await;
+                        bail!("HTTP/1.1: {}", detail);
+                    }
                 }
-            };
+            }
+        };
 
         let status = response.status_code;
         if status == 101 || !(100..200).contains(&status) {
@@ -603,6 +628,325 @@ async fn read_final_response(
             .map_err(|e| anyhow!("Request body forwarding failed after 100 Continue: {}", e))?;
         }
     }
+}
+
+/// Request bodies up to this size are sent before the response is read: the socket buffers
+/// absorb them, so the server cannot block the upload.
+const WATCH_RESPONSE_MIN_BODY: usize = 64 * 1024;
+
+/// How long to wait for the response after the upload failed (for example because the
+/// server closed the connection after answering)
+const RECOVERY_READ: Duration = Duration::from_secs(5);
+
+/// How long the client connection is read (and discarded) after an early response, so
+/// that closing it with unread data does not reset the connection before the client has
+/// read the response
+const LINGER_CLOSE: Duration = Duration::from_secs(5);
+
+/// Whether sending the request body can block long enough that the server's response
+/// needs to be read meanwhile
+fn upload_may_block(request: &HttpRequest) -> bool {
+    match request.get_header("Content-Length") {
+        Some(cl) => cl
+            .trim()
+            .parse::<usize>()
+            .is_ok_and(|len| len > WATCH_RESPONSE_MIN_BODY),
+        None => request.get_header("Transfer-Encoding").is_some(),
+    }
+}
+
+/// Read half of a split stream. Clones share the half, so a task can keep reading after
+/// the upload that owned a clone is dropped.
+#[derive(Clone)]
+struct SharedRead(Arc<Mutex<ReadHalf<Box<dyn IOStream>>>>);
+
+impl SharedRead {
+    fn new(half: ReadHalf<Box<dyn IOStream>>) -> Self {
+        Self(Arc::new(Mutex::new(half)))
+    }
+
+    /// Take the half back; fails while other clones exist
+    fn into_inner(self) -> Option<ReadHalf<Box<dyn IOStream>>> {
+        Arc::try_unwrap(self.0)
+            .ok()
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl AsyncRead for SharedRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let mut half = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Pin::new(&mut *half).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SharedRead {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(IoError::new(IoErrorKind::Unsupported, "read half")))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Write half of a split stream
+struct WriteOnly(WriteHalf<Box<dyn IOStream>>);
+
+impl AsyncRead for WriteOnly {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Err(IoError::new(IoErrorKind::Unsupported, "write half")))
+    }
+}
+
+impl AsyncWrite for WriteOnly {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Wrap a half of a split stream, keeping bytes already read from the whole stream
+fn buffered_half(half: Box<dyn IOStream>, leftover: Option<Bytes>) -> BufferedStream {
+    match leftover {
+        Some(leftover) => BufferedStream::with_leftover(half, leftover),
+        None => BufferedStream::new(half),
+    }
+}
+
+/// Join the halves of a stream split by `upload_watching_response`
+fn reunite(read: BufferedStream, write: BufferedStream) -> Result<BufferedStream> {
+    let (read, leftover) = read
+        .into_raw_with_read_leftover()
+        .ok_or_else(|| anyhow!("split read half has pending writes"))?;
+    let (write, _) = write
+        .into_raw_with_read_leftover()
+        .ok_or_else(|| anyhow!("split write half has unflushed data"))?;
+    let read = read
+        .into_any()
+        .downcast::<SharedRead>()
+        .ok()
+        .and_then(|half| half.into_inner())
+        .ok_or_else(|| anyhow!("split read half is still shared"))?;
+    let write = write
+        .into_any()
+        .downcast::<WriteOnly>()
+        .map_err(|_| anyhow!("unexpected write half"))?;
+    Ok(buffered_half(read.unsplit(write.0), leftover))
+}
+
+/// What happened while the request body was being sent
+enum UploadOutcome {
+    /// The whole body was sent. `first` is a response that was already read.
+    Uploaded {
+        streams: StreamPair,
+        first: Option<HttpResponse>,
+    },
+    /// The server sent a final response before the upload ended, so the rest of the
+    /// request body is unread. The streams are halves of the originals: the client
+    /// stream can only be written, the server stream only read.
+    Early {
+        response: HttpResponse,
+        streams: StreamPair,
+        client_rx: SharedRead,
+    },
+}
+
+/// Progress of the upload future in `upload_watching_response`
+enum UploadState {
+    Running,
+    Done(StreamPair),
+    Failed(anyhow::Error),
+}
+
+impl UploadState {
+    fn settle(result: Result<StreamPair>) -> Self {
+        match result {
+            Ok(streams) => Self::Done(streams),
+            Err(e) => Self::Failed(e),
+        }
+    }
+}
+
+/// True once the server has sent something (or closed): cancel safe, consumes nothing
+async fn server_started(server: &mut BufferedStream) -> bool {
+    matches!(server.fill_buf().await, Ok(buf) if !buf.is_empty())
+}
+
+/// Forward the request body while watching for a response from the server.
+///
+/// A server may answer before it has read the whole request (413, 401) and stop reading.
+/// The upload would then stall on backpressure or fail when the server closes. When a
+/// final response arrives first, the upload is dropped and the response is returned.
+async fn upload_watching_response(
+    request: &HttpRequest,
+    streams: StreamPair,
+    params: &IoParams,
+    stats: &StatsContext,
+    idle_timeout: Duration,
+    cancellation_token: &CancellationToken,
+) -> Result<UploadOutcome> {
+    let (mut client, mut server) = streams;
+    client.flush().await?;
+    server.flush().await?;
+    let (client_raw, client_left) = client
+        .into_raw_with_read_leftover()
+        .ok_or_else(|| anyhow!("client stream has unflushed data"))?;
+    let (server_raw, server_left) = server
+        .into_raw_with_read_leftover()
+        .ok_or_else(|| anyhow!("server stream has unflushed data"))?;
+    let (client_rd, client_wr) = split(client_raw);
+    let (server_rd, server_wr) = split(server_raw);
+    let client_rx = SharedRead::new(client_rd);
+
+    let mut client_tx = buffered_half(Box::new(WriteOnly(client_wr)), None);
+    let mut server_rx = buffered_half(Box::new(SharedRead::new(server_rd)), server_left);
+    let upload = forward_http_body(
+        (
+            buffered_half(Box::new(client_rx.clone()), client_left),
+            buffered_half(Box::new(WriteOnly(server_wr)), None),
+        ),
+        request,
+        params,
+        stats,
+        idle_timeout,
+        cancellation_token,
+    );
+    tokio::pin!(upload);
+
+    let mut state = UploadState::Running;
+    let mut watching = true;
+    let first = loop {
+        let answering = match &state {
+            UploadState::Running => {
+                tokio::select! {
+                    result = &mut upload => {
+                        state = UploadState::settle(result);
+                        false
+                    }
+                    started = server_started(&mut server_rx), if watching => {
+                        watching = started;
+                        started
+                    }
+                }
+            }
+            UploadState::Done(_) => break None,
+            // The server may have answered before the connection broke
+            UploadState::Failed(_) => true,
+        };
+        if !answering {
+            continue;
+        }
+
+        // The server started to answer. Read the response head while the upload goes on.
+        let response = {
+            let read = read_response_bounded(&mut server_rx, idle_timeout, cancellation_token);
+            tokio::pin!(read);
+            // After a failed upload the response must already be on its way; do not wait
+            // for it without a bound, even when the idle timeout is disabled
+            let mut recovery_deadline = matches!(state, UploadState::Failed(_))
+                .then(|| tokio::time::Instant::now() + RECOVERY_READ);
+            loop {
+                tokio::select! {
+                    result = &mut read => break result,
+                    result = &mut upload, if matches!(state, UploadState::Running) => {
+                        state = UploadState::settle(result);
+                        if matches!(state, UploadState::Failed(_)) {
+                            recovery_deadline = Some(tokio::time::Instant::now() + RECOVERY_READ);
+                        }
+                    }
+                    _ = async {
+                        match recovery_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => break Err(ResponseReadError::TimedOut),
+                }
+            }
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(err) => match state {
+                UploadState::Failed(e) => return Err(e),
+                _ => {
+                    let (code, reason, detail) = describe_read_error(err);
+                    let _ =
+                        send_error_response_and_close(&mut client_tx, code, reason, &detail).await;
+                    bail!("HTTP/1.1: {}", detail);
+                }
+            },
+        };
+
+        let status = response.status_code;
+        let informational = (100..200).contains(&status) && status != 101;
+        if !informational && matches!(state, UploadState::Running) && status < 400 {
+            // A success or redirect head may come before the server has consumed the body
+            // (for example a streaming response): let the upload finish first
+            state = UploadState::settle((&mut upload).await);
+        }
+        if matches!(state, UploadState::Done(_)) {
+            // The upload ended meanwhile; the normal flow continues with this response
+            break Some(response);
+        }
+        if !informational {
+            return Ok(UploadOutcome::Early {
+                response,
+                streams: (client_tx, server_rx),
+                client_rx,
+            });
+        }
+        if request.version != HttpVersion::Http1_0 {
+            debug!("HTTP/1.1: Forwarding informational response {}", status);
+            send_response(&mut client_tx, &response)
+                .await
+                .map_err(|e| anyhow!("Failed to forward {} response: {}", status, e))?;
+        }
+    };
+
+    let UploadState::Done((upload_src, upload_dst)) = state else {
+        bail!("HTTP/1.1: request upload did not finish");
+    };
+    // The client half can only be taken back when no other clone is left
+    drop(client_rx);
+    let streams = (
+        reunite(upload_src, client_tx)?,
+        reunite(server_rx, upload_dst)?,
+    );
+    Ok(UploadOutcome::Uploaded { streams, first })
+}
+
+/// Read and discard what the client still sends, then close. Closing a connection with
+/// unread data resets it, which can destroy a response the client has not read yet.
+async fn linger_close(mut tx: BufferedStream, mut rx: SharedRead) {
+    let _ = tx.shutdown().await;
+    let mut buf = [0u8; 16 * 1024];
+    let _ = tokio::time::timeout(LINGER_CLOSE, async {
+        while matches!(rx.read(&mut buf).await, Ok(n) if n > 0) {}
+    })
+    .await;
 }
 
 /// HTTP-specific IO loop that handles ONE request/response cycle
@@ -653,9 +997,40 @@ pub fn http_io_loop(
 
         // Forward request body (headers were already sent by callback)
         // Skip body forwarding if client expects 100 Continue (body will be sent after server confirms)
+        let mut first_response = None;
+        let mut early = None;
         (client_stream, server_stream) = if expects_100_continue(&request) {
             debug!("HTTP/1.1: Skipping initial body forwarding - client expects 100 Continue");
             (client_stream, server_stream)
+        } else if upload_may_block(&request) {
+            debug!("HTTP/1.1: Forwarding request body, watching for an early response");
+            match upload_watching_response(
+                request.as_ref(),
+                (client_stream, server_stream),
+                &params,
+                &client_stats,
+                idle_timeout,
+                &cancellation_token,
+            )
+            .await?
+            {
+                UploadOutcome::Uploaded { streams, first } => {
+                    first_response = first;
+                    streams
+                }
+                UploadOutcome::Early {
+                    response,
+                    streams,
+                    client_rx,
+                } => {
+                    debug!(
+                        "HTTP/1.1: Server answered {} before the request body was sent",
+                        response.status_code
+                    );
+                    early = Some((response, client_rx));
+                    streams
+                }
+            }
         } else {
             debug!("HTTP/1.1: Forwarding request body if present");
             forward_http_body(
@@ -670,21 +1045,34 @@ pub fn http_io_loop(
         };
 
         // Read the final server response, forwarding any 1xx responses
-        let (mut response, streams, request_body_unread) = read_final_response(
-            request.as_ref(),
-            (client_stream, server_stream),
-            &params,
-            &client_stats,
-            idle_timeout,
-            &cancellation_token,
-        )
-        .await?;
+        let mut early_client_rx = None;
+        let (mut response, streams, request_body_unread) = match early {
+            Some((response, client_rx)) => {
+                early_client_rx = Some(client_rx);
+                (response, (client_stream, server_stream), true)
+            }
+            None => {
+                read_final_response(
+                    request.as_ref(),
+                    (client_stream, server_stream),
+                    &params,
+                    &client_stats,
+                    idle_timeout,
+                    &cancellation_token,
+                    first_response,
+                )
+                .await?
+            }
+        };
         (client_stream, server_stream) = streams;
 
         let framing = response_body_framing(request.as_ref(), &response)?;
         // Close the client connection when the response body is close-delimited, or when
         // the client may still be sending a request body that was never read.
+        // After an early response the server stream is only a read half and the request
+        // body is unread, so that connection is never reusable.
         let upstream_reusable = server_connection_reusable(&request, &response, framing)
+            && early_client_rx.is_none()
             && !(request_body_unread && request_has_body(request.as_ref()));
         let keep_alive = should_keep_alive(&request, &response)
             && framing != ResponseBodyFraming::UntilClose
@@ -746,6 +1134,8 @@ pub fn http_io_loop(
         debug!("HTTP/1.1: Connection keep-alive: {}", keep_alive);
         if keep_alive {
             ctx.write().await.set_client_stream(client_stream);
+        } else if let Some(client_rx) = early_client_rx {
+            tokio::spawn(linger_close(client_stream, client_rx));
         }
 
         // Set completion state

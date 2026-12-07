@@ -26,6 +26,8 @@ use tokio::{
 enum Behavior {
     /// Keep the connection open for more requests
     KeepAlive,
+    /// Answer `413` as soon as the headers arrive, without reading the request body
+    EarlyReply,
     /// Answer with `Connection: close` and close
     CloseHeader,
     /// Advertise keep-alive, then close the connection while it is idle
@@ -62,12 +64,25 @@ impl Upstream {
                             closed_count.fetch_add(1, Ordering::SeqCst);
                             return;
                         }
+                        let mut content_length = 0usize;
                         loop {
                             let mut header = String::new();
                             match reader.read_line(&mut header).await {
                                 Ok(0) | Err(_) => return,
                                 Ok(_) if header == "\r\n" => break,
-                                Ok(_) => {}
+                                Ok(_) => {
+                                    if let Some(v) =
+                                        header.to_ascii_lowercase().strip_prefix("content-length:")
+                                    {
+                                        content_length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                        if !matches!(behavior, Behavior::EarlyReply) {
+                            let mut body = vec![0u8; content_length];
+                            if reader.read_exact(&mut body).await.is_err() {
+                                return;
                             }
                         }
                         request_count.fetch_add(1, Ordering::SeqCst);
@@ -76,8 +91,12 @@ impl Upstream {
                             Behavior::CloseHeader => "Connection: close\r\n",
                             _ => "",
                         };
+                        let status = match behavior {
+                            Behavior::EarlyReply => "413 Payload Too Large",
+                            _ => "200 OK",
+                        };
                         let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{connection}\r\n{body}",
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{connection}\r\n{body}",
                             body.len(),
                         );
                         if reader
@@ -90,6 +109,11 @@ impl Upstream {
                         }
                         match behavior {
                             Behavior::KeepAlive => {}
+                            Behavior::EarlyReply => {
+                                // The unread body would be parsed as requests; stop here
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                return;
+                            }
                             Behavior::CloseHeader => return,
                             Behavior::CloseWhileIdle => {
                                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -198,6 +222,26 @@ async fn forwarded_get(proxy: SocketAddr, path: &str) -> String {
     response
 }
 
+/// POST a body of `len` bytes on its own client connection and read the whole response.
+/// The body is sent while the response is read, since the server may answer early.
+async fn forwarded_post(proxy: SocketAddr, path: &str, len: usize) -> String {
+    let (mut read, mut write) = TcpStream::connect(proxy).await.unwrap().into_split();
+    let head = format!(
+        "POST http://origin.test{path} HTTP/1.1\r\nHost: origin.test\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+    );
+    tokio::spawn(async move {
+        // Errors are expected when the proxy stops reading after an early response
+        let _ = write.write_all(head.as_bytes()).await;
+        let _ = write.write_all(&vec![b'x'; len]).await;
+    });
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(10), read.read_to_string(&mut response))
+        .await
+        .expect("response timed out")
+        .unwrap();
+    response
+}
+
 #[tokio::test]
 async fn sequential_requests_reuse_one_upstream_connection() {
     let upstream = Upstream::start(Behavior::KeepAlive).await;
@@ -274,4 +318,33 @@ async fn idle_pooled_connections_are_closed_without_new_requests() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("the idle pooled connection was not closed");
+}
+
+#[tokio::test]
+async fn connection_is_reused_after_a_large_upload() {
+    let upstream = Upstream::start(Behavior::KeepAlive).await;
+    let proxy = start_proxy(upstream.addr.port()).await;
+
+    // Larger than the 64 KiB the upload may send before the response is watched
+    let response = forwarded_post(proxy.addr, "/upload", 1024 * 1024).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let response = forwarded_get(proxy.addr, "/after").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    assert_eq!(upstream.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(upstream.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn connection_is_not_reused_after_an_early_response() {
+    let upstream = Upstream::start(Behavior::EarlyReply).await;
+    let proxy = start_proxy(upstream.addr.port()).await;
+
+    let response = forwarded_post(proxy.addr, "/upload", 8 * 1024 * 1024).await;
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+    let response = forwarded_get(proxy.addr, "/after").await;
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+
+    // The first connection has an unread request body; the second request needs a new one
+    assert_eq!(upstream.accepted.load(Ordering::SeqCst), 2);
 }

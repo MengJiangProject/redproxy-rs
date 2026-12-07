@@ -8,7 +8,7 @@ use std::{
 use tokio::{
     fs::{File, OpenOptions},
     io::{AsyncWriteExt, BufWriter},
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::mpsc::{Receiver, Sender, WeakSender, channel},
 };
 use tracing::{error, info};
 
@@ -95,7 +95,7 @@ impl AccessLog {
                 error!("Access log thread failed: {} cause: {:?}", e, e.source());
             }
         });
-        tokio::spawn(signal_watch(tx));
+        tokio::spawn(signal_watch(tx.downgrade()));
         Ok(())
     }
 
@@ -135,14 +135,23 @@ async fn log_thread(
 ) -> Result<()> {
     let mut stream = BufWriter::new(log_open(&path).await?);
     loop {
-        let e = rx.recv().await.ok_or_else(|| anyhow::anyhow!("dequeue"))?;
+        let Some(e) = rx.recv().await else {
+            // All senders are gone: the server is shutting down.
+            stream.flush().await.context("flush")?;
+            stream.shutdown().await.context("shutdown")?;
+            return Ok(());
+        };
         if let Some(e) = e {
             let mut line = format.to_string(e).await.context("deserializer error")?;
             line += "\r\n";
             stream
-                .write(line.as_bytes())
+                .write_all(line.as_bytes())
                 .await
                 .context("log write error")?;
+            // Batch bursts, but do not hold entries back once the queue drains.
+            if rx.is_empty() {
+                stream.flush().await.context("flush")?;
+            }
         } else {
             info!("log rotate");
             stream.flush().await.context("flush")?;
@@ -153,18 +162,74 @@ async fn log_thread(
 }
 
 #[cfg(target_os = "windows")]
-async fn signal_watch(_tx: Sender<Option<Arc<ContextProps>>>) {}
+async fn signal_watch(_tx: WeakSender<Option<Arc<ContextProps>>>) {}
 
 #[cfg(not(target_os = "windows"))]
-async fn signal_watch(tx: Sender<Option<Arc<ContextProps>>>) {
+async fn signal_watch(tx: WeakSender<Option<Arc<ContextProps>>>) {
     let mut stream = signal(SignalKind::user_defined1()).unwrap();
     loop {
         let e = stream.recv().await;
         if e.is_some() {
-            tx.send(None).await.unwrap();
+            // A weak sender, so this task does not keep the log channel open.
+            let Some(tx) = tx.upgrade() else { return };
+            let _ = tx.send(None).await;
         } else {
             error!("signal watch ends");
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    fn start(
+        path: &Path,
+    ) -> (
+        Sender<Option<Arc<ContextProps>>>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let (tx, rx) = channel(100);
+        let path = path.to_owned();
+        let handle = tokio::spawn(log_thread(Box::new(JsonFormater), rx, path));
+        (tx, handle)
+    }
+
+    #[tokio::test]
+    async fn entry_is_flushed_without_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let (tx, _handle) = start(&path);
+        tx.send(Some(Arc::new(ContextProps::default())))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("entry was not flushed to the file");
+    }
+
+    #[tokio::test]
+    async fn entries_are_flushed_when_logger_shuts_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let (tx, handle) = start(&path);
+        for _ in 0..3 {
+            tx.send(Some(Arc::new(ContextProps::default())))
+                .await
+                .unwrap();
+        }
+        drop(tx);
+        handle.await.unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
     }
 }
