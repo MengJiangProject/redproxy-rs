@@ -1035,3 +1035,95 @@ async fn h2c_response_trailers_reach_a_client_that_accepts_them() {
     assert_eq!(trailers.get("x-digest").unwrap(), "xyz");
     assert_eq!(&collected.to_bytes()[..], b"data");
 }
+
+/// Send a forward request with a `Via` header over HTTP/2 and return the status
+async fn h2_status_with_via(proxy: SocketAddr, origin: SocketAddr, via: &str) -> StatusCode {
+    let mut client = h2_client(proxy).await;
+    let req = Request::builder()
+        .uri(format!("http://{origin}/loop"))
+        .header("via", via)
+        .body(body(b""))
+        .unwrap();
+    client.send_request(req).await.unwrap().status()
+}
+
+/// Send a forward request with a `Via` header over HTTP/1.1 and return the response text
+async fn h1_response_with_via(proxy: SocketAddr, origin: SocketAddr, via: &str) -> String {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET http://{origin}/loop HTTP/1.1\r\nHost: {origin}\r\nVia: {via}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut out = String::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    out
+}
+
+/// This proxy's identifier as the origin sees it in `Via` ("redproxy-xxxxxxxx")
+async fn own_proxy_id(proxy: SocketAddr, origin: SocketAddr) -> String {
+    let mut client = h2_client(proxy).await;
+    let req = Request::builder()
+        .uri(format!("http://{origin}/id"))
+        .body(body(b""))
+        .unwrap();
+    let text = text(client.send_request(req).await.unwrap()).await;
+    let start = text.find("via=2 ").expect("no Via at the origin") + "via=2 ".len();
+    text[start..].split_whitespace().next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn loop_detect_rejects_own_via_and_too_many_hops_with_508() {
+    let origin = start_origin().await;
+    let proxy = start_proxy_with("    loopDetect: { enable: true, maxHops: 2 }").await;
+    let id = own_proxy_id(proxy.addr, origin).await;
+
+    // Already passed through this proxy
+    let own = format!("1.1 other, 2 {id}");
+    assert_eq!(
+        h2_status_with_via(proxy.addr, origin, &own).await,
+        StatusCode::LOOP_DETECTED
+    );
+    let out = h1_response_with_via(proxy.addr, origin, &own).await;
+    assert!(out.starts_with("HTTP/1.1 508"), "{out}");
+
+    // More hops than maxHops, none of them this proxy
+    let long = "1.1 a, 1.1 b, 1.1 c";
+    assert_eq!(
+        h2_status_with_via(proxy.addr, origin, long).await,
+        StatusCode::LOOP_DETECTED
+    );
+    let out = h1_response_with_via(proxy.addr, origin, long).await;
+    assert!(out.starts_with("HTTP/1.1 508"), "{out}");
+
+    // Within the limit, and a foreign proxy: passes
+    let ok = "1.1 a, 1.1 b";
+    assert_eq!(
+        h2_status_with_via(proxy.addr, origin, ok).await,
+        StatusCode::OK
+    );
+    let out = h1_response_with_via(proxy.addr, origin, ok).await;
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+}
+
+#[tokio::test]
+async fn loop_detect_disabled_lets_looping_requests_through() {
+    let origin = start_origin().await;
+    let proxy = start_proxy_with("    loopDetect: { enable: false, maxHops: 1 }").await;
+    let id = own_proxy_id(proxy.addr, origin).await;
+    let looping = format!("1.1 a, 1.1 b, 2 {id}");
+
+    assert_eq!(
+        h2_status_with_via(proxy.addr, origin, &looping).await,
+        StatusCode::OK
+    );
+    let out = h1_response_with_via(proxy.addr, origin, &looping).await;
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+}

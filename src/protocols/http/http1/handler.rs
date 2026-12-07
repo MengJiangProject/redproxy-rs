@@ -4,7 +4,9 @@ use tracing::{debug, warn};
 
 use crate::common::http_proxy::decode_basic_auth;
 use crate::context::{ContextManager, ContextRef, ContextRefOps, IOBufStream};
+use crate::protocols::http::common::LoopDetectConfig;
 use crate::protocols::http::common::{extract_target_from_request, set_connection_headers};
+use crate::protocols::http::forward::check_via_loop;
 use crate::protocols::http::{HttpMessage, HttpMethod, HttpRequest, HttpResponse, HttpVersion};
 
 use super::callback::{Http1Callback, HttpProxyMode};
@@ -126,6 +128,7 @@ async fn read_headers(stream: &mut crate::io::IOBufStream) -> Result<Vec<(String
 }
 
 /// Handle HTTP/1.1 listener connection with keep-alive support
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_listener_connection(
     stream: Box<dyn crate::context::IOStream>,
     contexts: std::sync::Arc<ContextManager>,
@@ -133,6 +136,7 @@ pub async fn handle_listener_connection(
     listener_name: String,
     source: std::net::SocketAddr,
     auth: Option<crate::common::auth::AuthData>,
+    loop_detect: LoopDetectConfig,
     request_timeout: std::time::Duration,
 ) -> Result<()> {
     handle_listener_buffered(
@@ -142,6 +146,7 @@ pub async fn handle_listener_connection(
         listener_name,
         source,
         auth,
+        loop_detect,
         request_timeout,
     )
     .await
@@ -149,6 +154,7 @@ pub async fn handle_listener_connection(
 
 /// Same as [`handle_listener_connection`] for a stream that is already buffered,
 /// for example one whose first bytes were read to detect the protocol.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_listener_buffered(
     stream: IOBufStream,
     contexts: std::sync::Arc<ContextManager>,
@@ -156,6 +162,7 @@ pub async fn handle_listener_buffered(
     listener_name: String,
     source: std::net::SocketAddr,
     auth: Option<crate::common::auth::AuthData>,
+    loop_detect: LoopDetectConfig,
     request_timeout: std::time::Duration,
 ) -> Result<()> {
     let mut current_stream = stream;
@@ -215,6 +222,13 @@ pub async fn handle_listener_buffered(
                 send_proxy_auth_required(&mut current_stream).await;
                 break;
             }
+        }
+
+        // A request that already passed through this proxy, or through too many, is a loop
+        if let Err(e) = check_via_loop(&request, &loop_detect) {
+            warn!("HTTP/1.1: Rejecting request from {}: {}", source, e);
+            send_error_response_and_close(&mut current_stream, 508, "Loop Detected").await;
+            break;
         }
 
         // Reject ambiguous body framing (RFC 9112 section 6.1). Forwarding both headers lets
@@ -1147,6 +1161,7 @@ mod tests {
             "t".to_string(),
             "127.0.0.1:1".parse().unwrap(),
             auth,
+            LoopDetectConfig::default(),
             std::time::Duration::ZERO,
         ));
         client.write_all(raw).await.unwrap();
@@ -1270,6 +1285,7 @@ mod tests {
             "t".to_string(),
             "127.0.0.1:1".parse().unwrap(),
             None,
+            LoopDetectConfig::default(),
             std::time::Duration::from_millis(200),
         ));
         // An incomplete request line, then nothing
