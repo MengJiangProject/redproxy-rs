@@ -193,7 +193,7 @@ async function loadConfig({ preserveDraftIfDirty = false } = {}) {
   store.serverYaml = res.yaml || "";
   store.writable = Boolean(res.writable);
   store.configPath = res.configPath || null;
-  if (!preserveDraftIfDirty || !wasDirty || !store.draftConfig) {
+  if (!preserveDraftIfDirty || (!wasDirty && !store.yamlDirty) || !store.draftConfig) {
     store.draftConfig = deepClone(res.config);
     store.yamlText = store.serverYaml;
     store.yamlDirty = false;
@@ -230,7 +230,7 @@ async function loadPageData({ quiet = false } = {}) {
       } else if (isDirty() && !store.yamlDirty) {
         try {
           const res = await api.validateConfig({ config: store.draftConfig });
-          if (res?.yaml) store.yamlText = res.yaml;
+          if (!store.yamlDirty && res?.yaml) store.yamlText = res.yaml;
         } catch {}
       }
     } else {
@@ -292,7 +292,9 @@ const actions = {
         toast(res.error || t("config.validFailed"), "err", t("config.validFailed"));
         return false;
       }
-      store.yamlText = res.yaml || store.yamlText;
+      if (!store.yamlDirty && res.yaml) {
+        store.yamlText = res.yaml;
+      }
       let msg = t("config.validOk");
       if (res.restartRequired?.length) {
         msg += ` (${t("config.restartNotice")} ${res.restartRequired.join(", ")})`;
