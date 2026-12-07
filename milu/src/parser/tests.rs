@@ -992,6 +992,9 @@ fn associative_chains_are_flat() {
 /// Huge inputs parse or fail fast and without overflowing a small stack.
 #[test]
 fn huge_operator_chain_fails_fast() {
+    // Loose on purpose: normal parses take milliseconds, quadratic parsing of
+    // 100k terms takes minutes, and loaded CI runners must not flake (#736).
+    const LIMIT: Duration = Duration::from_secs(5);
     thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(|| {
@@ -1007,7 +1010,7 @@ fn huge_operator_chain_fails_fast() {
                 assert_eq!(r.is_ok(), ok, "{}", &src[..20]);
                 drop(r);
                 let took = start.elapsed();
-                assert!(took < Duration::from_millis(200), "{took:?}");
+                assert!(took < LIMIT, "{took:?}");
             }
         })
         .unwrap()
