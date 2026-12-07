@@ -89,6 +89,7 @@ const store = {
   liveRules: [],
   metricsRaw: "",
   serverConfig: null,
+  serverYaml: "",
   draftConfig: null,
   yamlText: "",
   writable: true,
@@ -188,11 +189,12 @@ async function loadConfig({ preserveDraftIfDirty = false } = {}) {
   const res = await api.getConfig();
   const wasDirty = isDirty();
   store.serverConfig = deepClone(res.config);
+  store.serverYaml = res.yaml || "";
   store.writable = Boolean(res.writable);
   store.configPath = res.configPath || null;
   if (!preserveDraftIfDirty || !wasDirty || !store.draftConfig) {
     store.draftConfig = deepClone(res.config);
-    store.yamlText = res.yaml || "";
+    store.yamlText = store.serverYaml;
   }
 }
 
@@ -308,8 +310,9 @@ const actions = {
         reload: true,
       });
       store.serverConfig = deepClone(res.config);
+      store.serverYaml = res.yaml || "";
       store.draftConfig = deepClone(res.config);
-      store.yamlText = res.yaml || "";
+      store.yamlText = store.serverYaml;
       await loadStatus();
       if (store.page === "rules") store.liveRules = await api.getRules();
 
@@ -340,8 +343,9 @@ const actions = {
         reload: true,
       });
       store.serverConfig = deepClone(res.config);
+      store.serverYaml = res.yaml || "";
       store.draftConfig = deepClone(res.config);
-      store.yamlText = res.yaml || "";
+      store.yamlText = store.serverYaml;
       await loadStatus();
       toast(t("config.appliedOk"), "ok");
       if (res.summary?.restartRequired?.length) {
@@ -373,7 +377,10 @@ const actions = {
       // Keep cached YAML synchronized with the updated rules without discarding unrelated draft edits.
       try {
         const res = await api.getConfig();
-        if (res?.yaml) store.yamlText = res.yaml;
+        if (res?.yaml) {
+          store.serverYaml = res.yaml;
+          store.yamlText = res.yaml;
+        }
       } catch {}
       await loadStatus();
       toast(t("config.appliedOk"), "ok");
@@ -387,6 +394,7 @@ const actions = {
   discardDraft() {
     if (!store.serverConfig) return;
     store.draftConfig = deepClone(store.serverConfig);
+    store.yamlText = store.serverYaml;
     renderChrome();
     renderCurrentView();
   },
@@ -395,8 +403,9 @@ const actions = {
     try {
       const res = await api.reloadConfig();
       store.serverConfig = deepClone(res.config);
+      store.serverYaml = res.yaml || "";
       store.draftConfig = deepClone(res.config);
-      store.yamlText = res.yaml || "";
+      store.yamlText = store.serverYaml;
       await loadStatus();
       toast(t("config.reloadedDisk"), "ok");
       renderChrome();

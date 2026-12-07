@@ -173,7 +173,7 @@ impl ProxyServer {
     }
 
     pub async fn validate_config(&self, cfg: &Config) -> Result<ValidationReport> {
-        let validated = self.build_validated_components(cfg, true).await?;
+        let validated = self.build_validated_components(cfg, true, false).await?;
         Ok(ValidationReport {
             restart_required: validated.restart_required,
             warnings: validated.warnings,
@@ -189,7 +189,11 @@ impl ProxyServer {
             .to_str()
             .ok_or_else(|| anyhow!("Invalid config file path"))?;
         let cfg = Config::load(path_str).await?;
-        let summary = self.apply_config(cfg.clone(), false, true).await?;
+        // Force-refresh listeners and file-backed credentials (TLS certs, CAs, SSH keys)
+        // on explicit reload from disk even when config YAML paths are unchanged.
+        let summary = self
+            .apply_config_inner(cfg.clone(), false, true, true)
+            .await?;
         Ok((cfg, summary))
     }
 
@@ -199,9 +203,21 @@ impl ProxyServer {
         save: bool,
         reload: bool,
     ) -> Result<ReloadSummary> {
+        self.apply_config_inner(new_cfg, save, reload, false).await
+    }
+
+    async fn apply_config_inner(
+        &self,
+        new_cfg: Config,
+        save: bool,
+        reload: bool,
+        force_refresh: bool,
+    ) -> Result<ReloadSummary> {
         let _guard = self.reload_lock.lock().await;
         // Dry-run validation when not reloading so fixed-port sockets aren't rebound unnecessarily
-        let validated = self.build_validated_components(&new_cfg, !reload).await?;
+        let validated = self
+            .build_validated_components(&new_cfg, !reload, force_refresh)
+            .await?;
 
         let old_cfg = self.current_config.read().await.clone();
         let mut summary = ReloadSummary {
@@ -242,7 +258,7 @@ impl ProxyServer {
                     validated.listeners,
                     validated.listener_raw,
                     new_cfg.timeouts.clone(),
-                    timeouts_affect_listeners,
+                    timeouts_affect_listeners || force_refresh,
                 )
                 .await?;
             summary.listeners_added = added;
@@ -302,6 +318,7 @@ impl ProxyServer {
         &self,
         cfg: &Config,
         dry_run: bool,
+        force_refresh: bool,
     ) -> Result<ValidatedComponents> {
         let mut listeners = listeners::from_config(&cfg.listeners)?;
         let mut listener_raw = HashMap::with_capacity(cfg.listeners.len());
@@ -330,7 +347,9 @@ impl ProxyServer {
             }
         } else {
             // Reuse unchanged non-LoadBalance connectors so fixed-port QUIC endpoints
-            // do not collide with themselves and connection pools stay warm.
+            // do not collide with themselves and connection pools stay warm. On explicit
+            // disk reload (`force_refresh`), re-initialize connectors that don't bind a
+            // fixed nonzero local port so rotated client TLS certs/CAs are reloaded too.
             let old_raw: HashMap<String, serde_yaml_ng::Value> = self
                 .current_config
                 .read()
@@ -358,10 +377,16 @@ impl ProxyServer {
                 let is_lb = (c.as_ref() as &dyn std::any::Any)
                     .downcast_ref::<crate::connectors::loadbalance::LoadBalanceConnector>()
                     .is_some();
-                if !is_lb
+                let has_fixed_bind_port = new_raw
+                    .get(name)
+                    .and_then(|v| v.get("bind"))
+                    .and_then(|b| b.as_str())
+                    .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                    .is_some_and(|addr| addr.port() != 0);
+                let can_reuse = !is_lb
                     && old_raw.get(name) == new_raw.get(name)
-                    && let Some(existing) = live_connectors.get(name)
-                {
+                    && (!force_refresh || has_fixed_bind_port);
+                if can_reuse && let Some(existing) = live_connectors.get(name) {
                     *c = existing.clone();
                     continue;
                 }

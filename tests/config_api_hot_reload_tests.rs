@@ -570,8 +570,34 @@ metrics:
         .await?;
     assert!(second_conn.close_reason().is_none());
 
+    // Explicit POST /api/config/reload must refresh file-backed TLS certs even when config YAML is unchanged
+    let cert2 = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+    tokio::fs::write(&cert_path, cert2.cert.pem()).await?;
+    tokio::fs::write(&key_path, cert2.signing_key.serialize_pem()).await?;
+
+    let mut rel_stream = tokio::net::TcpStream::connect(("127.0.0.1", metrics_port)).await?;
+    let rel_req = format!(
+        "POST /api/config/reload HTTP/1.1\r\nHost: 127.0.0.1:{metrics_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    rel_stream.write_all(rel_req.as_bytes()).await?;
+    let mut rel_resp = String::new();
+    rel_stream.read_to_string(&mut rel_resp).await?;
+    assert!(
+        rel_resp.starts_with("HTTP/1.1 200 OK"),
+        "disk reload must succeed: {rel_resp}"
+    );
+    assert!(
+        rel_resp.contains("\"listenersUpdated\":[\"quic-main\"]"),
+        "explicit disk reload must refresh listener credentials: {rel_resp}"
+    );
+    let third_conn = client_ep
+        .connect(([127, 0, 0, 1], quic_port).into(), "localhost")?
+        .await?;
+    assert!(third_conn.close_reason().is_none());
+
     active_conn.close(0u32.into(), b"done");
     second_conn.close(0u32.into(), b"done");
+    third_conn.close(0u32.into(), b"done");
     server_task.abort();
     Ok(())
 }
