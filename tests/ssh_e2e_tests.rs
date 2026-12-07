@@ -23,6 +23,7 @@ mod ssh_e2e_tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::process::Command;
     use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
     // Shared test infrastructure
     pub struct SshTestInfra {
@@ -278,7 +279,10 @@ mod ssh_e2e_tests {
                 let running = running.clone();
                 tokio::spawn(async move {
                     running.store(true, Ordering::Relaxed);
-                    if let Err(e) = ssh_listener.listen(contexts, timeouts, tx).await {
+                    if let Err(e) = ssh_listener
+                        .listen(contexts, timeouts, tx, CancellationToken::new())
+                        .await
+                    {
                         eprintln!("Mock SSH server error: {}", e);
                     }
                     running.store(false, Ordering::Relaxed);
@@ -386,7 +390,10 @@ mod ssh_e2e_tests {
             let ssh_listener = ssh_listener.clone();
             let contexts = contexts.clone();
             tokio::spawn(async move {
-                if let Err(e) = ssh_listener.listen(contexts, timeouts, tx).await {
+                if let Err(e) = ssh_listener
+                    .listen(contexts, timeouts, tx, CancellationToken::new())
+                    .await
+                {
                     eprintln!("SSH listener error: {}", e);
                 }
             })
@@ -558,7 +565,10 @@ mod ssh_e2e_tests {
             let ssh_listener = ssh_listener.clone();
             let contexts = contexts.clone();
             tokio::spawn(async move {
-                if let Err(e) = ssh_listener.listen(contexts, timeouts, tx).await {
+                if let Err(e) = ssh_listener
+                    .listen(contexts, timeouts, tx, CancellationToken::new())
+                    .await
+                {
                     eprintln!("SSH listener error: {}", e);
                 }
             })
@@ -765,7 +775,10 @@ mod ssh_e2e_tests {
             let ssh_listener = ssh_listener.clone();
             let contexts = contexts.clone();
             tokio::spawn(async move {
-                if let Err(e) = ssh_listener.listen(contexts, timeouts, tx).await {
+                if let Err(e) = ssh_listener
+                    .listen(contexts, timeouts, tx, CancellationToken::new())
+                    .await
+                {
                     eprintln!("SSH listener error: {}", e);
                 }
             })
@@ -909,7 +922,10 @@ mod ssh_e2e_tests {
             let ssh_listener = ssh_listener.clone();
             let contexts = contexts.clone();
             tokio::spawn(async move {
-                if let Err(e) = ssh_listener.listen(contexts, timeouts, tx).await {
+                if let Err(e) = ssh_listener
+                    .listen(contexts, timeouts, tx, CancellationToken::new())
+                    .await
+                {
                     eprintln!("SSH listener error: {}", e);
                 }
             })

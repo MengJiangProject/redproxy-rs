@@ -8,6 +8,7 @@ use anyhow::{Context as AnyhowContext, Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::Sender;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -226,6 +227,7 @@ impl super::Listener for SshListener {
         contexts: Arc<ContextManager>,
         _timeouts: Timeouts,
         queue: Sender<ContextRef>,
+        shutdown: CancellationToken,
     ) -> Result<()> {
         info!("Starting SSH listener on {}", self.config.bind);
 
@@ -259,10 +261,14 @@ impl super::Listener for SshListener {
         info!("SSH listener started on {}", self.config.bind);
 
         // Run the SSH server
-        ssh_server
-            .run_on_address(ssh_config, self.config.bind)
-            .await
-            .with_context(|| "SSH server failed")?;
+        tokio::select! {
+            result = ssh_server.run_on_address(ssh_config, self.config.bind) => {
+                result.with_context(|| "SSH server failed")?;
+            }
+            _ = shutdown.cancelled() => {
+                info!("{}: stopped accepting connections", self.config.name);
+            }
+        }
 
         Ok(())
     }

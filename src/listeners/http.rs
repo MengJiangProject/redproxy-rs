@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::common::auth::AuthData;
@@ -80,12 +81,13 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpListener<S> {
         contexts: Arc<ContextManager>,
         _timeouts: Timeouts,
         queue: Sender<ContextRef>,
+        shutdown: CancellationToken,
     ) -> Result<()> {
         info!("{} listening on {}", self.name, self.bind);
         let listener = self.socket_ops.tcp_listen(self.bind).await?;
 
         let this = self.clone();
-        tokio::spawn(this.accept(listener, contexts, queue));
+        tokio::spawn(this.accept(listener, contexts, queue, shutdown));
         Ok(())
     }
 }
@@ -96,9 +98,17 @@ impl<S: SocketOps + Send + Sync + 'static> HttpListener<S> {
         listener: Box<dyn TcpListener>,
         contexts: Arc<ContextManager>,
         queue: Sender<ContextRef>,
+        shutdown: CancellationToken,
     ) {
         loop {
-            match listener.accept().await.with_context(|| "accept") {
+            let accepted = tokio::select! {
+                _ = shutdown.cancelled() => {
+                    info!("{}: stopped accepting connections", self.name);
+                    return;
+                }
+                accepted = listener.accept() => accepted,
+            };
+            match accepted.with_context(|| "accept") {
                 Ok((stream, source)) => {
                     // we spawn a new thread here to avoid handshake to block accept thread
                     let this = self.clone();

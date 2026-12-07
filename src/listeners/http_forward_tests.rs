@@ -10,6 +10,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, oneshot};
+    use tokio_util::sync::CancellationToken;
 
     use crate::common::http::{HttpRequestV1, HttpResponseV1};
     use crate::context::{
@@ -205,6 +206,7 @@ bind: "{}"
                     cm_clone_for_listener,
                     crate::config::Timeouts::default(),
                     ctx_sender,
+                    CancellationToken::new(),
                 )
                 .await
             {

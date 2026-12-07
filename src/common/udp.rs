@@ -20,7 +20,6 @@ pub fn udp_socket(
         use nix::sys::socket::sockopt::ReuseAddr;
         use nix::sys::socket::{SockFlag, SockProtocol, SockType};
         use nix::sys::socket::{SockaddrLike, SockaddrStorage, bind, connect, setsockopt, socket};
-        use std::os::unix::prelude::FromRawFd;
 
         tracing::trace!("udp_socket local: {:?} remote: {:?}", local, remote);
         let local: SockaddrStorage = local.into();
@@ -51,7 +50,7 @@ pub fn udp_socket(
             connect(fd.as_raw_fd(), &remote)?;
         }
 
-        unsafe { std::net::UdpSocket::from_raw_fd(fd.as_raw_fd()) }
+        std::net::UdpSocket::from(fd)
     };
 
     #[cfg(windows)]

@@ -5,6 +5,7 @@ use tokio::signal;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{broadcast, mpsc::channel};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 #[cfg(feature = "metrics")]
@@ -192,17 +193,21 @@ impl ProxyServer {
         // Store shutdown_tx in self for later use
         self.shutdown_tx = Some(shutdown_tx.clone());
 
+        // Cancelled in phase 1 of shutdown; every listener's accept tasks watch it
+        let accept_token = CancellationToken::new();
+
         // Start listeners and collect their task handles
         for l in self.listeners.values().cloned() {
             let listener_name = l.name().to_string();
             let mut listener_shutdown_rx = shutdown_rx.resubscribe();
+            let listener_token = accept_token.clone();
             let handle = tokio::spawn({
                 let contexts = self.contexts.clone();
                 let timeouts = self.timeouts.clone();
                 let tx = tx.clone();
                 async move {
                     tokio::select! {
-                        result = l.listen(contexts, timeouts, tx) => {
+                        result = l.listen(contexts, timeouts, tx, listener_token) => {
                             if let Err(e) = result {
                                 warn!("Listener {} exited with error: {}", listener_name, e);
                             }
@@ -284,6 +289,7 @@ impl ProxyServer {
         // Phase 1: Signal all listeners to stop accepting new connections
         info!("Phase 1: Signaling listeners to stop accepting new connections...");
         let _ = shutdown_tx.send(());
+        accept_token.cancel();
 
         // Wait a moment for listeners to stop accepting
         tokio::time::sleep(Duration::from_millis(100)).await;

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::common::auth::AuthData;
@@ -55,6 +56,7 @@ impl Listener for QuicListener {
         contexts: Arc<ContextManager>,
         timeouts: Timeouts,
         queue: Sender<ContextRef>,
+        shutdown: CancellationToken,
     ) -> Result<()> {
         info!("{} listening on {}", self.name, self.bind);
         let mut cfg = create_quic_server(&self.tls)?;
@@ -65,7 +67,10 @@ impl Listener for QuicListener {
         let endpoint = Endpoint::server(cfg, self.bind).with_context(|| "quic_listen")?;
         let listener = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = listener.accept(endpoint, contexts, timeouts, queue).await {
+            if let Err(e) = listener
+                .accept(endpoint, contexts, timeouts, queue, shutdown)
+                .await
+            {
                 tracing::error!("QUIC listener accept error: {} cause: {:?}", e, e.source());
             }
         });
@@ -79,27 +84,42 @@ impl QuicListener {
         contexts: Arc<ContextManager>,
         _timeouts: Timeouts,
         queue: Sender<ContextRef>,
+        shutdown: CancellationToken,
     ) -> Result<()> {
-        while let Some(conn) = endpoint.accept().await {
+        loop {
+            let conn = tokio::select! {
+                _ = shutdown.cancelled() => {
+                    // Refuse new connections but keep the established ones running
+                    endpoint.set_server_config(None);
+                    info!("{}: stopped accepting connections", self.name);
+                    break;
+                }
+                conn = endpoint.accept() => match conn {
+                    Some(conn) => conn,
+                    None => break,
+                },
+            };
             let source = conn.remote_address();
             let source = crate::common::try_map_v4_addr(source);
             debug!("{}: QUIC connected from {:?}", self.name, source);
-            match conn.await.with_context(|| "connection") {
-                Ok(conn) => {
-                    let this = self.clone();
-                    let contexts = contexts.clone();
-                    let queue = queue.clone();
-                    tokio::spawn(this.client_thread(conn, source, contexts, queue));
+            // Handshake in its own task, so a slow client cannot keep this loop from
+            // seeing the shutdown token
+            let this = self.clone();
+            let contexts = contexts.clone();
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                match conn.await.with_context(|| "connection") {
+                    Ok(conn) => this.client_thread(conn, source, contexts, queue).await,
+                    Err(e) => {
+                        warn!(
+                            "{}, Accept error: {}: cause: {:?}",
+                            this.name,
+                            e,
+                            e.source()
+                        );
+                    }
                 }
-                Err(e) => {
-                    warn!(
-                        "{}, Accept error: {}: cause: {:?}",
-                        self.name,
-                        e,
-                        e.source()
-                    );
-                }
-            }
+            });
         }
         Ok(())
     }

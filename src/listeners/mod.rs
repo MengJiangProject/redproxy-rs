@@ -4,6 +4,7 @@ use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_yaml_ng::Value;
 use tokio::sync::mpsc::Sender;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::Timeouts,
@@ -33,11 +34,15 @@ pub trait Listener: Send + Sync {
     async fn verify(&self) -> Result<()> {
         Ok(())
     }
+    /// Bind and start accepting. Every task that accepts connections must stop when
+    /// `shutdown` is cancelled, so the port is released and no new connection is taken.
+    /// Connections already accepted are drained by the server, not by the listener.
     async fn listen(
         self: Arc<Self>,
         contexts: Arc<ContextManager>,
         timeouts: Timeouts,
         queue: Sender<ContextRef>,
+        shutdown: CancellationToken,
     ) -> Result<()>;
     async fn shutdown(&self) -> Result<()> {
         Ok(())

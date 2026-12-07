@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::mpsc::Sender;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -110,11 +111,12 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for SocksListener<S> {
         contexts: Arc<ContextManager>,
         timeouts: Timeouts,
         queue: Sender<ContextRef>,
+        shutdown: CancellationToken,
     ) -> Result<()> {
         info!("{} listening on {}", self.name, self.bind);
         let listener = self.socket_ops.tcp_listen(self.bind).await?;
         let this = self.clone();
-        tokio::spawn(this.accept(listener, contexts, timeouts, queue));
+        tokio::spawn(this.accept(listener, contexts, timeouts, queue, shutdown));
         Ok(())
     }
 
@@ -130,9 +132,17 @@ impl<S: SocketOps + Send + Sync + 'static> SocksListener<S> {
         contexts: Arc<ContextManager>,
         timeouts: Timeouts,
         queue: Sender<ContextRef>,
+        shutdown: CancellationToken,
     ) {
         loop {
-            match listener.accept().await.with_context(|| "accept") {
+            let accepted = tokio::select! {
+                _ = shutdown.cancelled() => {
+                    info!("{}: stopped accepting connections", self.name);
+                    return;
+                }
+                accepted = listener.accept() => accepted,
+            };
+            match accepted.with_context(|| "accept") {
                 Ok((socket, source)) => {
                     let source = crate::common::try_map_v4_addr(source);
                     let this = self.clone();
