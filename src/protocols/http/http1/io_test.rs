@@ -1898,4 +1898,88 @@ mod response_handling {
         // Everything was sent, so the client connection can be reused
         assert!(ctx.write().await.take_client_stream().is_some());
     }
+
+    #[test(tokio::test)]
+    async fn success_head_before_the_upload_is_consumed_does_not_cancel_it() {
+        let length = BIG_BODY.to_string();
+        let Harness {
+            ctx,
+            client,
+            mut origin,
+        } = harness(upload(&[("Content-Length", &length)]), 30).await;
+        let (mut client_rd, client_wr) = tokio::io::split(client);
+        let sender = send_body(client_wr, BIG_BODY, false);
+        let io = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { http_io_loop(ctx, &IoParams::default()).await }
+        });
+        // A streaming origin sends the head first and the body after the whole upload
+        origin
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+            .await
+            .unwrap();
+        let mut received = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        while received < BIG_BODY {
+            let n = origin.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the upload was cut off after {received} bytes");
+            received += n;
+        }
+        origin.write_all(b"ok").await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut chunk = [0u8; 4096];
+            while !out.ends_with(b"ok") {
+                let n = client_rd.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                out.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("no response");
+        tokio::time::timeout(Duration::from_secs(5), io)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        sender.await.unwrap();
+        assert!(ctx.write().await.take_client_stream().is_some());
+    }
+
+    #[test(tokio::test(start_paused = true))]
+    async fn client_that_vanishes_mid_upload_ends_the_exchange_without_idle_timeout() {
+        let length = BIG_BODY.to_string();
+        let Harness {
+            ctx,
+            client,
+            origin,
+        } = harness(upload(&[("Content-Length", &length)]), 0).await;
+        let io = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { http_io_loop(ctx, &IoParams::default()).await }
+        });
+        // The origin keeps waiting for the rest of the body; the client goes away
+        let (_rd, mut wr) = tokio::io::split(client);
+        wr.write_all(&[b'x'; 1024]).await.unwrap();
+        drop(wr);
+        drop(_rd);
+        let result = tokio::time::timeout(Duration::from_secs(60), io)
+            .await
+            .expect("the exchange never ended")
+            .unwrap();
+        assert!(result.is_err());
+        drop(origin);
+    }
+
+    #[test(tokio::test)]
+    async fn reunited_stream_is_not_wrapped_again() {
+        let (a, _b) = duplex(1024);
+        let boxed: Box<dyn crate::io::IOStream> = Box::new(a);
+        let (rd, wr) = tokio::io::split(boxed);
+        let rx = buffered_half(Box::new(SharedRead::new(rd)), None);
+        let tx = buffered_half(Box::new(WriteOnly(wr)), None);
+        let whole = reunite(rx, tx).unwrap();
+        let (raw, _) = whole.into_raw_with_read_leftover().unwrap();
+        assert!((*raw).as_any().is::<DuplexStream>());
+    }
 }

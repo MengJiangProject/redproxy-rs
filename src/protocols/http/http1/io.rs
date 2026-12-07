@@ -608,6 +608,10 @@ async fn read_final_response(
 /// absorb them, so the server cannot block the upload.
 const WATCH_RESPONSE_MIN_BODY: usize = 64 * 1024;
 
+/// How long to wait for the response after the upload failed (for example because the
+/// server closed the connection after answering)
+const RECOVERY_READ: Duration = Duration::from_secs(5);
+
 /// How long the client connection is read (and discarded) after an early response, so
 /// that closing it with unread data does not reset the connection before the client has
 /// read the response
@@ -631,6 +635,10 @@ fn upload_may_block(request: &HttpRequest) -> bool {
 struct SharedRead(Arc<Mutex<ReadHalf<Box<dyn IOStream>>>>);
 
 impl SharedRead {
+    fn new(half: ReadHalf<Box<dyn IOStream>>) -> Self {
+        Self(Arc::new(Mutex::new(half)))
+    }
+
     /// Take the half back; fails while other clones exist
     fn into_inner(self) -> Option<ReadHalf<Box<dyn IOStream>>> {
         Arc::try_unwrap(self.0)
@@ -721,7 +729,7 @@ fn reunite(read: BufferedStream, write: BufferedStream) -> Result<BufferedStream
         .into_any()
         .downcast::<WriteOnly>()
         .map_err(|_| anyhow!("unexpected write half"))?;
-    Ok(buffered_half(Box::new(read.unsplit(write.0)), leftover))
+    Ok(buffered_half(read.unsplit(write.0), leftover))
 }
 
 /// What happened while the request body was being sent
@@ -786,13 +794,10 @@ async fn upload_watching_response(
         .ok_or_else(|| anyhow!("server stream has unflushed data"))?;
     let (client_rd, client_wr) = split(client_raw);
     let (server_rd, server_wr) = split(server_raw);
-    let client_rx = SharedRead(Arc::new(Mutex::new(client_rd)));
+    let client_rx = SharedRead::new(client_rd);
 
     let mut client_tx = buffered_half(Box::new(WriteOnly(client_wr)), None);
-    let mut server_rx = buffered_half(
-        Box::new(SharedRead(Arc::new(Mutex::new(server_rd)))),
-        server_left,
-    );
+    let mut server_rx = buffered_half(Box::new(SharedRead::new(server_rd)), server_left);
     let upload = forward_http_body(
         (
             buffered_half(Box::new(client_rx.clone()), client_left),
@@ -834,12 +839,25 @@ async fn upload_watching_response(
         let response = {
             let read = read_response_bounded(&mut server_rx, idle_timeout, cancellation_token);
             tokio::pin!(read);
+            // After a failed upload the response must already be on its way; do not wait
+            // for it without a bound, even when the idle timeout is disabled
+            let mut recovery_deadline = matches!(state, UploadState::Failed(_))
+                .then(|| tokio::time::Instant::now() + RECOVERY_READ);
             loop {
                 tokio::select! {
                     result = &mut read => break result,
                     result = &mut upload, if matches!(state, UploadState::Running) => {
                         state = UploadState::settle(result);
+                        if matches!(state, UploadState::Failed(_)) {
+                            recovery_deadline = Some(tokio::time::Instant::now() + RECOVERY_READ);
+                        }
                     }
+                    _ = async {
+                        match recovery_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => break Err(ResponseReadError::TimedOut),
                 }
             }
         };
@@ -856,12 +874,18 @@ async fn upload_watching_response(
             },
         };
 
+        let status = response.status_code;
+        let informational = (100..200).contains(&status) && status != 101;
+        if !informational && matches!(state, UploadState::Running) && status < 400 {
+            // A success or redirect head may come before the server has consumed the body
+            // (for example a streaming response): let the upload finish first
+            state = UploadState::settle((&mut upload).await);
+        }
         if matches!(state, UploadState::Done(_)) {
             // The upload ended meanwhile; the normal flow continues with this response
             break Some(response);
         }
-        let status = response.status_code;
-        if status == 101 || !(100..200).contains(&status) {
+        if !informational {
             return Ok(UploadOutcome::Early {
                 response,
                 streams: (client_tx, server_rx),
