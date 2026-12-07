@@ -1,6 +1,7 @@
 //! Every listener must stop accepting and release its port when the shutdown token is cancelled.
 //! The server cancels that token in phase 1 of its graceful shutdown (see `ProxyServer::start`).
 
+#[cfg(feature = "quic")]
 use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -13,7 +14,9 @@ use redproxy_rs::common::frames::frames_from_stream;
 use redproxy_rs::config::Timeouts;
 use redproxy_rs::context::{ContextManager, ContextRef};
 use redproxy_rs::listeners::{self, Listener};
+#[cfg(feature = "quic")]
 use rustls::pki_types::CertificateDer;
+#[cfg(feature = "quic")]
 use tempfile::NamedTempFile;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -39,6 +42,7 @@ fn free_port() -> u16 {
     }
 }
 
+#[cfg(feature = "quic")]
 fn temp_file(content: &str) -> NamedTempFile {
     let mut file = NamedTempFile::new().unwrap();
     file.write_all(content.as_bytes()).unwrap();
@@ -110,11 +114,13 @@ async fn check_udp_released(yaml: &str, port: u16) {
     .await;
 }
 
+#[cfg(feature = "quic")]
 fn tls_files() -> (NamedTempFile, NamedTempFile) {
     let (cert, key, _) = tls_material();
     (cert, key)
 }
 
+#[cfg(feature = "quic")]
 fn tls_material() -> (NamedTempFile, NamedTempFile, CertificateDer<'static>) {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     (
