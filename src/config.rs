@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 use crate::access_log::AccessLog;
 use serde_yaml_ng::Sequence;
@@ -7,14 +8,19 @@ use serde_yaml_ng::Sequence;
 #[cfg(feature = "metrics")]
 use crate::metrics::MetricsServer;
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    #[serde(default)]
     pub listeners: Sequence,
+    #[serde(default)]
     pub connectors: Sequence,
+    #[serde(default)]
     pub rules: Sequence,
     #[cfg(feature = "metrics")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<MetricsServer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_log: Option<AccessLog>,
     #[serde(default)]
     pub timeouts: Timeouts,
@@ -22,7 +28,7 @@ pub struct Config {
     pub io_params: IoParams,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct IoParams {
     pub buffer_size: usize,
@@ -42,11 +48,53 @@ impl Config {
     pub async fn load(path: &str) -> Result<Self> {
         let s = tokio::fs::read(path).await.with_context(|| "read file")?;
         let s = String::from_utf8(s).with_context(|| "parse utf8")?;
-        serde_yaml_ng::from_str(&s).with_context(|| "parse yaml")
+        Self::from_yaml_str(&s)
+    }
+
+    pub fn from_yaml_str(s: &str) -> Result<Self> {
+        serde_yaml_ng::from_str(s).with_context(|| "parse yaml")
+    }
+
+    pub fn to_yaml_string(&self) -> Result<String> {
+        serde_yaml_ng::to_string(self).with_context(|| "serialize yaml")
+    }
+
+    pub async fn save(&self, path: &Path) -> Result<()> {
+        let yaml = self.to_yaml_string()?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(dir) = parent {
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.yaml");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = dir.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+            tokio::fs::write(&tmp, &yaml)
+                .await
+                .with_context(|| format!("write temp config {}", tmp.display()))?;
+            if let Err(rename_err) = tokio::fs::rename(&tmp, path).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                tokio::fs::write(path, &yaml).await.with_context(|| {
+                    format!(
+                        "write config {} (after rename failed: {})",
+                        path.display(),
+                        rename_err
+                    )
+                })?;
+            }
+        } else {
+            tokio::fs::write(path, &yaml)
+                .await
+                .with_context(|| format!("write config {}", path.display()))?;
+        }
+        Ok(())
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Timeouts {
     #[serde(default = "default_timeout")]

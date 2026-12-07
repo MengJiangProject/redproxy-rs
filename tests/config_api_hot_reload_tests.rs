@@ -1,0 +1,323 @@
+#![cfg(feature = "metrics")]
+
+use anyhow::Result;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use redproxy_rs::{metrics::MetricsServer, server::ProxyServer};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+async fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    l.local_addr().unwrap().port()
+}
+
+async fn json_request(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    let req = if let Some(b) = body {
+        builder = builder.header("content-type", "application/json");
+        builder.body(Body::from(b.to_string())).unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).to_string() }));
+    (status, parsed)
+}
+
+#[tokio::test]
+async fn test_config_api_validate_apply_save_and_script_test() -> Result<()> {
+    let dir = TempDir::new()?;
+    let cfg_path = dir.path().join("config.yaml");
+    let log_path = dir.path().join("access.log");
+    let p1 = free_port().await;
+
+    let initial_yaml = format!(
+        r#"
+listeners:
+  - name: http1
+    type: http
+    bind: "127.0.0.1:{p1}"
+connectors:
+  - name: direct
+    type: direct
+rules:
+  - filter: 'request.target.port == 443'
+    target: direct
+  - target: deny
+timeouts:
+  idle: 120
+  udp: 60
+ioParams:
+  bufferSize: 32768
+  useSplice: false
+metrics:
+  bind: "127.0.0.1:0"
+  historySize: 50
+"#
+    );
+    tokio::fs::write(&cfg_path, &initial_yaml).await?;
+
+    let mut server = ProxyServer::from_config_file(cfg_path.to_str().unwrap()).await?;
+    server.init().await?;
+    let server = Arc::new(server);
+    let app = MetricsServer::api_router(server.clone());
+
+    // 1. GET /status
+    let (status, body) = json_request(&app, Method::GET, "/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["listeners"], json!(["http1"]));
+    assert_eq!(body["connectors"], json!(["direct"]));
+    assert_eq!(body["rulesCount"], 2);
+
+    // 2. GET /config
+    let (status, cfg_resp) = json_request(&app, Method::GET, "/config", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cfg_resp["writable"], true);
+    assert_eq!(cfg_resp["config"]["timeouts"]["idle"], 120);
+    assert_eq!(cfg_resp["config"]["ioParams"]["bufferSize"], 32768);
+
+    // 3. POST /config/validate — invalid rule target
+    let mut bad_cfg = cfg_resp["config"].clone();
+    bad_cfg["rules"] = json!([{ "target": "nonexistent" }]);
+    let (status, val_resp) = json_request(
+        &app,
+        Method::POST,
+        "/config/validate",
+        Some(json!({ "config": bad_cfg })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(val_resp["valid"], false);
+    assert!(val_resp["error"].as_str().unwrap().contains("nonexistent"));
+
+    // 4. POST /config/validate — valid with metrics.bind change flagged as restartRequired
+    let mut updated_cfg = cfg_resp["config"].clone();
+    updated_cfg["timeouts"]["idle"] = json!(240);
+    updated_cfg["ioParams"]["bufferSize"] = json!(65536);
+    updated_cfg["metrics"]["historySize"] = json!(250);
+    updated_cfg["accessLog"] = json!({
+        "path": log_path.to_str().unwrap(),
+        "format": { "script": "`dst=${request.target}`" }
+    });
+    updated_cfg["connectors"] = json!([
+        { "name": "direct", "type": "direct" },
+        { "name": "direct-v4", "type": "direct", "dns": { "servers": "system", "family": "V4Only" } }
+    ]);
+    updated_cfg["rules"] = json!([
+        { "filter": "request.target.host == \"example.com\"", "target": "direct-v4" },
+        { "target": "direct" }
+    ]);
+
+    let (status, val_resp) = json_request(
+        &app,
+        Method::POST,
+        "/config/validate",
+        Some(json!({ "config": updated_cfg })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(val_resp["valid"], true, "validation failed: {val_resp}");
+    assert_eq!(val_resp["restartRequired"], json!([]));
+
+    // 5. PUT /config — apply hot reload + save to disk
+    let (status, put_resp) = json_request(
+        &app,
+        Method::PUT,
+        "/config",
+        Some(json!({ "config": updated_cfg, "save": true, "reload": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "put failed: {put_resp}");
+    assert_eq!(put_resp["saved"], true);
+    assert_eq!(put_resp["reloaded"], true);
+    assert_eq!(put_resp["summary"]["connectorsCount"], 2);
+    assert_eq!(put_resp["summary"]["rulesCount"], 2);
+    assert_eq!(put_resp["summary"]["accessLogUpdated"], true);
+
+    // Verify in-memory runtime state updated
+    assert_eq!(server.timeouts.read().await.idle, 240);
+    assert_eq!(server.contexts.default_timeout(), 240);
+    assert_eq!(server.io_params.read().await.buffer_size, 65536);
+    assert_eq!(server.contexts.history_size(), 250);
+    assert!(server.contexts.access_log().await.is_some());
+    assert_eq!(server.connector_names().await, vec!["direct", "direct-v4"]);
+
+    // Verify disk file persisted cleanly
+    let disk_yaml = tokio::fs::read_to_string(&cfg_path).await?;
+    assert!(disk_yaml.contains("direct-v4"));
+    assert!(disk_yaml.contains("idle: 240"));
+
+    // 6. POST /config/reload — edit disk externally and reload
+    let disk_modified = disk_yaml.replace("idle: 240", "idle: 333");
+    tokio::fs::write(&cfg_path, &disk_modified).await?;
+    let (status, rel_resp) = json_request(&app, Method::POST, "/config/reload", None).await;
+    assert_eq!(status, StatusCode::OK, "reload failed: {rel_resp}");
+    assert_eq!(server.timeouts.read().await.idle, 333);
+
+    // 7. POST /scripts/test — filter, format, and type mismatch
+    let (status, ok_filter) = json_request(
+        &app,
+        Method::POST,
+        "/scripts/test",
+        Some(json!({
+            "mode": "filter",
+            "script": "request.target.host == \"example.com\" && request.target.port == 443",
+            "sample": { "target": "example.com:443" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ok_filter["ok"], true);
+    assert_eq!(ok_filter["result"], "true");
+
+    let (status, bad_filter) = json_request(
+        &app,
+        Method::POST,
+        "/scripts/test",
+        Some(json!({ "mode": "filter", "script": "request.target.host" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bad_filter["ok"], false);
+    assert!(bad_filter["error"].as_str().unwrap().contains("boolean"));
+
+    let (status, ok_fmt) = json_request(
+        &app,
+        Method::POST,
+        "/scripts/test",
+        Some(json!({
+            "mode": "format",
+            "script": "`dst=${request.target}`",
+            "sample": { "target": "example.com:80" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ok_fmt["ok"], true);
+    assert_eq!(ok_fmt["result"], "dst=example.com:80");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_live_listener_hot_reload_and_port_switch() -> Result<()> {
+    let dir = TempDir::new()?;
+    let cfg_path = dir.path().join("config.yaml");
+    let metrics_port = free_port().await;
+    let p1 = free_port().await;
+    let p2 = free_port().await;
+
+    let initial_yaml = format!(
+        r#"
+listeners:
+  - name: http-a
+    type: http
+    bind: "127.0.0.1:{p1}"
+connectors:
+  - name: direct
+    type: direct
+rules:
+  - target: direct
+metrics:
+  bind: "127.0.0.1:{metrics_port}"
+  ui: null
+"#
+    );
+    tokio::fs::write(&cfg_path, &initial_yaml).await?;
+
+    let server = ProxyServer::from_config_file(cfg_path.to_str().unwrap()).await?;
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    // Wait for listener A and metrics API to come up
+    let mut ready = false;
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", metrics_port))
+            .await
+            .is_ok()
+            && tokio::net::TcpStream::connect(("127.0.0.1", p1))
+                .await
+                .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(ready, "server did not start in time");
+
+    // Hot-reload via HTTP PUT /api/config: replace http-a (p1) with http-b (p2)
+    let new_yaml = format!(
+        r#"
+listeners:
+  - name: http-b
+    type: http
+    bind: "127.0.0.1:{p2}"
+connectors:
+  - name: direct
+    type: direct
+rules:
+  - target: direct
+metrics:
+  bind: "127.0.0.1:{metrics_port}"
+  ui: null
+"#
+    );
+
+    let payload = json!({ "yaml": new_yaml, "save": true, "reload": true }).to_string();
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", metrics_port)).await?;
+    let req = format!(
+        "PUT /api/config HTTP/1.1\r\nHost: 127.0.0.1:{metrics_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream.write_all(req.as_bytes()).await?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await?;
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK, got: {resp}"
+    );
+    assert!(resp.contains("\"http-b\""), "response: {resp}");
+    assert!(resp.contains("\"http-a\""), "response: {resp}");
+
+    // New listener p2 must accept TCP connections
+    tokio::net::TcpStream::connect(("127.0.0.1", p2))
+        .await
+        .expect("new listener http-b should accept connections");
+
+    // Old listener p1 must have stopped accepting
+    let mut old_closed = false;
+    for _ in 0..20 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", p1))
+            .await
+            .is_err()
+        {
+            old_closed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        old_closed,
+        "old listener http-a should have released port {p1}"
+    );
+
+    server_task.abort();
+    Ok(())
+}

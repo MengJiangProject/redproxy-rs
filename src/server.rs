@@ -1,10 +1,20 @@
 use anyhow::{Context, Result, anyhow};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 #[cfg(windows)]
 use tokio::signal;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{broadcast, mpsc::channel};
+use tokio::sync::{
+    Mutex, RwLock, broadcast,
+    mpsc::{Sender, channel},
+    oneshot,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -13,34 +23,82 @@ use crate::metrics::MetricsServer;
 
 use crate::{
     access_log,
-    config::{self, IoParams, Timeouts},
+    config::{self, Config, IoParams, Timeouts},
     connectors::{self, ConnectorRegistry},
     context::{ContextManager, ContextRef, ContextRefOps, ContextState},
     listeners::{self, Listener},
-    rules::{self, RulesManager},
+    rules::{self, Rule, RulesManager},
 };
+
+struct ActiveListener {
+    listener: Arc<dyn Listener>,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+    raw_config: serde_yaml_ng::Value,
+}
+
+struct ServerRuntime {
+    request_tx: Sender<ContextRef>,
+    shutdown_tx: broadcast::Sender<()>,
+    active_listeners: HashMap<String, ActiveListener>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidationReport {
+    pub restart_required: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReloadSummary {
+    pub listeners_added: Vec<String>,
+    pub listeners_updated: Vec<String>,
+    pub listeners_removed: Vec<String>,
+    pub listeners_unchanged: Vec<String>,
+    pub connectors_count: usize,
+    pub rules_count: usize,
+    pub access_log_updated: bool,
+    pub restart_required: Vec<String>,
+}
+
+struct ValidatedComponents {
+    listeners: HashMap<String, Arc<dyn Listener>>,
+    listener_raw: HashMap<String, serde_yaml_ng::Value>,
+    connectors: ConnectorRegistry,
+    rules: Vec<Arc<Rule>>,
+    restart_required: Vec<String>,
+    warnings: Vec<String>,
+}
 
 pub struct ProxyServer {
     pub rules_manager: RulesManager,
-    pub listeners: HashMap<String, Arc<dyn Listener>>,
-    pub connectors: ConnectorRegistry,
+    pub listeners: RwLock<HashMap<String, Arc<dyn Listener>>>,
+    pub connectors: RwLock<ConnectorRegistry>,
     pub contexts: Arc<ContextManager>,
-    pub timeouts: Timeouts,
+    pub timeouts: RwLock<Timeouts>,
     #[cfg(feature = "metrics")]
     pub metrics: Option<Arc<MetricsServer>>,
-    pub io_params: IoParams,
+    pub io_params: RwLock<IoParams>,
+    pub config_path: Option<PathBuf>,
+    pub started_at: Instant,
+    current_config: RwLock<Config>,
+    reload_lock: Mutex<()>,
     // Store what we need for initialization
     rules_config: serde_yaml_ng::Sequence,
     access_log_config: Option<access_log::AccessLog>,
-    // Shutdown signal and listener task tracking
-    shutdown_tx: Option<broadcast::Sender<()>>,
-    listener_tasks: Vec<tokio::task::JoinHandle<()>>,
+    // Active runtime handles (populated in `start`)
+    runtime: Mutex<Option<ServerRuntime>>,
 }
 
 impl ProxyServer {
     pub async fn from_config_file(config_path: &str) -> Result<Self> {
-        let mut cfg = config::Config::load(config_path).await?;
+        let cfg = config::Config::load(config_path).await?;
+        Self::from_config(cfg, Some(PathBuf::from(config_path))).await
+    }
 
+    pub async fn from_config(mut cfg: Config, config_path: Option<PathBuf>) -> Result<Self> {
         // Just construct components, don't initialize them
         let contexts = Arc::new(ContextManager::default());
         let listeners = listeners::from_config(&cfg.listeners)?;
@@ -48,29 +106,472 @@ impl ProxyServer {
         let rules_manager = RulesManager::new();
 
         #[cfg(feature = "metrics")]
-        let metrics = cfg.metrics.take().map(Arc::new);
+        let metrics = cfg.metrics.clone().map(Arc::new);
+
+        let rules_config = cfg.rules.clone();
+        let access_log_config = cfg.access_log.take();
+        let mut stored_config = cfg.clone();
+        stored_config.access_log = access_log_config.clone();
 
         Ok(ProxyServer {
             rules_manager,
-            listeners,
-            connectors,
+            listeners: RwLock::new(listeners),
+            connectors: RwLock::new(connectors),
             contexts,
-            timeouts: cfg.timeouts.clone(),
+            timeouts: RwLock::new(cfg.timeouts.clone()),
             #[cfg(feature = "metrics")]
             metrics,
-            io_params: cfg.io_params.clone(),
-            rules_config: cfg.rules.clone(),
-            access_log_config: cfg.access_log.take(),
-            shutdown_tx: None,
-            listener_tasks: Vec::new(),
+            io_params: RwLock::new(cfg.io_params.clone()),
+            config_path,
+            started_at: Instant::now(),
+            current_config: RwLock::new(stored_config),
+            reload_lock: Mutex::new(()),
+            rules_config,
+            access_log_config,
+            runtime: Mutex::new(None),
         })
+    }
+
+    pub async fn current_config(&self) -> Config {
+        self.current_config.read().await.clone()
+    }
+
+    pub async fn listener_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.listeners.read().await.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub async fn connector_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.connectors.read().await.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub async fn set_rules_live(&self, rules: Vec<Arc<Rule>>, persist: bool) -> Result<()> {
+        let _guard = self.reload_lock.lock().await;
+        let connectors = self.connectors.read().await;
+        self.rules_manager.set_rules(rules, &connectors).await?;
+        drop(connectors);
+
+        // Keep current_config.rules in sync with the live rules
+        let live_rules = self.rules_manager.rules().await;
+        let seq = rules_to_sequence(&live_rules);
+        drop(live_rules);
+
+        let updated_cfg = {
+            let mut cfg = self.current_config.write().await;
+            cfg.rules = seq;
+            cfg.clone()
+        };
+
+        if persist && let Some(path) = &self.config_path {
+            updated_cfg.save(path).await?;
+        }
+
+        Ok(())
+    }
+
+    pub async fn validate_config(&self, cfg: &Config) -> Result<ValidationReport> {
+        let validated = self.build_validated_components(cfg).await?;
+        Ok(ValidationReport {
+            restart_required: validated.restart_required,
+            warnings: validated.warnings,
+        })
+    }
+
+    pub async fn reload_from_disk(&self) -> Result<(Config, ReloadSummary)> {
+        let path = self
+            .config_path
+            .as_ref()
+            .ok_or_else(|| anyhow!("No config file path configured"))?;
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| anyhow!("Invalid config file path"))?;
+        let cfg = Config::load(path_str).await?;
+        let summary = self.apply_config(cfg.clone(), false, true).await?;
+        Ok((cfg, summary))
+    }
+
+    pub async fn apply_config(
+        &self,
+        new_cfg: Config,
+        save: bool,
+        reload: bool,
+    ) -> Result<ReloadSummary> {
+        let _guard = self.reload_lock.lock().await;
+        let validated = self.build_validated_components(&new_cfg).await?;
+
+        let old_cfg = self.current_config.read().await.clone();
+        let mut summary = ReloadSummary {
+            listeners_added: Vec::new(),
+            listeners_updated: Vec::new(),
+            listeners_removed: Vec::new(),
+            listeners_unchanged: Vec::new(),
+            connectors_count: validated.connectors.len(),
+            rules_count: validated.rules.len(),
+            access_log_updated: false,
+            restart_required: validated.restart_required.clone(),
+        };
+
+        if reload {
+            // 1. Hot-reload listeners first (binding ports is the only step that can fail at runtime)
+            let timeouts_affect_listeners = old_cfg.timeouts.idle != new_cfg.timeouts.idle
+                || old_cfg.timeouts.udp != new_cfg.timeouts.udp;
+
+            let (added, updated, removed, unchanged) = self
+                .reload_listeners(
+                    validated.listeners,
+                    validated.listener_raw,
+                    new_cfg.timeouts.clone(),
+                    timeouts_affect_listeners,
+                )
+                .await?;
+            summary.listeners_added = added;
+            summary.listeners_updated = updated;
+            summary.listeners_removed = removed;
+            summary.listeners_unchanged = unchanged;
+
+            // 2. Update timeouts and I/O params
+            *self.timeouts.write().await = new_cfg.timeouts.clone();
+            self.contexts.set_default_timeout(new_cfg.timeouts.idle);
+            *self.io_params.write().await = new_cfg.io_params.clone();
+
+            // 3. Hot-update metrics history size if configured
+            #[cfg(feature = "metrics")]
+            if let Some(m) = &new_cfg.metrics {
+                self.contexts.set_history_size(m.history_size);
+            }
+
+            // 4. Hot-reload access log if changed
+            if old_cfg.access_log != new_cfg.access_log {
+                match new_cfg.access_log.clone() {
+                    Some(mut log) => {
+                        log.init()
+                            .await
+                            .context("Failed to initialize access log")?;
+                        self.contexts.set_access_log(Some(Arc::new(log))).await;
+                    }
+                    None => {
+                        self.contexts.set_access_log(None).await;
+                    }
+                }
+                summary.access_log_updated = true;
+            }
+
+            // 5. Atomically swap rules and connectors, then shut down old connectors
+            let fresh_rules = rules::from_config(&new_cfg.rules)?;
+            self.rules_manager
+                .set_rules(fresh_rules, &validated.connectors)
+                .await?;
+            let old_connectors = {
+                let mut guard = self.connectors.write().await;
+                std::mem::replace(&mut *guard, validated.connectors)
+            };
+            for connector in old_connectors.values() {
+                if let Err(e) = connector.shutdown().await {
+                    warn!(
+                        "Error shutting down old connector {}: {}",
+                        connector.name(),
+                        e
+                    );
+                }
+            }
+
+            *self.current_config.write().await = new_cfg.clone();
+        }
+
+        if save && let Some(path) = &self.config_path {
+            new_cfg.save(path).await?;
+            if !reload {
+                *self.current_config.write().await = new_cfg;
+            }
+        }
+
+        Ok(summary)
+    }
+
+    async fn build_validated_components(&self, cfg: &Config) -> Result<ValidatedComponents> {
+        let mut listeners = listeners::from_config(&cfg.listeners)?;
+        let mut listener_raw = HashMap::with_capacity(cfg.listeners.len());
+        for val in &cfg.listeners {
+            if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                listener_raw.insert(name.to_owned(), val.clone());
+            }
+        }
+
+        for l in listeners.values_mut() {
+            if let Some(listener_mut) = Arc::get_mut(l) {
+                listener_mut.init().await.with_context(|| {
+                    format!("Failed to initialize listener {}", listener_mut.name())
+                })?;
+            }
+        }
+
+        let mut connectors = connectors::from_config(&cfg.connectors)?;
+        for c in connectors.values_mut() {
+            if let Some(connector_mut) = Arc::get_mut(c) {
+                connector_mut.init().await.with_context(|| {
+                    format!("Failed to initialize connector {}", connector_mut.name())
+                })?;
+            }
+        }
+
+        setup_connector_registry_for(&connectors)?;
+
+        for l in listeners.values() {
+            l.verify()
+                .await
+                .with_context(|| format!("Failed to verify listener {}", l.name()))?;
+        }
+        for c in connectors.values() {
+            c.verify()
+                .await
+                .with_context(|| format!("Failed to verify connector {}", c.name()))?;
+        }
+
+        let mut rules = rules::from_config(&cfg.rules)?;
+        for r in rules.iter_mut() {
+            if let Some(rule_mut) = Arc::get_mut(r) {
+                rule_mut
+                    .init()
+                    .await
+                    .with_context(|| "Failed to initialize rule")?;
+            }
+            if r.target_name() != "deny" && !connectors.contains_key(r.target_name()) {
+                return Err(anyhow!("rule target not found: {}", r.target_name()));
+            }
+        }
+
+        if let Some(access_log) = &cfg.access_log {
+            access_log
+                .validate()
+                .await
+                .context("Failed to validate accessLog")?;
+        }
+
+        #[cfg_attr(not(feature = "metrics"), allow(unused_mut))]
+        let mut restart_required = Vec::new();
+        let mut warnings = Vec::new();
+
+        if cfg.io_params.buffer_size == 0 {
+            return Err(anyhow!("ioParams.bufferSize must be greater than 0"));
+        }
+
+        #[cfg(feature = "metrics")]
+        {
+            if let Some(mut m) = cfg.metrics.clone() {
+                m.init().context("Failed to validate metrics config")?;
+            }
+            let current = self.current_config.read().await;
+            match (&current.metrics, &cfg.metrics) {
+                (None, Some(_)) | (Some(_), None) => {
+                    restart_required.push("metrics".to_string());
+                }
+                (Some(old_m), Some(new_m)) => {
+                    if old_m.bind != new_m.bind {
+                        restart_required.push("metrics.bind".to_string());
+                    }
+                    if old_m.api_prefix != new_m.api_prefix {
+                        restart_required.push("metrics.apiPrefix".to_string());
+                    }
+                    if old_m.ui != new_m.ui {
+                        restart_required.push("metrics.ui".to_string());
+                    }
+                    if old_m.cors != new_m.cors {
+                        restart_required.push("metrics.cors".to_string());
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+
+        if cfg.listeners.is_empty() {
+            warnings.push("No listeners configured; proxy will not accept traffic".to_string());
+        }
+        if cfg.rules.is_empty() {
+            warnings
+                .push("No rules configured; all requests will be denied by default".to_string());
+        }
+
+        Ok(ValidatedComponents {
+            listeners,
+            listener_raw,
+            connectors,
+            rules,
+            restart_required,
+            warnings,
+        })
+    }
+
+    async fn reload_listeners(
+        &self,
+        new_listeners: HashMap<String, Arc<dyn Listener>>,
+        new_raw: HashMap<String, serde_yaml_ng::Value>,
+        new_timeouts: Timeouts,
+        timeouts_changed: bool,
+    ) -> Result<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)> {
+        let mut runtime_guard = self.runtime.lock().await;
+        let Some(runtime) = runtime_guard.as_mut() else {
+            // Server has not been started yet (e.g. unit test); just replace the listener map
+            let mut added: Vec<String> = new_listeners.keys().cloned().collect();
+            added.sort();
+            *self.listeners.write().await = new_listeners;
+            return Ok((added, Vec::new(), Vec::new(), Vec::new()));
+        };
+
+        let mut added = Vec::new();
+        let mut updated = Vec::new();
+        let mut removed = Vec::new();
+        let mut unchanged = Vec::new();
+
+        for name in runtime.active_listeners.keys() {
+            if !new_listeners.contains_key(name) {
+                removed.push(name.clone());
+            }
+        }
+        for (name, raw) in &new_raw {
+            match runtime.active_listeners.get(name) {
+                None => added.push(name.clone()),
+                Some(active) => {
+                    if active.raw_config == *raw && !timeouts_changed {
+                        unchanged.push(name.clone());
+                    } else {
+                        updated.push(name.clone());
+                    }
+                }
+            }
+        }
+
+        added.sort();
+        updated.sort();
+        removed.sort();
+        unchanged.sort();
+
+        // Stop removed and updated listeners, keeping references for rollback if rebind fails
+        let mut stopped_old: Vec<(String, Arc<dyn Listener>, serde_yaml_ng::Value)> = Vec::new();
+        for name in removed.iter().chain(updated.iter()) {
+            if let Some(old) = runtime.active_listeners.remove(name) {
+                old.cancel.cancel();
+                if let Err(e) = old.listener.shutdown().await {
+                    warn!("Error shutting down listener {}: {}", name, e);
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(200), old.task).await;
+                stopped_old.push((name.clone(), old.listener, old.raw_config));
+            }
+        }
+
+        if !stopped_old.is_empty() {
+            // Give spawned accept loops a brief moment to drop sockets cleanly before rebind
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+
+        // Start added and updated listeners (with retry on transient AddrInUse after stop)
+        let mut started_new: Vec<String> = Vec::new();
+        let mut start_err: Option<anyhow::Error> = None;
+
+        for name in added.iter().chain(updated.iter()) {
+            let Some(listener) = new_listeners.get(name).cloned() else {
+                continue;
+            };
+            let raw = new_raw
+                .get(name)
+                .cloned()
+                .unwrap_or(serde_yaml_ng::Value::Null);
+
+            let mut attempt_result = Err(anyhow!("not attempted"));
+            for attempt in 0..4 {
+                match spawn_active_listener(
+                    listener.clone(),
+                    raw.clone(),
+                    self.contexts.clone(),
+                    new_timeouts.clone(),
+                    runtime.request_tx.clone(),
+                    runtime.shutdown_tx.subscribe(),
+                )
+                .await
+                {
+                    Ok(active) => {
+                        attempt_result = Ok(active);
+                        break;
+                    }
+                    Err(e) => {
+                        if attempt < 3 && e.to_string().to_lowercase().contains("in use") {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            continue;
+                        }
+                        attempt_result = Err(e);
+                        break;
+                    }
+                }
+            }
+
+            match attempt_result {
+                Ok(active) => {
+                    runtime.active_listeners.insert(name.clone(), active);
+                    started_new.push(name.clone());
+                }
+                Err(e) => {
+                    start_err = Some(e.context(format!("Failed to start listener {}", name)));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = start_err {
+            // Roll back any newly started listeners
+            for name in started_new {
+                if let Some(active) = runtime.active_listeners.remove(&name) {
+                    active.cancel.cancel();
+                    let _ = active.listener.shutdown().await;
+                    let _ = tokio::time::timeout(Duration::from_millis(150), active.task).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Restore previously running listeners
+            let old_timeouts = self.timeouts.read().await.clone();
+            for (name, listener, raw) in stopped_old {
+                match spawn_active_listener(
+                    listener,
+                    raw,
+                    self.contexts.clone(),
+                    old_timeouts.clone(),
+                    runtime.request_tx.clone(),
+                    runtime.shutdown_tx.subscribe(),
+                )
+                .await
+                {
+                    Ok(active) => {
+                        runtime.active_listeners.insert(name, active);
+                    }
+                    Err(restore_err) => {
+                        warn!(
+                            "Failed to restore listener {} during rollback: {}",
+                            name, restore_err
+                        );
+                    }
+                }
+            }
+            return Err(err);
+        }
+
+        // Sync the public listeners map
+        let updated_map: HashMap<String, Arc<dyn Listener>> = runtime
+            .active_listeners
+            .iter()
+            .map(|(k, v)| (k.clone(), v.listener.clone()))
+            .collect();
+        *self.listeners.write().await = updated_map;
+
+        Ok((added, updated, removed, unchanged))
     }
 
     pub async fn init(&mut self) -> Result<()> {
         self.init_contexts().await?;
         self.init_listeners().await?;
         self.init_connectors().await?;
-        self.setup_connector_registry()?;
+        self.setup_connector_registry().await?;
         self.init_metrics()?;
         self.init_rules().await?;
         self.verify().await?;
@@ -78,24 +579,22 @@ impl ProxyServer {
     }
 
     async fn init_contexts(&mut self) -> Result<()> {
-        // Initialize contexts with timeout
-        if let Some(ctx_mut) = Arc::get_mut(&mut self.contexts) {
-            ctx_mut.default_timeout = self.timeouts.idle;
+        let idle = self.timeouts.read().await.idle;
+        self.contexts.set_default_timeout(idle);
 
-            // Initialize access log if configured
-            if let Some(mut access_log) = self.access_log_config.take() {
-                access_log.init().await?;
-                ctx_mut.access_log = Some(access_log);
-            }
-        } else {
-            return Err(anyhow!("Cannot initialize context state"));
+        // Initialize access log if configured
+        if let Some(mut access_log) = self.access_log_config.take() {
+            access_log.init().await?;
+            self.contexts
+                .set_access_log(Some(Arc::new(access_log)))
+                .await;
         }
         Ok(())
     }
 
     async fn init_listeners(&mut self) -> Result<()> {
-        // Initialize listeners
-        for l in self.listeners.values_mut() {
+        let mut listeners = self.listeners.write().await;
+        for l in listeners.values_mut() {
             if let Some(listener_mut) = Arc::get_mut(l) {
                 listener_mut.init().await.with_context(|| {
                     format!("Failed to initialize listener {}", listener_mut.name())
@@ -110,8 +609,8 @@ impl ProxyServer {
     }
 
     async fn init_connectors(&mut self) -> Result<()> {
-        // Initialize connectors
-        for c in self.connectors.values_mut() {
+        let mut connectors = self.connectors.write().await;
+        for c in connectors.values_mut() {
             if let Some(connector_mut) = Arc::get_mut(c) {
                 connector_mut.init().await.context(format!(
                     "Failed to initialize connector {}",
@@ -126,18 +625,9 @@ impl ProxyServer {
         Ok(())
     }
 
-    fn setup_connector_registry(&self) -> Result<()> {
-        for connector in self.connectors.values() {
-            if let Some(lb_connector) = (connector.as_ref() as &dyn std::any::Any)
-                .downcast_ref::<crate::connectors::loadbalance::LoadBalanceConnector>(
-            ) {
-                lb_connector
-                    .registry
-                    .set(self.connectors.clone())
-                    .map_err(|_| anyhow!("LoadBalance connector registry already initialized"))?;
-            }
-        }
-        Ok(())
+    async fn setup_connector_registry(&self) -> Result<()> {
+        let connectors = self.connectors.read().await;
+        setup_connector_registry_for(&connectors)
     }
 
     #[cfg(feature = "metrics")]
@@ -146,9 +636,7 @@ impl ProxyServer {
             && let Ok(mut metrics_mut) = Arc::try_unwrap(metrics.clone())
         {
             metrics_mut.init()?;
-            if let Some(ctx_mut) = Arc::get_mut(&mut self.contexts) {
-                ctx_mut.history_size = metrics_mut.history_size;
-            }
+            self.contexts.set_history_size(metrics_mut.history_size);
             self.metrics = Some(Arc::new(metrics_mut));
         }
         Ok(())
@@ -160,19 +648,19 @@ impl ProxyServer {
     }
 
     async fn init_rules(&self) -> Result<()> {
+        let connectors = self.connectors.read().await;
         self.rules_manager
-            .set_rules(rules::from_config(&self.rules_config)?, &self.connectors)
+            .set_rules(rules::from_config(&self.rules_config)?, &connectors)
             .await?;
         Ok(())
     }
 
     async fn verify(&self) -> Result<()> {
-        // Verify all components
-        for l in self.listeners.values() {
+        for l in self.listeners.read().await.values() {
             l.verify().await?;
         }
 
-        for c in self.connectors.values() {
+        for c in self.connectors.read().await.values() {
             c.verify().await?;
         }
 
@@ -186,28 +674,50 @@ impl ProxyServer {
         self.start().await
     }
 
-    async fn start(mut self) -> Result<()> {
+    async fn start(self) -> Result<()> {
         let (tx, mut rx) = channel(100);
         let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
 
-        // Store shutdown_tx in self for later use
-        self.shutdown_tx = Some(shutdown_tx.clone());
+        let initial_timeouts = self.timeouts.read().await.clone();
+        let raw_listeners: HashMap<String, serde_yaml_ng::Value> = self
+            .current_config
+            .read()
+            .await
+            .listeners
+            .iter()
+            .filter_map(|v| {
+                v.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| (n.to_owned(), v.clone()))
+            })
+            .collect();
 
-        // Cancelled in phase 1 of shutdown; every listener's accept tasks watch it
-        let accept_token = CancellationToken::new();
+        let mut active_listeners = HashMap::new();
+        let listeners_snapshot: Vec<(String, Arc<dyn Listener>)> = self
+            .listeners
+            .read()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
 
-        // Start listeners and collect their task handles
-        for l in self.listeners.values().cloned() {
-            let listener_name = l.name().to_string();
+        for (name, l) in listeners_snapshot {
+            let raw = raw_listeners
+                .get(&name)
+                .cloned()
+                .unwrap_or(serde_yaml_ng::Value::Null);
+            let listener_token = CancellationToken::new();
             let mut listener_shutdown_rx = shutdown_rx.resubscribe();
-            let listener_token = accept_token.clone();
             let handle = tokio::spawn({
                 let contexts = self.contexts.clone();
-                let timeouts = self.timeouts.clone();
+                let timeouts = initial_timeouts.clone();
                 let tx = tx.clone();
+                let l = l.clone();
+                let listener_name = name.clone();
+                let token = listener_token.clone();
                 async move {
                     tokio::select! {
-                        result = l.listen(contexts, timeouts, tx, listener_token) => {
+                        result = l.listen(contexts, timeouts, tx, token) => {
                             if let Err(e) = result {
                                 warn!("Listener {} exited with error: {}", listener_name, e);
                             }
@@ -218,8 +728,22 @@ impl ProxyServer {
                     }
                 }
             });
-            self.listener_tasks.push(handle);
+            active_listeners.insert(
+                name,
+                ActiveListener {
+                    listener: l,
+                    cancel: listener_token,
+                    task: handle,
+                    raw_config: raw,
+                },
+            );
         }
+
+        *self.runtime.lock().await = Some(ServerRuntime {
+            request_tx: tx.clone(),
+            shutdown_tx: shutdown_tx.clone(),
+            active_listeners,
+        });
 
         let server = Arc::new(self);
 
@@ -268,42 +792,42 @@ impl ProxyServer {
             }
         }
 
-        // Graceful shutdown implementation
-        //
-        // CURRENT STATUS: Production-ready graceful shutdown with comprehensive testing
-        // ✅ Efficient event-driven waiting (tokio::sync::Notify)
-        // ✅ Robust error handling with timeouts and logging
-        // ✅ 5-phase shutdown with progress reporting
-        // ✅ Signal handling (SIGTERM/SIGINT/CTRL+C)
-        // ✅ Resource cleanup (listeners, connectors, contexts)
-        // ✅ Cooperative context termination via CancellationToken
-        // ✅ Configurable shutdown timeouts (shutdownConnection, shutdownListener)
-        // ✅ Comprehensive integration tests with real network connections
-        //
-        // REMAINING LIMITATIONS:
-        // ⚠️  Generic stream shutdown doesn't respect protocol semantics
-        //
-        // This implementation is production-ready and thoroughly tested.
         info!("Starting graceful shutdown sequence...");
 
         // Phase 1: Signal all listeners to stop accepting new connections
         info!("Phase 1: Signaling listeners to stop accepting new connections...");
         let _ = shutdown_tx.send(());
-        accept_token.cancel();
+
+        let drained_listeners: Vec<ActiveListener> = {
+            let mut guard = server.runtime.lock().await;
+            guard
+                .take()
+                .map(|r| r.active_listeners.into_values().collect())
+                .unwrap_or_default()
+        };
+
+        for active in &drained_listeners {
+            active.cancel.cancel();
+        }
 
         // Wait a moment for listeners to stop accepting
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Call shutdown on listeners for any additional cleanup
-        for listener in server.listeners.values() {
-            if let Err(e) = listener.shutdown().await {
-                warn!("Error shutting down listener {}: {}", listener.name(), e);
+        for active in &drained_listeners {
+            if let Err(e) = active.listener.shutdown().await {
+                warn!(
+                    "Error shutting down listener {}: {}",
+                    active.listener.name(),
+                    e
+                );
             }
         }
 
         // Phase 2: Wait for existing connections to complete
         info!("Phase 2: Waiting for active connections to complete...");
-        let shutdown_timeout = Duration::from_secs(server.timeouts.shutdown_connection);
+        let current_timeouts = server.timeouts.read().await.clone();
+        let shutdown_timeout = Duration::from_secs(current_timeouts.shutdown_connection);
         let start_wait = std::time::Instant::now();
         let mut last_reported_count = usize::MAX;
 
@@ -343,16 +867,15 @@ impl ProxyServer {
 
         // Phase 3: Wait for listener tasks to finish gracefully
         info!("Phase 3: Waiting for listener tasks to finish...");
-        let task_timeout = Duration::from_secs(server.timeouts.shutdown_listener);
-        let total_tasks = server.listener_tasks.len();
+        let task_timeout = Duration::from_secs(current_timeouts.shutdown_listener);
+        let total_tasks = drained_listeners.len();
         let start_wait = std::time::Instant::now();
 
         // Wait for tasks to finish naturally
         while start_wait.elapsed() < task_timeout {
-            let finished_count = server
-                .listener_tasks
+            let finished_count = drained_listeners
                 .iter()
-                .filter(|h| h.is_finished())
+                .filter(|a| a.task.is_finished())
                 .count();
             if finished_count == total_tasks {
                 info!("All {} listener tasks finished gracefully", total_tasks);
@@ -363,15 +886,15 @@ impl ProxyServer {
 
         // Abort remaining unfinished tasks and count results
         let mut finished_count = 0;
-        for (i, handle) in server.listener_tasks.iter().enumerate() {
-            if handle.is_finished() {
+        for (i, active) in drained_listeners.iter().enumerate() {
+            if active.task.is_finished() {
                 finished_count += 1;
             } else {
                 info!(
                     "Listener task {} did not finish within timeout, aborting",
                     i + 1
                 );
-                handle.abort();
+                active.task.abort();
             }
         }
 
@@ -395,7 +918,9 @@ impl ProxyServer {
 
         // Phase 5: Final cleanup
         info!("Phase 5: Cleaning up connectors...");
-        for connector in server.connectors.values() {
+        let connectors_snapshot: Vec<Arc<dyn crate::connectors::Connector>> =
+            server.connectors.read().await.values().cloned().collect();
+        for connector in connectors_snapshot {
             if let Err(e) = connector.shutdown().await {
                 warn!("Error shutting down connector {}: {}", connector.name(), e);
             }
@@ -466,7 +991,8 @@ impl ProxyServer {
         ctx.on_connect().await;
 
         let io_loop = ctx.read().await.io_loop();
-        let io_result = io_loop(ctx.clone(), &self.io_params).await;
+        let io_params = self.io_params.read().await.clone();
+        let io_result = io_loop(ctx.clone(), &io_params).await;
 
         match io_result {
             Err(e) => {
@@ -484,6 +1010,96 @@ impl ProxyServer {
             }
         }
     }
+}
+
+fn setup_connector_registry_for(connectors: &ConnectorRegistry) -> Result<()> {
+    for connector in connectors.values() {
+        if let Some(lb_connector) = (connector.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<crate::connectors::loadbalance::LoadBalanceConnector>(
+        ) {
+            lb_connector
+                .registry
+                .set(connectors.clone())
+                .map_err(|_| anyhow!("LoadBalance connector registry already initialized"))?;
+        }
+    }
+    Ok(())
+}
+
+fn rules_to_sequence(rules: &[Arc<Rule>]) -> serde_yaml_ng::Sequence {
+    rules
+        .iter()
+        .map(|r| {
+            let mut map = serde_yaml_ng::Mapping::new();
+            if let Some(filter) = r.filter_str() {
+                map.insert(
+                    serde_yaml_ng::Value::String("filter".to_string()),
+                    serde_yaml_ng::Value::String(filter.to_string()),
+                );
+            }
+            map.insert(
+                serde_yaml_ng::Value::String("target".to_string()),
+                serde_yaml_ng::Value::String(r.target_name().to_string()),
+            );
+            serde_yaml_ng::Value::Mapping(map)
+        })
+        .collect()
+}
+
+async fn spawn_active_listener(
+    listener: Arc<dyn Listener>,
+    raw_config: serde_yaml_ng::Value,
+    contexts: Arc<ContextManager>,
+    timeouts: Timeouts,
+    tx: Sender<ContextRef>,
+    mut shutdown_rx: broadcast::Receiver<()>,
+) -> Result<ActiveListener> {
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let listener_name = listener.name().to_string();
+    let l = listener.clone();
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            result = l.listen(contexts, timeouts, tx, token) => {
+                match result {
+                    Ok(()) => {
+                        let _ = ready_tx.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        warn!("Listener {} exited with error: {}", listener_name, msg);
+                        let _ = ready_tx.send(Err(msg));
+                    }
+                }
+            }
+            _ = shutdown_rx.recv() => {
+                info!("Listener {} received shutdown signal", listener_name);
+            }
+        }
+    });
+
+    match tokio::time::timeout(Duration::from_millis(80), ready_rx).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => {
+            cancel.cancel();
+            return Err(anyhow!(e));
+        }
+        Ok(Err(_)) => {
+            // Task exited via shutdown channel
+        }
+        Err(_) => {
+            // Listener stays running inside `listen` (e.g. SSH listener); bind succeeded
+        }
+    }
+
+    Ok(ActiveListener {
+        listener,
+        cancel,
+        task,
+        raw_config,
+    })
 }
 async fn handle_signals(shutdown_tx: broadcast::Sender<()>) {
     #[cfg(unix)]
@@ -551,11 +1167,11 @@ ioParams:
         let server = ProxyServer::from_config_file(config_path).await?;
 
         // Verify basic structure
-        assert_eq!(server.timeouts.idle, 300);
-        assert_eq!(server.io_params.buffer_size, 8192);
-        assert!(!server.io_params.use_splice);
-        assert!(!server.listeners.is_empty());
-        assert!(!server.connectors.is_empty());
+        assert_eq!(server.timeouts.read().await.idle, 300);
+        assert_eq!(server.io_params.read().await.buffer_size, 8192);
+        assert!(!server.io_params.read().await.use_splice);
+        assert!(!server.listeners.read().await.is_empty());
+        assert!(!server.connectors.read().await.is_empty());
 
         Ok(())
     }
@@ -572,7 +1188,7 @@ ioParams:
         server.init_contexts().await?;
 
         // Verify contexts are initialized
-        assert!(server.contexts.default_timeout > 0);
+        assert!(server.contexts.default_timeout() > 0);
 
         Ok(())
     }
@@ -589,7 +1205,7 @@ ioParams:
         server.init_listeners().await?;
 
         // Verify listeners exist
-        assert!(!server.listeners.is_empty());
+        assert!(!server.listeners.read().await.is_empty());
 
         Ok(())
     }
@@ -606,7 +1222,7 @@ ioParams:
         server.init_connectors().await?;
 
         // Verify connectors exist
-        assert!(!server.connectors.is_empty());
+        assert!(!server.connectors.read().await.is_empty());
 
         Ok(())
     }
@@ -620,7 +1236,7 @@ ioParams:
         let server = ProxyServer::from_config_file(config_path).await?;
 
         // Test connector registry setup (should not fail)
-        server.setup_connector_registry()?;
+        server.setup_connector_registry().await?;
 
         Ok(())
     }
@@ -657,8 +1273,8 @@ ioParams:
         // Verify all components are initialized
         let rules = server.rules_manager.rules().await;
         assert!(!rules.is_empty());
-        assert!(!server.listeners.is_empty());
-        assert!(!server.connectors.is_empty());
+        assert!(!server.listeners.read().await.is_empty());
+        assert!(!server.connectors.read().await.is_empty());
 
         Ok(())
     }
@@ -716,12 +1332,8 @@ ioParams:
 
         // Verify that the server has the necessary components for graceful shutdown
         assert!(
-            server.shutdown_tx.is_none(),
-            "shutdown_tx should be None before start"
-        );
-        assert!(
-            server.listener_tasks.is_empty(),
-            "listener_tasks should be empty before start"
+            server.runtime.lock().await.is_none(),
+            "runtime should be None before start"
         );
 
         // Verify contexts manager has the new methods

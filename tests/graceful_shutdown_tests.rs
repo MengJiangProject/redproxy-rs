@@ -165,8 +165,8 @@ ioParams:
 
     // Load config and verify timeout values are parsed correctly
     let server = ProxyServer::from_config_file(config_path).await?;
-    assert_eq!(server.timeouts.shutdown_connection, 1);
-    assert_eq!(server.timeouts.shutdown_listener, 1);
+    assert_eq!(server.timeouts.read().await.shutdown_connection, 1);
+    assert_eq!(server.timeouts.read().await.shutdown_listener, 1);
 
     Ok(())
 }
