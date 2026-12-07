@@ -1035,3 +1035,93 @@ async fn h2c_response_trailers_reach_a_client_that_accepts_them() {
     assert_eq!(trailers.get("x-digest").unwrap(), "xyz");
     assert_eq!(&collected.to_bytes()[..], b"data");
 }
+
+/// Origin that reads the request headers, answers 413 and never reads the body
+async fn start_rejecting_origin() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 4\r\n\r\nnope")
+                    .await;
+                // Keep the connection open without reading, so the upload meets backpressure
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+    });
+    addr
+}
+
+const REJECTED_UPLOAD: usize = 64 * 1024 * 1024;
+
+#[tokio::test]
+async fn h2c_early_response_while_the_upload_is_blocked_is_forwarded() {
+    let origin = start_rejecting_origin().await;
+    let proxy = start_proxy_cfg("", 30).await;
+    let mut client = h2_client(proxy.addr).await;
+
+    let frames = futures::stream::iter(
+        (0..REJECTED_UPLOAD / 65_536)
+            .map(|_| Ok::<_, Infallible>(Frame::data(Bytes::from(vec![b'x'; 65_536])))),
+    );
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{origin}/upload"))
+        .body(StreamBody::new(frames).boxed())
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(5), client.send_request(req))
+        .await
+        .expect("the early response was not forwarded")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(text(resp).await, "nope");
+}
+
+#[tokio::test]
+async fn http1_early_response_while_the_upload_is_blocked_is_forwarded() {
+    let origin = start_rejecting_origin().await;
+    let proxy = start_proxy_cfg("", 30).await;
+    let stream = TcpStream::connect(proxy.addr).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    let head = format!(
+        "POST http://{origin}/upload HTTP/1.1\r\nHost: {origin}\r\nContent-Length: {REJECTED_UPLOAD}\r\n\r\n"
+    );
+    let sender = tokio::spawn(async move {
+        writer.write_all(head.as_bytes()).await?;
+        let block = vec![b'x'; 65_536];
+        for _ in 0..REJECTED_UPLOAD / block.len() {
+            writer.write_all(&block).await?;
+        }
+        std::io::Result::Ok(writer)
+    });
+
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut chunk = [0u8; 4096];
+        while !out.ends_with(b"nope") {
+            let n = reader.read(&mut chunk).await.unwrap_or(0);
+            assert!(
+                n > 0,
+                "connection ended before the response: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            out.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .expect("the early response was not forwarded");
+    let out = String::from_utf8_lossy(&out).to_lowercase();
+    assert!(out.starts_with("http/1.1 413"), "{out}");
+    assert!(out.contains("connection: close"), "{out}");
+    sender.abort();
+}

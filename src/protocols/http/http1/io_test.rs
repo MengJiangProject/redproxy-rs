@@ -1294,7 +1294,7 @@ mod response_handling {
     use std::sync::Arc;
     use std::time::Duration;
     use test_log::test;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, WriteHalf, duplex};
 
     struct Harness {
         ctx: crate::context::ContextRef,
@@ -1736,5 +1736,166 @@ mod response_handling {
             UntilClose
         );
         assert!(response_body_framing(&g, &resp(200, &[("Content-Length", "abc")])).is_err());
+    }
+
+    const BIG_BODY: usize = 4 * 1024 * 1024;
+
+    fn upload(headers: &[(&str, &str)]) -> HttpRequest {
+        let mut r = get(HttpMethod::Post);
+        for (name, value) in headers {
+            r.add_header(name.to_string(), value.to_string());
+        }
+        r
+    }
+
+    /// Writes `total` bytes of body to the proxy; stops quietly when the proxy hangs up
+    fn send_body(
+        mut writer: WriteHalf<DuplexStream>,
+        total: usize,
+        chunked: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let block = vec![b'x'; 16 * 1024];
+            let mut sent = 0;
+            while sent < total {
+                let n = block.len().min(total - sent);
+                let result = if chunked {
+                    let mut chunk = format!("{:x}\r\n", n).into_bytes();
+                    chunk.extend_from_slice(&block[..n]);
+                    chunk.extend_from_slice(b"\r\n");
+                    writer.write_all(&chunk).await
+                } else {
+                    writer.write_all(&block[..n]).await
+                };
+                if result.is_err() {
+                    return;
+                }
+                sent += n;
+            }
+            if chunked {
+                let _ = writer.write_all(b"0\r\n\r\n").await;
+            }
+        })
+    }
+
+    /// The origin answers 413 without reading the body: the client must get it promptly
+    async fn early_413(headers: &[(&str, &str)], chunked: bool, origin_closes: bool) {
+        let Harness {
+            ctx,
+            client,
+            mut origin,
+        } = harness(upload(headers), 30).await;
+        let (mut client_rd, client_wr) = tokio::io::split(client);
+        let sender = send_body(client_wr, BIG_BODY, chunked);
+        let io = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { http_io_loop(ctx, &IoParams::default()).await }
+        });
+        origin
+            .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 4\r\n\r\nnope")
+            .await
+            .unwrap();
+        // Keep the origin open (and unread) unless the test closes it
+        let _origin = (!origin_closes).then_some(origin);
+
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut chunk = [0u8; 4096];
+            while !out.ends_with(b"nope") {
+                let n = client_rd.read(&mut chunk).await.unwrap();
+                assert!(
+                    n > 0,
+                    "closed before the response: {:?}",
+                    String::from_utf8_lossy(&out)
+                );
+                out.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("the early response was not forwarded");
+        let out = String::from_utf8_lossy(&out).to_lowercase();
+        assert!(out.starts_with("http/1.1 413"), "{out}");
+        assert!(out.contains("connection: close"), "{out}");
+
+        // The client connection is closed, and the proxy is done
+        tokio::time::timeout(Duration::from_secs(5), io)
+            .await
+            .expect("http_io_loop did not finish")
+            .unwrap()
+            .unwrap();
+        assert!(ctx.write().await.take_client_stream().is_none());
+        sender.abort();
+    }
+
+    #[test(tokio::test)]
+    async fn early_response_during_content_length_upload_is_forwarded() {
+        let length = BIG_BODY.to_string();
+        early_413(&[("Content-Length", &length)], false, false).await;
+    }
+
+    #[test(tokio::test)]
+    async fn early_response_during_chunked_upload_is_forwarded() {
+        early_413(&[("Transfer-Encoding", "chunked")], true, false).await;
+    }
+
+    #[test(tokio::test)]
+    async fn early_response_is_forwarded_when_the_origin_closes() {
+        let length = BIG_BODY.to_string();
+        early_413(&[("Content-Length", &length)], false, true).await;
+    }
+
+    #[test(tokio::test)]
+    async fn large_upload_with_a_late_response_keeps_the_connection() {
+        let length = BIG_BODY.to_string();
+        let Harness {
+            ctx,
+            client,
+            mut origin,
+        } = harness(upload(&[("Content-Length", &length)]), 30).await;
+        let (mut client_rd, client_wr) = tokio::io::split(client);
+        let sender = send_body(client_wr, BIG_BODY, false);
+        let io = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { http_io_loop(ctx, &IoParams::default()).await }
+        });
+        // An informational response while uploading must not end the upload
+        origin
+            .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n")
+            .await
+            .unwrap();
+        let mut received = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        while received < BIG_BODY {
+            let n = origin.read(&mut buf).await.unwrap();
+            assert!(n > 0, "origin saw the body end after {received} bytes");
+            received += n;
+        }
+        origin
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        let out = {
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !out.ends_with(b"ok") {
+                let n = tokio::time::timeout(Duration::from_secs(5), client_rd.read(&mut chunk))
+                    .await
+                    .expect("no response")
+                    .unwrap();
+                assert!(n > 0);
+                out.extend_from_slice(&chunk[..n]);
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        assert!(out.contains("103 Early Hints"), "{out}");
+        assert!(out.contains("200 OK"), "{out}");
+        tokio::time::timeout(Duration::from_secs(5), io)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        sender.await.unwrap();
+        // Everything was sent, so the client connection can be reused
+        assert!(ctx.write().await.take_client_stream().is_some());
     }
 }
