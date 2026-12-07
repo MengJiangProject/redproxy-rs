@@ -57,11 +57,17 @@ pub fn from_config(cfg: &[Value]) -> Result<ConnectorRegistry> {
 pub fn from_value(value: &Value) -> Result<ConnectorRef> {
     let name = value
         .get("name")
-        .ok_or_else(|| anyhow::anyhow!("missing connector name"))?;
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("missing or non-string connector name"))?;
     if name == "deny" {
         bail!("connector name \"deny\" is reserved")
     }
-    let tname = value.get("type").unwrap_or(name).as_str().unwrap();
+    let tname = match value.get("type") {
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("connector type must be a string"))?,
+        None => name,
+    };
     match tname {
         "direct" => direct::from_value(value),
         "http" => http::from_value(value),

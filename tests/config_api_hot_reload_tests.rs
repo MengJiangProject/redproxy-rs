@@ -145,7 +145,34 @@ metrics:
     assert_eq!(cfg_resp["config"]["timeouts"]["idle"], 120);
     assert_eq!(cfg_resp["config"]["ioParams"]["bufferSize"], 32768);
 
-    // 3. POST /config/validate — invalid rule target
+    // 3. POST /config/validate — invalid rule target AND non-string connector/listener type must not panic
+    let mut non_str_type_cfg = cfg_resp["config"].clone();
+    non_str_type_cfg["connectors"] = json!([{ "name": "bad", "type": 42 }]);
+    let (status, val_resp) = json_request(
+        &app,
+        Method::POST,
+        "/config/validate",
+        Some(json!({ "config": non_str_type_cfg })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(val_resp["valid"], false);
+    assert!(val_resp["error"].as_str().unwrap().contains("string"));
+
+    let mut non_str_listener_cfg = cfg_resp["config"].clone();
+    non_str_listener_cfg["listeners"] =
+        json!([{ "name": "bad", "type": 42, "bind": "127.0.0.1:0" }]);
+    let (status, val_resp) = json_request(
+        &app,
+        Method::POST,
+        "/config/validate",
+        Some(json!({ "config": non_str_listener_cfg })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(val_resp["valid"], false);
+    assert!(val_resp["error"].as_str().unwrap().contains("string"));
+
     let mut bad_cfg = cfg_resp["config"].clone();
     bad_cfg["rules"] = json!([{ "target": "nonexistent" }]);
     let (status, val_resp) = json_request(

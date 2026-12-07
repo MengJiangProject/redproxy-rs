@@ -183,6 +183,7 @@ impl ProxyServer {
     }
 
     pub async fn reload_from_disk(&self) -> Result<(Config, ReloadSummary)> {
+        let _guard = self.reload_lock.lock().await;
         let path = self
             .config_path
             .as_ref()
@@ -194,7 +195,7 @@ impl ProxyServer {
         // Force-refresh listeners and file-backed credentials (TLS certs, CAs, SSH keys)
         // on explicit reload from disk even when config YAML paths are unchanged.
         let summary = self
-            .apply_config_inner(cfg.clone(), false, true, true)
+            .apply_config_locked(cfg.clone(), false, true, true)
             .await?;
         Ok((cfg, summary))
     }
@@ -205,17 +206,17 @@ impl ProxyServer {
         save: bool,
         reload: bool,
     ) -> Result<ReloadSummary> {
-        self.apply_config_inner(new_cfg, save, reload, false).await
+        let _guard = self.reload_lock.lock().await;
+        self.apply_config_locked(new_cfg, save, reload, false).await
     }
 
-    async fn apply_config_inner(
+    async fn apply_config_locked(
         &self,
         new_cfg: Config,
         save: bool,
         reload: bool,
         force_refresh: bool,
     ) -> Result<ReloadSummary> {
-        let _guard = self.reload_lock.lock().await;
         // Dry-run validation when not reloading so fixed-port sockets aren't rebound unnecessarily
         let validated = self
             .build_validated_components(&new_cfg, !reload, force_refresh)

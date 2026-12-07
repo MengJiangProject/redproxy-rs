@@ -70,65 +70,37 @@ impl Config {
                 .unwrap_or(0o600)
         };
 
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-        if let Some(dir) = parent {
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("config.yaml");
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let tmp = dir.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.yaml");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
 
-            write_config_file(&tmp, &yaml, true, {
-                #[cfg(unix)]
-                {
-                    target_mode
-                }
-                #[cfg(not(unix))]
-                {
-                    0
-                }
-            })
-            .await
-            .with_context(|| format!("write temp config {}", tmp.display()))?;
-
-            if let Err(rename_err) = tokio::fs::rename(&tmp, path).await {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                write_config_file(path, &yaml, false, {
-                    #[cfg(unix)]
-                    {
-                        target_mode
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        0
-                    }
-                })
-                .await
-                .with_context(|| {
-                    format!(
-                        "write config {} (after rename failed: {})",
-                        path.display(),
-                        rename_err
-                    )
-                })?;
+        write_config_file(&tmp, &yaml, {
+            #[cfg(unix)]
+            {
+                target_mode
             }
-        } else {
-            write_config_file(path, &yaml, false, {
-                #[cfg(unix)]
-                {
-                    target_mode
-                }
-                #[cfg(not(unix))]
-                {
-                    0
-                }
-            })
-            .await
-            .with_context(|| format!("write config {}", path.display()))?;
+            #[cfg(not(unix))]
+            {
+                0
+            }
+        })
+        .await
+        .with_context(|| format!("write temp config {}", tmp.display()))?;
+
+        if let Err(rename_err) = tokio::fs::rename(&tmp, path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(rename_err)
+                .with_context(|| format!("replace config {} atomically", path.display()));
         }
         Ok(())
     }
@@ -137,18 +109,12 @@ impl Config {
 async fn write_config_file(
     path: &Path,
     yaml: &str,
-    create_new: bool,
     #[allow(unused_variables)] target_mode: u32,
 ) -> Result<()> {
     use tokio::io::AsyncWriteExt;
 
     let mut opts = tokio::fs::OpenOptions::new();
-    opts.write(true);
-    if create_new {
-        opts.create_new(true);
-    } else {
-        opts.create(true).truncate(true);
-    }
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         // Always create with restrictive 0o600 first so secrets are never exposed via umask.
@@ -158,6 +124,7 @@ async fn write_config_file(
     let mut file = opts.open(path).await?;
     file.write_all(yaml.as_bytes()).await?;
     file.flush().await?;
+    file.sync_all().await?;
     drop(file);
 
     #[cfg(unix)]

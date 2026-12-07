@@ -81,8 +81,13 @@ pub fn from_value(value: &Value) -> Result<Box<dyn Listener>> {
     let name = value
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing listener name"))?;
-    let tname = value.get("type").and_then(Value::as_str).unwrap_or(name);
+        .ok_or_else(|| anyhow!("missing or non-string listener name"))?;
+    let tname = match value.get("type") {
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| anyhow!("listener type must be a string"))?,
+        None => name,
+    };
     match tname {
         "http" => http::from_value(value),
         "httpx" => httpx::from_value(value),
