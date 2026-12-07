@@ -704,14 +704,19 @@ fn handle_http_forward_request(ctx_lock: &mut Context, mut request: HttpRequestV
         };
 
     // Add Via header for RFC-compliant proxy chain tracking
-    let via_value = format!("1.1 {}", proxy_id);
-    let existing_via = request.header("Via", "");
-    let new_via = if existing_via.is_empty() {
-        via_value
-    } else {
-        format!("{}, {}", existing_via, via_value)
-    };
-    request.headers.push(("Via".to_string(), new_via));
+    // Fold every incoming Via field into one list and append our entry, so each hop appears once
+    let mut via: Vec<String> = Vec::new();
+    request.headers.retain(|(name, value)| {
+        if name.eq_ignore_ascii_case("Via") {
+            via.push(value.trim().to_string());
+            false
+        } else {
+            true
+        }
+    });
+    via.retain(|v| !v.is_empty());
+    via.push(format!("1.1 {}", proxy_id));
+    request.headers.push(("Via".to_string(), via.join(", ")));
 
     ctx_lock
         .set_target(target_addr)
@@ -1518,5 +1523,57 @@ mod tests {
         let out = forwarded_request(false, None).await;
         assert!(out.starts_with("GET "), "{out}");
         assert!(!out.contains("Proxy-Authorization"), "{out}");
+    }
+
+    async fn forwarded_via(incoming: &[&str]) -> Vec<(String, String)> {
+        let contexts = std::sync::Arc::new(crate::context::ContextManager::default());
+        let ctx = contexts
+            .create_context("t".to_string(), "127.0.0.1:1".parse().unwrap())
+            .await;
+        let mut request =
+            HttpRequestV1::new("GET", "http://example.com/").with_header("Host", "example.com");
+        for v in incoming {
+            request = request.with_header("Via", v);
+        }
+        let mut c = ctx.write().await;
+        handle_http_forward_request(&mut c, request).unwrap();
+        c.http_request_v1()
+            .unwrap()
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("Via"))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn forward_via_without_incoming_adds_one_entry() {
+        let via = forwarded_via(&[]).await;
+        assert_eq!(via.len(), 1, "{via:?}");
+        assert_eq!(via[0].1, format!("1.1 {}", get_proxy_id()));
+    }
+
+    #[tokio::test]
+    async fn forward_via_appends_to_incoming_without_duplicates() {
+        let via = forwarded_via(&["2.0 redproxy-a"]).await;
+        assert_eq!(
+            via,
+            vec![(
+                "Via".to_string(),
+                format!("2.0 redproxy-a, 1.1 {}", get_proxy_id())
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_via_combines_repeated_incoming_fields_in_order() {
+        let via = forwarded_via(&["1.0 a", "1.1 b, 2.0 c"]).await;
+        assert_eq!(
+            via,
+            vec![(
+                "Via".to_string(),
+                format!("1.0 a, 1.1 b, 2.0 c, 1.1 {}", get_proxy_id())
+            )]
+        );
     }
 }
