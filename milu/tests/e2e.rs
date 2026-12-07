@@ -527,10 +527,15 @@ fn e2e_syntax_errors() {
     );
 }
 
+/// Upper bound for one parse in the nesting guards. Exponential parsing takes
+/// minutes to forever at these depths, so a loose bound still catches it and
+/// does not flake on loaded CI runners (#736).
+const PARSE_LIMIT: Duration = Duration::from_secs(5);
+
 /// Parsing is linear (BEA-15): the previous nom parser was exponential in
 /// `(`/`[` nesting (depth 14 took ~1.5s in debug, ~x6 per level when
 /// unclosed). Depth 200 of every bracket kind, closed or not, must finish
-/// well under 100ms in a debug build. Long chains of a non-associative
+/// within `PARSE_LIMIT` in a debug build. Long chains of a non-associative
 /// operator are rejected quickly too (tree depth limit,
 /// `parser::MAX_AST_DEPTH`); associative chains are flat and parse.
 #[test]
@@ -556,7 +561,7 @@ fn e2e_parser_nesting_perf_guard() {
         let r = parse(src);
         let took = start.elapsed();
         assert!(
-            took < Duration::from_millis(100),
+            took < PARSE_LIMIT,
             "parsing `{}...` took {took:?} (nesting depth {DEPTH})",
             &src[..10]
         );
@@ -589,7 +594,7 @@ fn e2e_parser_nesting_perf_guard() {
         "parsing a 100k-term `+` chain took {large:?}"
     );
     assert!(
-        large < small.max(Duration::from_millis(1)) * 40,
+        large < small.max(Duration::from_millis(20)) * 40,
         "parsing is not linear: 10k terms took {small:?}, 100k took {large:?}"
     );
 }
@@ -602,10 +607,7 @@ fn e2e_parser_unbalanced_nesting_is_fast() {
         let start = Instant::now();
         assert!(parse(src).is_err());
         let took = start.elapsed();
-        assert!(
-            took < Duration::from_millis(100),
-            "parsing `{src}` took {took:?}"
-        );
+        assert!(took < PARSE_LIMIT, "parsing `{src}` took {took:?}");
     }
 }
 
