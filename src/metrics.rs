@@ -11,11 +11,14 @@ use anyhow::{Error, Result, anyhow, ensure};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Extension, Query},
+    extract::{Extension, Query, Request},
     http::{
         HeaderValue, Response, StatusCode,
-        header::{self, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE},
+        header::{
+            self, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, VARY,
+        },
     },
+    middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -85,21 +88,27 @@ impl MetricsServer {
         Ok(())
     }
 
-    pub async fn listen(self: Arc<Self>, state: Arc<ProxyServer>) -> Result<()> {
-        let api = Self::api_router(state);
+    pub fn build_router(&self, state: Arc<ProxyServer>) -> Result<Router> {
+        let cors_header =
+            HeaderValue::from_str(&self.cors).unwrap_or_else(|_| HeaderValue::from_static("*"));
+        let api = Self::api_router_with_cors(state, Some(cors_header.clone()));
 
-        let root = ui_service(self.ui.as_deref())?
+        let ui = ui_service(self.ui.as_deref())?.layer(SetResponseHeaderLayer::if_not_present(
+            ACCESS_CONTROL_ALLOW_ORIGIN,
+            cors_header,
+        ));
+
+        Ok(ui
             .nest(&self.api_prefix, api)
-            .layer(SetResponseHeaderLayer::if_not_present(
-                ACCESS_CONTROL_ALLOW_ORIGIN,
-                HeaderValue::from_str(&self.cors).unwrap_or_else(|_| HeaderValue::from_static("*")),
-            ))
             .layer(SetResponseHeaderLayer::if_not_present(
                 CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=3600"),
             ))
-            .layer(TraceLayer::new_for_http());
-        // .fallback(not_found.into_service());
+            .layer(TraceLayer::new_for_http()))
+    }
+
+    pub async fn listen(self: Arc<Self>, state: Arc<ProxyServer>) -> Result<()> {
+        let root = self.build_router(state)?;
 
         tokio::spawn(async move {
             info!("metrics server listening on {}", self.bind);
@@ -119,23 +128,99 @@ impl MetricsServer {
     }
 
     pub fn api_router(state: Arc<ProxyServer>) -> Router {
-        Router::new()
+        Self::api_router_with_cors(state, None)
+    }
+
+    fn api_router_with_cors(state: Arc<ProxyServer>, cors_header: Option<HeaderValue>) -> Router {
+        let monitoring = Router::new()
             .route("/status", get(get_status))
             .route("/live", get(get_alive))
             .route("/history", get(get_history))
             .route("/rules", get(get_rules).post(post_rules))
             .route("/metrics", get(get_metrics))
-            .route("/logrotate", post(post_logrotate))
+            .route("/logrotate", post(post_logrotate));
+
+        let monitoring = if let Some(cors) = cors_header {
+            monitoring.layer(SetResponseHeaderLayer::if_not_present(
+                ACCESS_CONTROL_ALLOW_ORIGIN,
+                cors,
+            ))
+        } else {
+            monitoring
+        };
+
+        // Config endpoints can read/write secrets (passwords, credentials, SSH keys/passphrases);
+        // enforce same-origin access and never attach wildcard CORS headers to them.
+        let config_admin = Router::new()
             .route("/config", get(get_config).put(put_config).post(put_config))
             .route("/config/validate", post(validate_config))
             .route("/config/reload", post(reload_config))
             .route("/scripts/test", post(test_script))
+            .layer(middleware::from_fn(require_same_origin))
+            .layer(SetResponseHeaderLayer::if_not_present(
+                VARY,
+                HeaderValue::from_static("Origin, Sec-Fetch-Site"),
+            ));
+
+        monitoring
+            .merge(config_admin)
             .layer(Extension(state))
             .layer(SetResponseHeaderLayer::if_not_present(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("no-store"),
             ))
     }
+}
+
+async fn require_same_origin(req: Request, next: Next) -> Response<Body> {
+    if let Some(fetch_site) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        && !matches!(fetch_site, "same-origin" | "none")
+    {
+        return forbidden_cross_origin(
+            "Cross-origin access to configuration endpoints is forbidden",
+        );
+    }
+
+    if let Some(origin) = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        let Some(host) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) else {
+            return forbidden_cross_origin("Missing Host header for origin check");
+        };
+        let Ok(parsed) = url::Url::parse(origin) else {
+            return forbidden_cross_origin("Invalid Origin header");
+        };
+        let Some(origin_host) = parsed.host_str() else {
+            return forbidden_cross_origin("Origin header missing host");
+        };
+        let origin_authority = match parsed.port() {
+            Some(port) => format!("{origin_host}:{port}"),
+            None => origin_host.to_string(),
+        };
+        let host_matches = origin_authority.eq_ignore_ascii_case(host)
+            || match (parsed.scheme(), parsed.port()) {
+                ("http", None) => format!("{origin_host}:80").eq_ignore_ascii_case(host),
+                ("https", None) => format!("{origin_host}:443").eq_ignore_ascii_case(host),
+                _ => false,
+            };
+        if !host_matches {
+            return forbidden_cross_origin(
+                "Cross-origin access to configuration endpoints is forbidden",
+            );
+        }
+    }
+
+    next.run(req).await
+}
+
+fn forbidden_cross_origin(msg: &str) -> Response<Body> {
+    let body = serde_json::json!({ "error": msg }).to_string();
+    Response::builder()
+        .status(StatusCode::FORBIDDEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
 fn ui_service(ui: Option<&str>) -> Result<Router> {

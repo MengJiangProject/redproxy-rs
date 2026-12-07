@@ -24,7 +24,7 @@ export function renderYaml(container, ctx) {
       const res = await api.validateConfig({ config: draftConfig });
       if (res.yaml) {
         editor.value = res.yaml;
-        actions.setYamlText(res.yaml);
+        actions.setYamlText(res.yaml, { userEdited: false });
         renderDiag(res);
       } else {
         renderDiag(res);

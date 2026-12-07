@@ -75,6 +75,62 @@ metrics:
     let server = Arc::new(server);
     let app = MetricsServer::api_router(server.clone());
 
+    // 0. Cross-origin requests to /api/config must be rejected with 403 and no CORS header
+    let full_router = server
+        .metrics
+        .as_ref()
+        .unwrap()
+        .build_router(server.clone())?;
+    let cross_origin_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/config")
+        .header("host", "127.0.0.1:8888")
+        .header("origin", "https://evil.example")
+        .header("sec-fetch-site", "cross-site")
+        .body(Body::empty())
+        .unwrap();
+    let cross_resp = full_router.clone().oneshot(cross_origin_req).await.unwrap();
+    assert_eq!(cross_resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        cross_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+
+    let same_origin_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/config")
+        .header("host", "127.0.0.1:8888")
+        .header("origin", "http://127.0.0.1:8888")
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::empty())
+        .unwrap();
+    let same_resp = full_router.clone().oneshot(same_origin_req).await.unwrap();
+    assert_eq!(same_resp.status(), StatusCode::OK);
+    assert!(
+        same_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+
+    // Monitoring routes keep the configured CORS header
+    let status_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/status")
+        .body(Body::empty())
+        .unwrap();
+    let status_resp = full_router.oneshot(status_req).await.unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    assert_eq!(
+        status_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+
     // 1. GET /status
     let (status, body) = json_request(&app, Method::GET, "/status", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -389,6 +445,62 @@ metrics:
     server.init().await?;
     let server = Arc::new(server);
     let app = MetricsServer::api_router(server.clone());
+
+    // 0. Cross-origin requests to /api/config must be rejected with 403 and no CORS header
+    let full_router = server
+        .metrics
+        .as_ref()
+        .unwrap()
+        .build_router(server.clone())?;
+    let cross_origin_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/config")
+        .header("host", "127.0.0.1:8888")
+        .header("origin", "https://evil.example")
+        .header("sec-fetch-site", "cross-site")
+        .body(Body::empty())
+        .unwrap();
+    let cross_resp = full_router.clone().oneshot(cross_origin_req).await.unwrap();
+    assert_eq!(cross_resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        cross_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+
+    let same_origin_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/config")
+        .header("host", "127.0.0.1:8888")
+        .header("origin", "http://127.0.0.1:8888")
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::empty())
+        .unwrap();
+    let same_resp = full_router.clone().oneshot(same_origin_req).await.unwrap();
+    assert_eq!(same_resp.status(), StatusCode::OK);
+    assert!(
+        same_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+
+    // Monitoring routes keep the configured CORS header
+    let status_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/status")
+        .body(Body::empty())
+        .unwrap();
+    let status_resp = full_router.oneshot(status_req).await.unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    assert_eq!(
+        status_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
 
     let (status, cfg_resp) = json_request(&app, Method::GET, "/config", None).await;
     assert_eq!(status, StatusCode::OK);

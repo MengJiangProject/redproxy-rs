@@ -92,6 +92,7 @@ const store = {
   serverYaml: "",
   draftConfig: null,
   yamlText: "",
+  yamlDirty: false,
   writable: true,
   configPath: null,
 };
@@ -195,6 +196,7 @@ async function loadConfig({ preserveDraftIfDirty = false } = {}) {
   if (!preserveDraftIfDirty || !wasDirty || !store.draftConfig) {
     store.draftConfig = deepClone(res.config);
     store.yamlText = store.serverYaml;
+    store.yamlDirty = false;
   }
 }
 
@@ -225,7 +227,7 @@ async function loadPageData({ quiet = false } = {}) {
     } else if (p === "yaml") {
       if (!store.serverConfig) {
         await loadConfig({ preserveDraftIfDirty: true });
-      } else if (isDirty()) {
+      } else if (isDirty() && !store.yamlDirty) {
         try {
           const res = await api.validateConfig({ config: store.draftConfig });
           if (res?.yaml) store.yamlText = res.yaml;
@@ -268,13 +270,15 @@ const actions = {
     if (rerender) renderCurrentView();
   },
 
-  setYamlText(text) {
+  setYamlText(text, { userEdited = true } = {}) {
     store.yamlText = text;
+    store.yamlDirty = Boolean(userEdited);
   },
 
   replaceDraftFromParsed(parsedConfig, canonicalYaml) {
     store.draftConfig = deepClone(parsedConfig);
     store.yamlText = canonicalYaml;
+    store.yamlDirty = false;
     updateDirtyBar();
     renderNav();
     renderCurrentView();
@@ -313,6 +317,7 @@ const actions = {
       store.serverYaml = res.yaml || "";
       store.draftConfig = deepClone(res.config);
       store.yamlText = store.serverYaml;
+      store.yamlDirty = false;
       await loadStatus();
       if (store.page === "rules") store.liveRules = await api.getRules();
 
@@ -346,6 +351,7 @@ const actions = {
       store.serverYaml = res.yaml || "";
       store.draftConfig = deepClone(res.config);
       store.yamlText = store.serverYaml;
+      store.yamlDirty = false;
       await loadStatus();
       toast(t("config.appliedOk"), "ok");
       if (res.summary?.restartRequired?.length) {
@@ -379,7 +385,7 @@ const actions = {
         const res = await api.getConfig();
         if (res?.yaml) {
           store.serverYaml = res.yaml;
-          store.yamlText = res.yaml;
+          if (!store.yamlDirty) store.yamlText = res.yaml;
         }
       } catch {}
       await loadStatus();
@@ -395,6 +401,7 @@ const actions = {
     if (!store.serverConfig) return;
     store.draftConfig = deepClone(store.serverConfig);
     store.yamlText = store.serverYaml;
+    store.yamlDirty = false;
     renderChrome();
     renderCurrentView();
   },
@@ -406,6 +413,7 @@ const actions = {
       store.serverYaml = res.yaml || "";
       store.draftConfig = deepClone(res.config);
       store.yamlText = store.serverYaml;
+      store.yamlDirty = false;
       await loadStatus();
       toast(t("config.reloadedDisk"), "ok");
       renderChrome();
