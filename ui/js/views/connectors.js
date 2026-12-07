@@ -640,6 +640,12 @@ function openConnectorEditor({ initialItem, existingNames, allConnectors, featur
           errorBox.replaceChildren(el("div", { class: "alert alert-err" }, t("connectors.duplicateName")));
           return;
         }
+        if (result.tls?.auth && (!result.tls.auth.cert || !result.tls.auth.key)) {
+          errorBox.replaceChildren(
+            el("div", { class: "alert alert-err" }, "Client certificate and key paths (tls.auth.cert, tls.auth.key) are required when client mTLS is enabled."),
+          );
+          return;
+        }
         onSave(result);
         closeModal();
       },

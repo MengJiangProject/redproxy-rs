@@ -370,6 +370,11 @@ const actions = {
       );
       if (store.serverConfig) store.serverConfig.rules = deepClone(canonicalRules);
       store.draftConfig.rules = deepClone(canonicalRules);
+      // Keep cached YAML synchronized with the updated rules without discarding unrelated draft edits.
+      try {
+        const res = await api.getConfig();
+        if (res?.yaml) store.yamlText = res.yaml;
+      } catch {}
       await loadStatus();
       toast(t("config.appliedOk"), "ok");
       renderChrome();

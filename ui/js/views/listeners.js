@@ -330,6 +330,12 @@ function openListenerEditor({ initialItem, existingNames, features, onSave }) {
           errorBox.replaceChildren(el("div", { class: "alert alert-err" }, t("listeners.duplicateName")));
           return;
         }
+        if (result.tls?.client && !result.tls.client.ca) {
+          errorBox.replaceChildren(
+            el("div", { class: "alert alert-err" }, "Client CA path (tls.client.ca) is required when client certificate verification is enabled."),
+          );
+          return;
+        }
         onSave(result);
         closeModal();
       },

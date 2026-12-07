@@ -459,3 +459,119 @@ metrics:
 
     Ok(())
 }
+
+#[cfg(feature = "quic")]
+#[tokio::test]
+async fn test_live_quic_listener_same_port_hot_reload_with_active_connection() -> Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = TempDir::new()?;
+
+    // Generate self-signed cert for QUIC listener
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let cert_path = dir.path().join("server.crt");
+    let key_path = dir.path().join("server.key");
+    tokio::fs::write(&cert_path, cert.cert.pem()).await?;
+    tokio::fs::write(&key_path, cert.signing_key.serialize_pem()).await?;
+
+    let metrics_port = free_port().await;
+    let quic_port = {
+        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        s.local_addr()?.port()
+    };
+
+    let make_yaml = |bbr: bool, idle: u64| {
+        format!(
+            r#"
+listeners:
+  - name: quic-main
+    type: quic
+    bind: "127.0.0.1:{quic_port}"
+    bbr: {bbr}
+    tls:
+      cert: "{}"
+      key: "{}"
+connectors:
+  - name: direct
+    type: direct
+rules:
+  - target: direct
+timeouts:
+  idle: {idle}
+  udp: {idle}
+metrics:
+  bind: "127.0.0.1:{metrics_port}"
+  ui: null
+"#,
+            cert_path.display(),
+            key_path.display()
+        )
+    };
+
+    let cfg_path = dir.path().join("config.yaml");
+    tokio::fs::write(&cfg_path, make_yaml(true, 100)).await?;
+
+    let server = ProxyServer::from_config_file(cfg_path.to_str().unwrap()).await?;
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    // Wait for metrics API
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", metrics_port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Establish an active QUIC connection and keep it open across hot reload
+    let mut tls_cfg = redproxy_rs::common::tls::TlsClientConfig::default();
+    tls_cfg.insecure = true;
+    tls_cfg.init()?;
+    let quinn_client_cfg = redproxy_rs::common::quic::create_quic_client(&tls_cfg, true)?;
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    client_ep.set_default_client_config(quinn_client_cfg);
+
+    let active_conn = client_ep
+        .connect(([127, 0, 0, 1], quic_port).into(), "localhost")?
+        .await?;
+
+    // Hot-reload same QUIC listener on same port with updated bbr + idle timeout while active_conn is open!
+    let payload = json!({
+        "yaml": make_yaml(false, 250),
+        "save": true,
+        "reload": true
+    })
+    .to_string();
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", metrics_port)).await?;
+    let req = format!(
+        "PUT /api/config HTTP/1.1\r\nHost: 127.0.0.1:{metrics_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream.write_all(req.as_bytes()).await?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await?;
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "QUIC same-port hot reload must succeed even with an active connection, got: {resp}"
+    );
+
+    // Original connection must still be alive, AND a new QUIC connection must succeed on the same port
+    assert!(
+        active_conn.close_reason().is_none(),
+        "existing QUIC connection should stay alive across same-port hot reload"
+    );
+    let second_conn = client_ep
+        .connect(([127, 0, 0, 1], quic_port).into(), "localhost")?
+        .await?;
+    assert!(second_conn.close_reason().is_none());
+
+    active_conn.close(0u32.into(), b"done");
+    second_conn.close(0u32.into(), b"done");
+    server_task.abort();
+    Ok(())
+}

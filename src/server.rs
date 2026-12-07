@@ -504,8 +504,14 @@ impl ProxyServer {
         removed.sort();
         unchanged.sort();
 
-        // Stop removed and updated listeners, keeping references for rollback if rebind fails
+        // Stop removed and updated listeners, keeping references for rollback if rebind fails.
+        // For QUIC/HTTP3 listeners, preserve active endpoints keyed by bind address so a
+        // replacement (or rollback) on the same port reconfigures the socket in-place even while
+        // established QUIC connections are still running.
         let mut stopped_old: Vec<(String, Arc<dyn Listener>, serde_yaml_ng::Value)> = Vec::new();
+        #[cfg(feature = "quic")]
+        let mut reusable_quic: HashMap<std::net::SocketAddr, quinn::Endpoint> = HashMap::new();
+
         for name in removed.iter().chain(updated.iter()) {
             if let Some(old) = runtime.active_listeners.remove(name) {
                 old.cancel.cancel();
@@ -513,12 +519,16 @@ impl ProxyServer {
                     warn!("Error shutting down listener {}: {}", name, e);
                 }
                 let _ = tokio::time::timeout(Duration::from_millis(200), old.task).await;
+                #[cfg(feature = "quic")]
+                if let Some((addr, ep)) = old.listener.take_quic_endpoint().await {
+                    reusable_quic.insert(addr, ep);
+                }
                 stopped_old.push((name.clone(), old.listener, old.raw_config));
             }
         }
 
         if !stopped_old.is_empty() {
-            // Give spawned accept loops a brief moment to drop sockets cleanly before rebind
+            // Give spawned accept loops a brief moment to drop TCP/UDP sockets cleanly before rebind
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
 
@@ -534,6 +544,13 @@ impl ProxyServer {
                 .get(name)
                 .cloned()
                 .unwrap_or(serde_yaml_ng::Value::Null);
+
+            #[cfg(feature = "quic")]
+            if let Some(addr) = listener.quic_bind_addr()
+                && let Some(ep) = reusable_quic.remove(&addr)
+            {
+                listener.set_reused_quic_endpoint(addr, ep).await;
+            }
 
             let mut attempt_result = Err(anyhow!("not attempted"));
             for attempt in 0..4 {
@@ -568,6 +585,10 @@ impl ProxyServer {
                     started_new.push(name.clone());
                 }
                 Err(e) => {
+                    #[cfg(feature = "quic")]
+                    if let Some((addr, ep)) = listener.take_quic_endpoint().await {
+                        reusable_quic.insert(addr, ep);
+                    }
                     start_err = Some(e.context(format!("Failed to start listener {}", name)));
                     break;
                 }
@@ -581,6 +602,10 @@ impl ProxyServer {
                     active.cancel.cancel();
                     let _ = active.listener.shutdown().await;
                     let _ = tokio::time::timeout(Duration::from_millis(150), active.task).await;
+                    #[cfg(feature = "quic")]
+                    if let Some((addr, ep)) = active.listener.take_quic_endpoint().await {
+                        reusable_quic.insert(addr, ep);
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -588,6 +613,12 @@ impl ProxyServer {
             // Restore previously running listeners
             let old_timeouts = self.timeouts.read().await.clone();
             for (name, listener, raw) in stopped_old {
+                #[cfg(feature = "quic")]
+                if let Some(addr) = listener.quic_bind_addr()
+                    && let Some(ep) = reusable_quic.remove(&addr)
+                {
+                    listener.set_reused_quic_endpoint(addr, ep).await;
+                }
                 match spawn_active_listener(
                     listener,
                     raw,

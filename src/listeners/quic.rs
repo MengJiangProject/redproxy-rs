@@ -19,6 +19,12 @@ use crate::context::ContextManager;
 use crate::context::{ContextRef, make_buffered_stream};
 use crate::listeners::Listener;
 
+#[derive(Default, Debug)]
+struct QuicEndpointState {
+    reused: Option<(SocketAddr, Endpoint)>,
+    active: Option<(SocketAddr, Endpoint, tokio::task::JoinHandle<()>)>,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct QuicListener {
@@ -29,6 +35,8 @@ pub struct QuicListener {
     bbr: bool,
     #[serde(default)]
     auth: AuthData,
+    #[serde(skip)]
+    endpoint_state: Arc<tokio::sync::Mutex<QuicEndpointState>>,
 }
 
 fn default_bbr() -> bool {
@@ -64,9 +72,20 @@ impl Listener for QuicListener {
             let transport = Arc::get_mut(&mut cfg.transport).unwrap();
             transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
         }
-        let endpoint = Endpoint::server(cfg, self.bind).with_context(|| "quic_listen")?;
+        let endpoint = {
+            let mut state = self.endpoint_state.lock().await;
+            if let Some((addr, ep)) = state.reused.take()
+                && addr == self.bind
+            {
+                ep.set_server_config(Some(cfg));
+                ep
+            } else {
+                Endpoint::server(cfg, self.bind).with_context(|| "quic_listen")?
+            }
+        };
+        let ep_for_state = endpoint.clone();
         let listener = self.clone();
-        tokio::spawn(async move {
+        let accept_handle = tokio::spawn(async move {
             if let Err(e) = listener
                 .accept(endpoint, contexts, timeouts, queue, shutdown)
                 .await
@@ -74,7 +93,28 @@ impl Listener for QuicListener {
                 tracing::error!("QUIC listener accept error: {} cause: {:?}", e, e.source());
             }
         });
+        self.endpoint_state.lock().await.active = Some((self.bind, ep_for_state, accept_handle));
         Ok(())
+    }
+
+    fn quic_bind_addr(&self) -> Option<SocketAddr> {
+        Some(self.bind)
+    }
+
+    async fn take_quic_endpoint(&self) -> Option<(SocketAddr, Endpoint)> {
+        let (active, reused) = {
+            let mut state = self.endpoint_state.lock().await;
+            (state.active.take(), state.reused.take())
+        };
+        if let Some((addr, ep, handle)) = active {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), handle).await;
+            return Some((addr, ep));
+        }
+        reused
+    }
+
+    async fn set_reused_quic_endpoint(&self, addr: SocketAddr, ep: Endpoint) {
+        self.endpoint_state.lock().await.reused = Some((addr, ep));
     }
 }
 impl QuicListener {

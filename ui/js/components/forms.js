@@ -267,7 +267,7 @@ export function buildTlsServerSection(initialTls, { required = false } = {}) {
         cert: cert.input.value.trim(),
         key: key.input.value.trim(),
       };
-      if (clientEnable.input.checked && clientCa.input.value.trim()) {
+      if (clientEnable.input.checked) {
         out.client = {
           ca: clientCa.input.value.trim(),
           required: clientRequired.input.checked,
@@ -369,7 +369,7 @@ export function buildTlsClientSection(initialTls, { required = false } = {}) {
           tls_1_3: tls13.input.checked,
         };
       }
-      if (authEnable.input.checked && authCert.input.value.trim() && authKey.input.value.trim()) {
+      if (authEnable.input.checked) {
         out.auth = {
           cert: authCert.input.value.trim(),
           key: authKey.input.value.trim(),
