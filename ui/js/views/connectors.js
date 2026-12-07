@@ -230,14 +230,21 @@ function openConnectorEditor({ initialItem, existingNames, allConnectors, featur
       const portF = numberField({ label: t("connectors.port"), value: item.port ?? 443, min: 1, max: 65535 });
 
       const protoObj = item.protocol || { type: "http/1.1", keep_alive: true };
+      const protoOptions = [
+        { value: "http/1.1", label: "HTTP/1.1 (http/1.1)" },
+        { value: "h2", label: "HTTP/2 (h2 — CONNECT streams)" },
+        { value: "h3", label: "HTTP/3 over QUIC (h3 — requires TLS)" },
+      ];
+      if (protoObj.type === "http1-over-quic") {
+        protoOptions.push({
+          value: "http1-over-quic",
+          label: "HTTP/1.1 over QUIC (http1-over-quic — legacy)",
+        });
+      }
       const protoType = selectField({
         label: "HTTP Protocol (protocol.type)",
         value: protoObj.type || "http/1.1",
-        options: [
-          { value: "http/1.1", label: "HTTP/1.1 (http/1.1)" },
-          { value: "h2", label: "HTTP/2 (h2 — CONNECT streams)" },
-          { value: "h3", label: "HTTP/3 over QUIC (h3 — requires TLS)" },
-        ],
+        options: protoOptions,
       });
 
       const protoSubHost = el("div", { class: "form-stack" });
@@ -267,6 +274,22 @@ function openConnectorEditor({ initialItem, existingNames, allConnectors, featur
             if (mf !== undefined) settings.max_frame_size = mf;
             if (iw !== undefined) settings.initial_window_size = iw;
             if (Object.keys(settings).length > 0) out.settings = settings;
+            return out;
+          };
+        } else if (pt === "http1-over-quic") {
+          const ka = checkboxField({ title: "Keep-Alive (protocol.keep_alive)", checked: protoObj.keep_alive ?? true });
+          const maxBi = numberField({ label: "quic.max_bi_streams", value: protoObj.quic?.max_bi_streams, min: 1, placeholder: "100" });
+          const idleT = textField({ label: "quic.max_idle_timeout", value: protoObj.quic?.max_idle_timeout || "", placeholder: "30s", mono: true });
+          const kaInt = textField({ label: "quic.keep_alive_interval", value: protoObj.quic?.keep_alive_interval || "", placeholder: "15s", mono: true });
+          protoSubHost.replaceChildren(ka.node, el("div", { class: "form-grid" }, maxBi.node, idleT.node, kaInt.node));
+          collectProto = () => {
+            const out = { type: "http1-over-quic", keep_alive: ka.input.checked };
+            const quic = {};
+            const mb = parseOptionalInt(maxBi.input.value);
+            if (mb !== undefined) quic.max_bi_streams = mb;
+            if (idleT.input.value.trim()) quic.max_idle_timeout = idleT.input.value.trim();
+            if (kaInt.input.value.trim()) quic.keep_alive_interval = kaInt.input.value.trim();
+            if (Object.keys(quic).length > 0) out.quic = quic;
             return out;
           };
         } else {

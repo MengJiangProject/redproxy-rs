@@ -363,7 +363,14 @@ const actions = {
       }));
       const liveRules = await api.postRules(cleanRules, { persist: store.saveToDisk && store.writable });
       store.liveRules = liveRules;
-      await loadConfig({ preserveDraftIfDirty: false });
+      // Update ONLY the rules baseline in serverConfig and draftConfig so unrelated pending
+      // edits (listeners, connectors, settings) are preserved instead of being discarded.
+      const canonicalRules = cleanRules.map((r) =>
+        r.filter ? { filter: r.filter, target: r.target } : { target: r.target },
+      );
+      if (store.serverConfig) store.serverConfig.rules = deepClone(canonicalRules);
+      store.draftConfig.rules = deepClone(canonicalRules);
+      await loadStatus();
       toast(t("config.appliedOk"), "ok");
       renderChrome();
       renderCurrentView();

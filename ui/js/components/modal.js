@@ -8,7 +8,63 @@ const footerEl = () => document.getElementById("modal-footer");
 const closeBtn = () => document.getElementById("modal-close-btn");
 
 let initialized = false;
-let currentOnClose = null;
+let currentModal = null;
+const modalStack = [];
+
+function captureCurrentModal() {
+  if (!currentModal) return null;
+  const bodyFrag = document.createDocumentFragment();
+  bodyFrag.append(...bodyEl().childNodes);
+  const footerFrag = document.createDocumentFragment();
+  footerFrag.append(...footerEl().childNodes);
+  return {
+    title: currentModal.title,
+    size: currentModal.size,
+    lightDismiss: currentModal.lightDismiss,
+    onClose: currentModal.onClose,
+    bodyFrag,
+    footerFrag,
+    footerHidden: footerEl().hidden,
+  };
+}
+
+function mountModalState(state) {
+  const dlg = dialog();
+  dlg.dataset.size = state.size || "md";
+  dlg.setAttribute("closedby", state.lightDismiss ? "any" : "closerequest");
+  titleEl().textContent = state.title || "";
+
+  const b = bodyEl();
+  b.replaceChildren();
+  if (state.bodyFrag) {
+    b.append(state.bodyFrag);
+  } else if (state.body instanceof Node) {
+    b.append(state.body);
+  } else if (Array.isArray(state.body)) {
+    b.append(...state.body.filter(Boolean));
+  } else if (typeof state.body === "string") {
+    b.textContent = state.body;
+  }
+
+  const f = footerEl();
+  f.replaceChildren();
+  if (state.footerFrag) {
+    f.hidden = state.footerHidden;
+    f.append(state.footerFrag);
+  } else if (state.footer && state.footer.length) {
+    f.hidden = false;
+    f.append(...state.footer.filter(Boolean));
+  } else {
+    f.hidden = true;
+  }
+
+  currentModal = {
+    title: state.title || "",
+    size: state.size || "md",
+    lightDismiss: Boolean(state.lightDismiss),
+    onClose: state.onClose || null,
+  };
+}
 
 function ensureInit() {
   if (initialized) return;
@@ -17,10 +73,18 @@ function ensureInit() {
 
   closeBtn().addEventListener("click", () => closeModal());
   dlg.addEventListener("close", () => {
-    const cb = currentOnClose;
-    currentOnClose = null;
+    const closing = currentModal;
+    currentModal = null;
     dlg.returnValue = "";
-    if (cb) cb();
+
+    // Restore parent modal if a nested modal (e.g. Script Tester inside Connector Editor) closed
+    if (modalStack.length > 0) {
+      const parent = modalStack.pop();
+      mountModalState(parent);
+      dlg.showModal();
+    }
+
+    if (closing?.onClose) closing.onClose();
   });
 
   // Fallback for browsers without <dialog closedby="any">
@@ -45,38 +109,31 @@ function ensureInit() {
 export function openModal({ title, body, footer = [], size = "md", lightDismiss = true, onClose = null }) {
   ensureInit();
   const dlg = dialog();
-  if (dlg.open) dlg.close();
 
-  dlg.dataset.size = size;
-  dlg.setAttribute("closedby", lightDismiss ? "any" : "closerequest");
-  titleEl().textContent = title || "";
-
-  const b = bodyEl();
-  b.replaceChildren();
-  if (body instanceof Node) {
-    b.append(body);
-  } else if (Array.isArray(body)) {
-    b.append(...body.filter(Boolean));
-  } else if (typeof body === "string") {
-    b.textContent = body;
+  if (dlg.open && currentModal) {
+    // Preserve the active parent modal (including live DOM inputs and listeners) on the stack
+    modalStack.push(captureCurrentModal());
   }
 
-  const f = footerEl();
-  f.replaceChildren();
-  if (footer && footer.length) {
-    f.hidden = false;
-    f.append(...footer.filter(Boolean));
-  } else {
-    f.hidden = true;
+  mountModalState({ title, body, footer, size, lightDismiss, onClose });
+  if (!dlg.open) {
+    dlg.showModal();
   }
-
-  currentOnClose = onClose;
-  dlg.showModal();
 }
 
 export function closeModal() {
   const dlg = dialog();
-  if (dlg && dlg.open) dlg.close();
+  if (!dlg || !dlg.open) return;
+
+  if (modalStack.length > 0) {
+    const closing = currentModal;
+    const parent = modalStack.pop();
+    mountModalState(parent);
+    if (closing?.onClose) closing.onClose();
+    return;
+  }
+
+  dlg.close();
 }
 
 export function confirmDialog({ title, message, warning = "", confirmText, danger = false }) {

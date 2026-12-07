@@ -72,6 +72,12 @@ impl Default for LoadBalanceConnector {
     }
 }
 
+impl LoadBalanceConnector {
+    pub fn target_connectors(&self) -> &[String] {
+        &self.connectors
+    }
+}
+
 pub fn from_value(value: &serde_yaml_ng::Value) -> Result<ConnectorRef> {
     let ret: LoadBalanceConnector =
         serde_yaml_ng::from_value(value.clone()).context("parse loadbalance connector config")?;

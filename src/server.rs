@@ -173,7 +173,7 @@ impl ProxyServer {
     }
 
     pub async fn validate_config(&self, cfg: &Config) -> Result<ValidationReport> {
-        let validated = self.build_validated_components(cfg).await?;
+        let validated = self.build_validated_components(cfg, true).await?;
         Ok(ValidationReport {
             restart_required: validated.restart_required,
             warnings: validated.warnings,
@@ -200,7 +200,8 @@ impl ProxyServer {
         reload: bool,
     ) -> Result<ReloadSummary> {
         let _guard = self.reload_lock.lock().await;
-        let validated = self.build_validated_components(&new_cfg).await?;
+        // Dry-run validation when not reloading so fixed-port sockets aren't rebound unnecessarily
+        let validated = self.build_validated_components(&new_cfg, !reload).await?;
 
         let old_cfg = self.current_config.read().await.clone();
         let mut summary = ReloadSummary {
@@ -215,7 +216,24 @@ impl ProxyServer {
         };
 
         if reload {
-            // 1. Hot-reload listeners first (binding ports is the only step that can fail at runtime)
+            // 1. Prepare replacement access log BEFORE mutating any live state, so a failure to
+            //    open the new log file leaves listeners, timeouts, connectors, and rules untouched.
+            let access_log_changed = old_cfg.access_log != new_cfg.access_log;
+            let prepared_access_log = if access_log_changed {
+                match new_cfg.access_log.clone() {
+                    Some(mut log) => {
+                        log.init()
+                            .await
+                            .context("Failed to initialize access log")?;
+                        Some(Some(Arc::new(log)))
+                    }
+                    None => Some(None),
+                }
+            } else {
+                None
+            };
+
+            // 2. Hot-reload listeners (binding ports can fail at runtime; rolls back on error)
             let timeouts_affect_listeners = old_cfg.timeouts.idle != new_cfg.timeouts.idle
                 || old_cfg.timeouts.udp != new_cfg.timeouts.udp;
 
@@ -232,66 +250,59 @@ impl ProxyServer {
             summary.listeners_removed = removed;
             summary.listeners_unchanged = unchanged;
 
-            // 2. Update timeouts and I/O params
+            // 3. Atomically swap rules and connectors (reusing unchanged connectors)
+            let fresh_rules = rules::from_config(&new_cfg.rules)?;
+            self.rules_manager
+                .set_rules(fresh_rules, &validated.connectors)
+                .await?;
+            let (old_connectors, active_connectors) = {
+                let mut guard = self.connectors.write().await;
+                let old = std::mem::replace(&mut *guard, validated.connectors);
+                (old, guard.clone())
+            };
+
+            // 4. Commit timeouts, I/O params, metrics history size, and prepared access log
             *self.timeouts.write().await = new_cfg.timeouts.clone();
             self.contexts.set_default_timeout(new_cfg.timeouts.idle);
             *self.io_params.write().await = new_cfg.io_params.clone();
 
-            // 3. Hot-update metrics history size if configured
             #[cfg(feature = "metrics")]
             if let Some(m) = &new_cfg.metrics {
                 self.contexts.set_history_size(m.history_size);
             }
 
-            // 4. Hot-reload access log if changed
-            if old_cfg.access_log != new_cfg.access_log {
-                match new_cfg.access_log.clone() {
-                    Some(mut log) => {
-                        log.init()
-                            .await
-                            .context("Failed to initialize access log")?;
-                        self.contexts.set_access_log(Some(Arc::new(log))).await;
-                    }
-                    None => {
-                        self.contexts.set_access_log(None).await;
-                    }
-                }
+            if let Some(new_log) = prepared_access_log {
+                self.contexts.set_access_log(new_log).await;
                 summary.access_log_updated = true;
             }
 
-            // 5. Atomically swap rules and connectors, then shut down old connectors
-            let fresh_rules = rules::from_config(&new_cfg.rules)?;
-            self.rules_manager
-                .set_rules(fresh_rules, &validated.connectors)
-                .await?;
-            let old_connectors = {
-                let mut guard = self.connectors.write().await;
-                std::mem::replace(&mut *guard, validated.connectors)
-            };
-            for connector in old_connectors.values() {
-                if let Err(e) = connector.shutdown().await {
-                    warn!(
-                        "Error shutting down old connector {}: {}",
-                        connector.name(),
-                        e
-                    );
+            // 5. Shut down only connectors that were actually replaced or removed
+            for (name, old_conn) in old_connectors {
+                let reused = active_connectors
+                    .get(&name)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &old_conn));
+                if !reused && let Err(e) = old_conn.shutdown().await {
+                    warn!("Error shutting down old connector {}: {}", name, e);
                 }
             }
 
             *self.current_config.write().await = new_cfg.clone();
         }
 
+        // Save to disk when requested. When reload == false, keep `self.current_config`
+        // unchanged so the live runtime baseline remains accurate for subsequent reloads.
         if save && let Some(path) = &self.config_path {
             new_cfg.save(path).await?;
-            if !reload {
-                *self.current_config.write().await = new_cfg;
-            }
         }
 
         Ok(summary)
     }
 
-    async fn build_validated_components(&self, cfg: &Config) -> Result<ValidatedComponents> {
+    async fn build_validated_components(
+        &self,
+        cfg: &Config,
+        dry_run: bool,
+    ) -> Result<ValidatedComponents> {
         let mut listeners = listeners::from_config(&cfg.listeners)?;
         let mut listener_raw = HashMap::with_capacity(cfg.listeners.len());
         for val in &cfg.listeners {
@@ -309,11 +320,56 @@ impl ProxyServer {
         }
 
         let mut connectors = connectors::from_config(&cfg.connectors)?;
-        for c in connectors.values_mut() {
-            if let Some(connector_mut) = Arc::get_mut(c) {
-                connector_mut.init().await.with_context(|| {
-                    format!("Failed to initialize connector {}", connector_mut.name())
-                })?;
+        if dry_run {
+            for c in connectors.values_mut() {
+                if let Some(connector_mut) = Arc::get_mut(c) {
+                    connector_mut.validate_dry_run().await.with_context(|| {
+                        format!("Failed to validate connector {}", connector_mut.name())
+                    })?;
+                }
+            }
+        } else {
+            // Reuse unchanged non-LoadBalance connectors so fixed-port QUIC endpoints
+            // do not collide with themselves and connection pools stay warm.
+            let old_raw: HashMap<String, serde_yaml_ng::Value> = self
+                .current_config
+                .read()
+                .await
+                .connectors
+                .iter()
+                .filter_map(|v| {
+                    v.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| (n.to_owned(), v.clone()))
+                })
+                .collect();
+            let new_raw: HashMap<String, serde_yaml_ng::Value> = cfg
+                .connectors
+                .iter()
+                .filter_map(|v| {
+                    v.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| (n.to_owned(), v.clone()))
+                })
+                .collect();
+            let live_connectors = self.connectors.read().await.clone();
+
+            for (name, c) in connectors.iter_mut() {
+                let is_lb = (c.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<crate::connectors::loadbalance::LoadBalanceConnector>()
+                    .is_some();
+                if !is_lb
+                    && old_raw.get(name) == new_raw.get(name)
+                    && let Some(existing) = live_connectors.get(name)
+                {
+                    *c = existing.clone();
+                    continue;
+                }
+                if let Some(connector_mut) = Arc::get_mut(c) {
+                    connector_mut.init().await.with_context(|| {
+                        format!("Failed to initialize connector {}", connector_mut.name())
+                    })?;
+                }
             }
         }
 
@@ -1013,13 +1069,39 @@ impl ProxyServer {
 }
 
 fn setup_connector_registry_for(connectors: &ConnectorRegistry) -> Result<()> {
+    // Exclude LoadBalanceConnector instances from the stored registry so no Arc reference
+    // cycle (`Arc<LoadBalanceConnector> -> OnceLock -> ConnectorRegistry -> Arc<LoadBalanceConnector>`)
+    // is ever created. Validate LB->LB recursion explicitly first.
+    let mut non_lb_registry = HashMap::with_capacity(connectors.len());
+    for (name, connector) in connectors {
+        let is_lb = (connector.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<crate::connectors::loadbalance::LoadBalanceConnector>()
+            .is_some();
+        if !is_lb {
+            non_lb_registry.insert(name.clone(), connector.clone());
+        }
+    }
+
     for connector in connectors.values() {
         if let Some(lb_connector) = (connector.as_ref() as &dyn std::any::Any)
             .downcast_ref::<crate::connectors::loadbalance::LoadBalanceConnector>(
         ) {
+            for target_name in lb_connector.target_connectors() {
+                if let Some(target_connector) = connectors.get(target_name)
+                    && (target_connector.as_ref() as &dyn std::any::Any)
+                        .downcast_ref::<crate::connectors::loadbalance::LoadBalanceConnector>()
+                        .is_some()
+                {
+                    return Err(anyhow!(
+                        "LoadBalance connector '{}' cannot use another LoadBalance connector '{}' as target",
+                        connector.name(),
+                        target_name
+                    ));
+                }
+            }
             lb_connector
                 .registry
-                .set(connectors.clone())
+                .set(non_lb_registry.clone())
                 .map_err(|_| anyhow!("LoadBalance connector registry already initialized"))?;
         }
     }

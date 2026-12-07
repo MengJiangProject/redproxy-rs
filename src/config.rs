@@ -61,6 +61,15 @@ impl Config {
 
     pub async fn save(&self, path: &Path) -> Result<()> {
         let yaml = self.to_yaml_string()?;
+        #[cfg(unix)]
+        let target_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::metadata(path)
+                .await
+                .map(|m| m.permissions().mode() & 0o7777)
+                .unwrap_or(0o600)
+        };
+
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(dir) = parent {
             let file_name = path
@@ -72,12 +81,34 @@ impl Config {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let tmp = dir.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
-            tokio::fs::write(&tmp, &yaml)
-                .await
-                .with_context(|| format!("write temp config {}", tmp.display()))?;
+
+            write_config_file(&tmp, &yaml, true, {
+                #[cfg(unix)]
+                {
+                    target_mode
+                }
+                #[cfg(not(unix))]
+                {
+                    0
+                }
+            })
+            .await
+            .with_context(|| format!("write temp config {}", tmp.display()))?;
+
             if let Err(rename_err) = tokio::fs::rename(&tmp, path).await {
                 let _ = tokio::fs::remove_file(&tmp).await;
-                tokio::fs::write(path, &yaml).await.with_context(|| {
+                write_config_file(path, &yaml, false, {
+                    #[cfg(unix)]
+                    {
+                        target_mode
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        0
+                    }
+                })
+                .await
+                .with_context(|| {
                     format!(
                         "write config {} (after rename failed: {})",
                         path.display(),
@@ -86,12 +117,55 @@ impl Config {
                 })?;
             }
         } else {
-            tokio::fs::write(path, &yaml)
-                .await
-                .with_context(|| format!("write config {}", path.display()))?;
+            write_config_file(path, &yaml, false, {
+                #[cfg(unix)]
+                {
+                    target_mode
+                }
+                #[cfg(not(unix))]
+                {
+                    0
+                }
+            })
+            .await
+            .with_context(|| format!("write config {}", path.display()))?;
         }
         Ok(())
     }
+}
+
+async fn write_config_file(
+    path: &Path,
+    yaml: &str,
+    create_new: bool,
+    #[allow(unused_variables)] target_mode: u32,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true);
+    if create_new {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        // Always create with restrictive 0o600 first so secrets are never exposed via umask.
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(path).await?;
+    file.write_all(yaml.as_bytes()).await?;
+    file.flush().await?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(target_mode)).await?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

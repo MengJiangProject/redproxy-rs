@@ -437,12 +437,16 @@ handler!(put_config(
         .apply_config(cfg.clone(), save, reload)
         .await
         .map_err(MyError::bad_request)?;
-    let current = state.current_config().await;
-    let yaml = current.to_yaml_string().map_err(MyError::internal)?;
+    let returned = if reload {
+        state.current_config().await
+    } else {
+        cfg
+    };
+    let yaml = returned.to_yaml_string().map_err(MyError::internal)?;
     Ok(Json(PutConfigResponse {
         saved: save,
         reloaded: reload,
-        config: current,
+        config: returned,
         yaml,
         summary,
     }))

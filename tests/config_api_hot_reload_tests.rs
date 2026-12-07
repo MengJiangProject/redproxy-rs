@@ -321,3 +321,141 @@ metrics:
     server_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn test_review_regressions_permissions_save_only_access_log_and_quic_validate() -> Result<()>
+{
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = TempDir::new()?;
+    let cfg_path = dir.path().join("config.yaml");
+    let log_dir = dir.path().join("not-a-file");
+    let valid_log = dir.path().join("real-access.log");
+    tokio::fs::create_dir(&log_dir).await?;
+
+    let p1 = free_port().await;
+
+    #[cfg(feature = "quic")]
+    let quic_bind_port = {
+        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        s.local_addr()?.port()
+    };
+
+    #[cfg(feature = "quic")]
+    let quic_connector_yaml = format!(
+        r#"  - name: quic-fixed
+    type: quic
+    server: 127.0.0.1
+    port: 4433
+    bind: "127.0.0.1:{quic_bind_port}"
+    tls:
+      insecure: true
+"#
+    );
+    #[cfg(not(feature = "quic"))]
+    let quic_connector_yaml = String::new();
+
+    let initial_yaml = format!(
+        r#"
+listeners:
+  - name: http1
+    type: http
+    bind: "127.0.0.1:{p1}"
+connectors:
+  - name: direct
+    type: direct
+{quic_connector_yaml}  - name: lb
+    type: loadbalance
+    connectors:
+      - direct
+    algorithm: roundRobin
+rules:
+  - target: lb
+timeouts:
+  idle: 100
+  udp: 100
+metrics:
+  bind: "127.0.0.1:0"
+"#
+    );
+    tokio::fs::write(&cfg_path, &initial_yaml).await?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).await?;
+    }
+
+    let mut server = ProxyServer::from_config_file(cfg_path.to_str().unwrap()).await?;
+    server.init().await?;
+    let server = Arc::new(server);
+    let app = MetricsServer::api_router(server.clone());
+
+    let (status, cfg_resp) = json_request(&app, Method::GET, "/config", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let base_cfg = cfg_resp["config"].clone();
+
+    // 1. Validate with active fixed-port QUIC connector and LoadBalance connector must succeed
+    let (status, val_resp) = json_request(
+        &app,
+        Method::POST,
+        "/config/validate",
+        Some(json!({ "config": base_cfg })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(val_resp["valid"], true, "validation failed: {val_resp}");
+
+    // 2. AccessLog path pointing at a directory must fail cleanly without mutating live timeouts
+    let mut bad_log_cfg = base_cfg.clone();
+    bad_log_cfg["timeouts"]["idle"] = json!(999);
+    bad_log_cfg["accessLog"] = json!({
+        "path": log_dir.to_str().unwrap(),
+        "format": "json"
+    });
+    let (status, _) = json_request(
+        &app,
+        Method::PUT,
+        "/config",
+        Some(json!({ "config": bad_log_cfg, "save": true, "reload": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(server.timeouts.read().await.idle, 100);
+    assert!(server.contexts.access_log().await.is_none());
+
+    // 3. save: true, reload: false preserves 0600 permissions and does NOT overwrite live baseline
+    let mut saved_only_cfg = base_cfg.clone();
+    saved_only_cfg["timeouts"]["idle"] = json!(222);
+    saved_only_cfg["accessLog"] = json!({
+        "path": valid_log.to_str().unwrap(),
+        "format": "json"
+    });
+    let (status, save_resp) = json_request(
+        &app,
+        Method::PUT,
+        "/config",
+        Some(json!({ "config": saved_only_cfg, "save": true, "reload": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "save-only failed: {save_resp}");
+    assert_eq!(save_resp["saved"], true);
+    assert_eq!(save_resp["reloaded"], false);
+    assert_eq!(server.timeouts.read().await.idle, 100);
+    assert!(server.contexts.access_log().await.is_none());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = tokio::fs::metadata(&cfg_path).await?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config file permissions must stay 0600");
+    }
+
+    // 4. Subsequent POST /config/reload detects the accessLog delta and activates it (while reusing fixed-port QUIC!)
+    let (status, reload_resp) = json_request(&app, Method::POST, "/config/reload", None).await;
+    assert_eq!(status, StatusCode::OK, "reload failed: {reload_resp}");
+    assert_eq!(reload_resp["summary"]["accessLogUpdated"], true);
+    assert_eq!(server.timeouts.read().await.idle, 222);
+    assert!(server.contexts.access_log().await.is_some());
+
+    Ok(())
+}

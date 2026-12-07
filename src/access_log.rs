@@ -119,6 +119,13 @@ impl AccessLog {
             !self.path.as_os_str().is_empty(),
             "accessLog path cannot be empty"
         );
+        if let Ok(meta) = tokio::fs::metadata(&self.path).await {
+            ensure!(
+                !meta.is_dir(),
+                "accessLog path is a directory: {}",
+                self.path.display()
+            );
+        }
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {

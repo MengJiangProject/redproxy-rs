@@ -19,6 +19,10 @@ pub trait Connector: Send + Sync + std::any::Any {
     async fn init(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Side-effect-free validation (avoids binding fixed local ports during dry-run checks).
+    async fn validate_dry_run(&mut self) -> Result<()> {
+        self.init().await
+    }
     async fn verify(&self) -> Result<()> {
         Ok(())
     }
