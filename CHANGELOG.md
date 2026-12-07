@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Tunnels and other copied connections pass a half-close on: when one side ends its stream, the other side's sending half is closed (TCP `FIN`, HTTP/2 `END_STREAM`). The other direction keeps flowing until it ends too. Before, the far side was not told, and the connection stayed open until the idle timeout. This broke with the I/O rewrite in 0.8.0 (#423).
 - `http` connector: CONNECT requests from an `httpx` listener are sent upstream as CONNECT instead of taking the forward-proxy path (HTTPS through this combination failed).
+- `httpx` connector with `http/1.1` and `enable_forward_proxy`: connections to the upstream proxy are returned to the pool after a complete, reusable response and reused by the next forwarded request. Before, every request opened a new TCP/TLS connection. A pooled connection that the upstream closed while idle is detected and replaced (#722).
 
 ## [0.10.0] - 2025-09-07
 

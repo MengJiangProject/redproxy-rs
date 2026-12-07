@@ -198,33 +198,45 @@ impl<M: ConnectionManager> DefaultConnectionPool<M> {
     }
 
     async fn get_pooled_connection(&self, key: &M::Key) -> Option<M::Connection> {
-        // First check if the key exists with a read lock only
-        {
-            let pools = self.pools.read().await;
-            if !pools.contains_key(key) {
-                return None;
+        loop {
+            let mut conn = {
+                let mut pools = self.pools.write().await;
+                let connections = pools.get_mut(key)?;
+
+                // Drop expired connections, then take the most recently used one
+                let before = connections.len();
+                connections.retain(|conn| {
+                    !conn.is_expired(self.config.max_idle_time, self.config.max_lifetime)
+                });
+                let expired = before - connections.len();
+                let conn = connections.pop();
+                if connections.is_empty() {
+                    pools.remove(key);
+                }
+                if expired > 0 {
+                    let mut stats = self.stats.write().await;
+                    stats.idle_connections = stats.idle_connections.saturating_sub(expired as u32);
+                    stats.connections_closed += expired as u64;
+                }
+                conn?
+            };
+            conn.mark_used();
+
+            // The peer may have closed the connection while it was idle
+            let valid = self
+                .manager
+                .is_valid(&mut conn.connection)
+                .await
+                .unwrap_or(false);
+            let mut stats = self.stats.write().await;
+            stats.idle_connections = stats.idle_connections.saturating_sub(1);
+            if valid {
+                stats.cache_hits += 1;
+                stats.active_connections += 1;
+                return Some(conn.connection);
             }
+            stats.connections_closed += 1;
         }
-
-        // Then acquire write lock for actual connection retrieval
-        let mut pools = self.pools.write().await;
-        let connections = pools.get_mut(key)?;
-
-        // Find a reusable connection that's not expired
-        let pos = connections.iter().position(|conn| {
-            !conn.is_expired(self.config.max_idle_time, self.config.max_lifetime)
-        })?;
-
-        let mut conn = connections.remove(pos);
-        conn.mark_used();
-
-        // Update stats
-        let mut stats = self.stats.write().await;
-        stats.cache_hits += 1;
-        stats.active_connections += 1;
-        stats.idle_connections = stats.idle_connections.saturating_sub(1);
-
-        Some(conn.connection)
     }
 
     async fn create_new_connection(&self, key: &M::Key, ctx: ContextRef) -> Result<M::Connection> {
