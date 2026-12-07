@@ -849,7 +849,7 @@ The `httpx` connector is an advanced HTTP proxy connector that supports modern H
     -   This option prevents HTTP proxies (like Squid) from removing WebSocket upgrade headers, ensuring proper WebSocket handshake completion.
     -   Recommended to set to `true` when using upstream HTTP proxies that don't properly handle WebSocket upgrades.
 -   `pool` (object, optional): Connection pool configuration for performance optimization.
-    -   > With `http/1.1`, connections are not reused yet: each forwarded request opens a new connection to the proxy (#722). With `h2` and `h3`, tunnels share connections as described below.
+    -   > With `http/1.1`, the pool applies to forwarded requests (`enable_forward_proxy`). After a complete response, the connection to the upstream proxy is kept for the next request when the response has a `Content-Length` or is chunked and neither side asked to close. It is closed instead after 100 requests, 300 seconds of age, `pool.idle_timeout_secs` idle, or when the proxy closes it while idle. `CONNECT` tunnels always use a new connection. With `h2` and `h3`, tunnels share connections as described below.
     -   `enable` (boolean, optional): Enable connection pooling.
         -   *Default value*: `true`.
     -   `max_connections` (integer, optional): Maximum connections per target host.

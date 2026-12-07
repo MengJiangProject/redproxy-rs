@@ -16,8 +16,13 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::io::AsyncBufReadExt;
 use tracing::{debug, info};
 
 /// HTTP/2 settings sent to the upstream proxy. Server push is always disabled.
@@ -251,9 +256,9 @@ impl<S: SocketOps> HttpxConnector<S> {
                 max_connections_per_host: config.pool.max_connections as u32,
                 max_total_connections: (config.pool.max_connections * 10) as u32,
                 max_idle_time: Duration::from_secs(config.pool.idle_timeout_secs),
-                max_lifetime: Duration::from_secs(300),
-                cleanup_interval: Duration::from_secs(30),
-                max_requests_per_connection: Some(100),
+                max_lifetime: HTTP1_MAX_LIFETIME,
+                cleanup_interval: Duration::from_secs(config.pool.idle_timeout_secs.clamp(1, 30)),
+                max_requests_per_connection: Some(HTTP1_MAX_REQUESTS_PER_CONNECTION),
             };
             Some(Arc::new(DefaultConnectionPool::new(
                 pool_config,
@@ -457,12 +462,32 @@ impl<S: SocketOps> HttpxConnector<S> {
             // Try to get a pooled connection to proxy server (not target!)
             let proxy_target =
                 TargetAddress::DomainPort(self.config.server.clone(), self.config.port);
-            let connection = pool.get(&proxy_target, ctx.clone()).await?;
+            let Http1Upstream {
+                stream,
+                requests,
+                created_at,
+            } = pool.get(&proxy_target, ctx.clone()).await?;
 
             // Set HTTP context properties and store server stream
             {
                 let mut ctx_write = ctx.write().await;
-                ctx_write.set_server_stream(connection);
+                ctx_write.set_server_stream(stream);
+
+                // After a complete response with reusable framing, the HTTP/1.1 io loop
+                // returns the connection here instead of dropping it
+                let pool = pool.clone();
+                ctx_write.set_server_recycler(Box::new(move |stream| {
+                    Box::pin(async move {
+                        let upstream = Http1Upstream {
+                            stream,
+                            requests: requests + 1,
+                            created_at,
+                        };
+                        if let Err(e) = pool.put(&proxy_target, upstream).await {
+                            debug!("HTTP/1.1 Pool: Failed to return connection: {}", e);
+                        }
+                    })
+                }));
 
                 // Configure HTTP/1.1 context properties for forward proxy
                 ctx_write
@@ -730,6 +755,10 @@ impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
             // The connection pools were built with a copy of the uninitialized config
             *self = Self::new(self.config.clone(), self.socket_ops.clone());
         }
+        // Close idle pooled connections when no request is there to find them expired
+        if let Some(pool) = &self.h1_pool {
+            pool.start_cleanup_task();
+        }
         #[cfg(feature = "h3")]
         if let HttpProtocolConfig::Http3 { quic } = &self.config.protocol {
             let tls =
@@ -829,7 +858,20 @@ impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
     }
 }
 
-// Connection manager placeholders for pooling
+/// Requests served by one pooled HTTP/1.1 connection before it is closed
+const HTTP1_MAX_REQUESTS_PER_CONNECTION: u32 = 100;
+
+/// Longest a pooled HTTP/1.1 connection is kept, however often it is used
+const HTTP1_MAX_LIFETIME: Duration = Duration::from_secs(300);
+
+/// A connection to the upstream proxy, with the usage that the pool cannot see
+/// because it forgets a connection's history when it is returned
+struct Http1Upstream {
+    stream: IOBufStream,
+    requests: u32,
+    created_at: Instant,
+}
+
 #[derive(Debug)]
 struct Http1ConnectionManager {
     config: HttpxConnectorConfig,
@@ -843,7 +885,7 @@ impl Http1ConnectionManager {
 
 #[async_trait]
 impl ConnectionManager for Http1ConnectionManager {
-    type Connection = IOBufStream;
+    type Connection = Http1Upstream;
     type Key = TargetAddress;
 
     async fn create(&self, _key: &Self::Key, _ctx: ContextRef) -> Result<Self::Connection> {
@@ -889,28 +931,28 @@ impl ConnectionManager for Http1ConnectionManager {
             "HTTP/1.1 Pool: Created new connection to proxy {}:{}",
             self.config.server, self.config.port
         );
-        Ok(make_buffered_stream(stream))
+        Ok(Http1Upstream {
+            stream: make_buffered_stream(stream),
+            requests: 0,
+            created_at: Instant::now(),
+        })
     }
 
-    async fn is_valid(&self, _conn: &mut Self::Connection) -> Result<bool> {
-        // For HTTP/1.1, we can't easily test without sending data
-        // In a real implementation, we might send a lightweight request
-        Ok(true)
+    async fn is_valid(&self, conn: &mut Self::Connection) -> Result<bool> {
+        // An idle connection has nothing to read. A pending read means the peer is still
+        // there; end of stream, an error or stray data mean it is unusable.
+        let probe = conn.stream.fill_buf().now_or_never();
+        Ok(probe.is_none())
     }
 
     async fn recycle(&self, _conn: &mut Self::Connection) -> Result<()> {
-        // For HTTP/1.1, no special recycling needed
         Ok(())
     }
 
-    fn is_reusable(&self, _conn: &Self::Connection) -> bool {
-        // HTTP/1.1 connections are reusable with keep-alive
+    fn is_reusable(&self, conn: &Self::Connection) -> bool {
         self.config.protocol.supports_keep_alive()
-    }
-
-    fn max_requests_per_connection(&self, _conn: &Self::Connection) -> Option<u32> {
-        // HTTP/1.1 can handle many requests sequentially
-        Some(1000)
+            && conn.requests < HTTP1_MAX_REQUESTS_PER_CONNECTION
+            && conn.created_at.elapsed() < HTTP1_MAX_LIFETIME
     }
 }
 

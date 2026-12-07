@@ -507,6 +507,7 @@ impl ContextManager {
             props,
             client_stream: None,
             server_stream: None,
+            server_recycler: None,
             client_frames: None,
             server_frames: None,
             callback: None,
@@ -698,10 +699,15 @@ pub fn run_io_task(
 /// IO loop function signature - same as copy_bidi
 pub type IOLoopFn = fn(ContextRef, &IoParams) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
+/// Takes back the server stream after a complete, reusable HTTP/1.1 exchange
+pub type ServerStreamRecycler =
+    Box<dyn FnOnce(IOBufStream) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 pub struct Context {
     props: Arc<ContextProps>,
     client_stream: Option<IOBufStream>,
     server_stream: Option<IOBufStream>,
+    server_recycler: Option<ServerStreamRecycler>,
     client_frames: Option<FrameIO>,
     server_frames: Option<FrameIO>,
     callback: Option<Arc<dyn ContextCallback + Send + Sync>>,
@@ -753,6 +759,17 @@ impl Context {
     pub fn set_server_stream(&mut self, stream: IOBufStream) -> &mut Self {
         self.server_stream = Some(stream);
         self
+    }
+
+    /// Register where the server stream goes when the exchange ends with the connection
+    /// still reusable (for example a connection pool). Without it the stream is dropped.
+    pub fn set_server_recycler(&mut self, recycler: ServerStreamRecycler) -> &mut Self {
+        self.server_recycler = Some(recycler);
+        self
+    }
+
+    pub fn take_server_recycler(&mut self) -> Option<ServerStreamRecycler> {
+        self.server_recycler.take()
     }
 
     pub fn borrow_client_stream(&mut self) -> Option<&mut IOBufStream> {
@@ -1274,6 +1291,7 @@ mod tests {
             props,
             client_stream: None,
             server_stream: None,
+            server_recycler: None,
             client_frames: None,
             server_frames: None,
             callback: None,

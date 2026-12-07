@@ -421,6 +421,32 @@ pub fn response_body_framing(
     Ok(ResponseBodyFraming::UntilClose)
 }
 
+/// Whether the upstream connection can carry another request after this exchange:
+/// the response is delimited without closing, the server did not ask to close, and the
+/// exchange was not a protocol upgrade or tunnel.
+fn server_connection_reusable(
+    request: &HttpRequest,
+    response: &HttpResponse,
+    framing: ResponseBodyFraming,
+) -> bool {
+    if request.is_connect()
+        || response.status_code == 101
+        || framing == ResponseBodyFraming::UntilClose
+    {
+        return false;
+    }
+    let has_token = |token: &str| {
+        response
+            .combined_header("Connection")
+            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+    };
+    if has_token("close") {
+        return false;
+    }
+    // HTTP/1.0 responses close unless they say otherwise
+    response.version != HttpVersion::Http1_0 || has_token("keep-alive")
+}
+
 /// Whether the request declares a body
 fn request_has_body(request: &HttpRequest) -> bool {
     request.get_header("Transfer-Encoding").is_some()
@@ -1043,6 +1069,11 @@ pub fn http_io_loop(
         let framing = response_body_framing(request.as_ref(), &response)?;
         // Close the client connection when the response body is close-delimited, or when
         // the client may still be sending a request body that was never read.
+        // After an early response the server stream is only a read half and the request
+        // body is unread, so that connection is never reusable.
+        let upstream_reusable = server_connection_reusable(&request, &response, framing)
+            && early_client_rx.is_none()
+            && !(request_body_unread && request_has_body(request.as_ref()));
         let keep_alive = should_keep_alive(&request, &response)
             && framing != ResponseBodyFraming::UntilClose
             && !(request_body_unread && request_has_body(request.as_ref()));
@@ -1087,6 +1118,17 @@ pub fn http_io_loop(
             &cancellation_token,
         )
         .await?;
+
+        // Hand the upstream connection back (to the connector's pool) when it can serve
+        // another request. Anything left in its buffers means the framing was not what
+        // it seemed, so the connection is dropped instead.
+        if upstream_reusable
+            && server_stream.is_safe_to_unwrap()
+            && let Some(recycler) = ctx.write().await.take_server_recycler()
+        {
+            debug!("HTTP/1.1: Returning upstream connection for reuse");
+            recycler(server_stream).await;
+        }
 
         // For keep-alive connections, put client stream back so on_finish can return it
         debug!("HTTP/1.1: Connection keep-alive: {}", keep_alive);
