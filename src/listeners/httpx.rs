@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -272,6 +273,7 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
         contexts: Arc<ContextManager>,
         timeouts: Timeouts,
         queue: Sender<ContextRef>,
+        shutdown: CancellationToken,
     ) -> Result<()> {
         let mut enabled = Vec::new();
         if self.protocols.http1.enable {
@@ -293,7 +295,13 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
         let tcp_queue = queue.clone();
         // Bound how long a client may take to send a request, like the idle timeout elsewhere
         let request_timeout = std::time::Duration::from_secs(timeouts.idle);
-        tokio::spawn(this_tcp.accept(tcp_listener, contexts.clone(), tcp_queue, request_timeout));
+        tokio::spawn(this_tcp.accept(
+            tcp_listener,
+            contexts.clone(),
+            tcp_queue,
+            request_timeout,
+            shutdown.clone(),
+        ));
 
         // HTTP/3 runs over QUIC on a UDP socket, by default on the same port as TCP
         #[cfg(feature = "h3")]
@@ -326,6 +334,7 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
                 Some(self.auth.clone()),
                 self.loop_detect,
                 request_timeout,
+                shutdown,
             ));
         }
 
@@ -340,9 +349,17 @@ impl<S: SocketOps + Send + Sync + 'static> HttpxListener<S> {
         contexts: Arc<ContextManager>,
         queue: Sender<ContextRef>,
         request_timeout: std::time::Duration,
+        shutdown: CancellationToken,
     ) {
         loop {
-            match listener.accept().await.with_context(|| "accept") {
+            let accepted = tokio::select! {
+                _ = shutdown.cancelled() => {
+                    info!("{}: stopped accepting connections", self.name);
+                    return;
+                }
+                accepted = listener.accept() => accepted,
+            };
+            match accepted.with_context(|| "accept") {
                 Ok((stream, source)) => {
                     // Spawn a new task to handle each connection
                     let this = self.clone();

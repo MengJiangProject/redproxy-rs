@@ -12,6 +12,7 @@ use h3::error::{Code, ConnectionError, StreamError};
 use h3::server::RequestStream;
 use http::{HeaderMap, Response};
 use tokio::sync::mpsc::Sender;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::common::auth::AuthData;
@@ -69,6 +70,8 @@ pub fn server_config(
 }
 
 /// Accept QUIC connections on `endpoint` and serve HTTP/3 on each until the endpoint closes
+/// or `shutdown` is cancelled. On shutdown the endpoint stops taking new connections and
+/// the ones already established keep running.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_endpoint(
     endpoint: quinn::Endpoint,
@@ -78,8 +81,20 @@ pub async fn serve_endpoint(
     auth: Option<AuthData>,
     loop_detect: LoopDetectConfig,
     request_timeout: Duration,
+    shutdown: CancellationToken,
 ) {
-    while let Some(incoming) = endpoint.accept().await {
+    loop {
+        let incoming = tokio::select! {
+            _ = shutdown.cancelled() => {
+                endpoint.set_server_config(None);
+                debug!("{}: HTTP/3 endpoint stopped accepting", listener_name);
+                return;
+            }
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => incoming,
+                None => return,
+            },
+        };
         let contexts = contexts.clone();
         let queue = queue.clone();
         let listener_name = listener_name.clone();

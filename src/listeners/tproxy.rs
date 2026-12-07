@@ -32,6 +32,7 @@ use tokio::{
         mpsc::{Receiver, Sender, channel},
     },
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace};
 
 use crate::{
@@ -138,6 +139,7 @@ impl Listener for TProxyListener {
         contexts: Arc<ContextManager>,
         timeouts: Timeouts,
         queue: Sender<ContextRef>,
+        shutdown: CancellationToken,
     ) -> Result<()> {
         info!(
             "{} listening on {} protocol: {:?}",
@@ -147,9 +149,9 @@ impl Listener for TProxyListener {
             Protocol::Tcp => {
                 let listener = TcpListener::bind(&self.bind).await.context("bind")?;
                 tokio::spawn(async move {
-                    loop {
+                    while !shutdown.is_cancelled() {
                         self.clone()
-                            .tcp_accept(&listener, &contexts, &timeouts, &queue)
+                            .tcp_accept(&listener, &contexts, &timeouts, &queue, &shutdown)
                             .await
                             .map_err(|e| {
                                 error!(
@@ -166,9 +168,9 @@ impl Listener for TProxyListener {
             Protocol::Udp => {
                 let listener = TproxyUdpSocket::bind(self.bind).context("bind")?;
                 tokio::spawn(async move {
-                    loop {
+                    while !shutdown.is_cancelled() {
                         self.clone()
-                            .udp_accept(&listener, &contexts, &timeouts, &queue)
+                            .udp_accept(&listener, &contexts, &timeouts, &queue, &shutdown)
                             .await
                             .map_err(|e| {
                                 error!(
@@ -198,8 +200,13 @@ impl TProxyListener {
         contexts: &Arc<ContextManager>,
         _timeouts: &Timeouts,
         queue: &Sender<ContextRef>,
+        shutdown: &CancellationToken,
     ) -> Result<()> {
-        let (socket, source) = listener.accept().await.context("accept")?;
+        let accepted = tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            accepted = listener.accept() => accepted,
+        };
+        let (socket, source) = accepted.context("accept")?;
         debug!("connected from {:?}", source);
         set_keepalive(&socket)?;
         let source = crate::common::try_map_v4_addr(source);
@@ -232,9 +239,14 @@ impl TProxyListener {
         contexts: &Arc<ContextManager>,
         timeouts: &Timeouts,
         queue: &Sender<ContextRef>,
+        shutdown: &CancellationToken,
     ) -> Result<()> {
         let mut buf = BytesMut::zeroed(65536);
-        let (size, src, dst) = listener.recv_msg(&mut buf).await.context("accept")?;
+        let received = tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            received = listener.recv_msg(&mut buf) => received,
+        };
+        let (size, src, dst) = received.context("accept")?;
         let src = try_map_v4_addr(src);
         let dst = try_map_v4_addr(dst);
         if match dst.ip() {

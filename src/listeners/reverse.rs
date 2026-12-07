@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{Sender, channel};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::Listener;
@@ -93,14 +94,15 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for ReverseProxyListener<S> 
         contexts: Arc<ContextManager>,
         timeouts: Timeouts,
         queue: Sender<ContextRef>,
+        shutdown: CancellationToken,
     ) -> Result<()> {
         info!("{} listening on {}", self.name, self.bind);
         match self.protocol {
             Protocol::Tcp => {
                 let listener = self.socket_ops.tcp_listen(self.bind).await?;
                 tokio::spawn(async move {
-                    loop {
-                        self.tcp_accept(listener.as_ref(), &contexts, &timeouts, &queue)
+                    while !shutdown.is_cancelled() {
+                        self.tcp_accept(listener.as_ref(), &contexts, &timeouts, &queue, &shutdown)
                             .await
                             .unwrap_or_else(|e| {
                                 error!(
@@ -117,8 +119,8 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for ReverseProxyListener<S> 
                 let (socket, _) = self.socket_ops.udp_bind(self.bind).await?;
                 let listener = Arc::new(socket);
                 tokio::spawn(async move {
-                    loop {
-                        self.udp_accept(&listener, &contexts, &timeouts, &queue)
+                    while !shutdown.is_cancelled() {
+                        self.udp_accept(&listener, &contexts, &timeouts, &queue, &shutdown)
                             .await
                             .unwrap_or_else(|e| {
                                 error!(
@@ -153,8 +155,13 @@ impl<S: SocketOps + Send + Sync + 'static> ReverseProxyListener<S> {
         contexts: &Arc<ContextManager>,
         _timeouts: &Timeouts,
         queue: &Sender<ContextRef>,
+        shutdown: &CancellationToken,
     ) -> Result<()> {
-        let (socket, source) = listener.accept().await.with_context(|| "accept")?;
+        let accepted = tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            accepted = listener.accept() => accepted,
+        };
+        let (socket, source) = accepted.with_context(|| "accept")?;
         let source = crate::common::try_map_v4_addr(source);
         self.socket_ops
             .set_keepalive(socket.as_ref(), true)
@@ -176,9 +183,14 @@ impl<S: SocketOps + Send + Sync + 'static> ReverseProxyListener<S> {
         contexts: &Arc<ContextManager>,
         timeouts: &Timeouts,
         queue: &Sender<ContextRef>,
+        shutdown: &CancellationToken,
     ) -> Result<()> {
         let mut buf = Frame::new();
-        let (size, source) = buf.recv_from(listener).await.with_context(|| "accept")?;
+        let received = tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            received = buf.recv_from(listener) => received,
+        };
+        let (size, source) = received.with_context(|| "accept")?;
         buf.addr = Some(self.target.clone());
         let source = crate::common::try_map_v4_addr(source);
         debug!("{}: recv from {:?} length: {}", self.name, source, size);
