@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 use crate::access_log::AccessLog;
 use serde_yaml_ng::Sequence;
@@ -7,14 +8,19 @@ use serde_yaml_ng::Sequence;
 #[cfg(feature = "metrics")]
 use crate::metrics::MetricsServer;
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    #[serde(default)]
     pub listeners: Sequence,
+    #[serde(default)]
     pub connectors: Sequence,
+    #[serde(default)]
     pub rules: Sequence,
     #[cfg(feature = "metrics")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<MetricsServer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_log: Option<AccessLog>,
     #[serde(default)]
     pub timeouts: Timeouts,
@@ -22,7 +28,7 @@ pub struct Config {
     pub io_params: IoParams,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct IoParams {
     pub buffer_size: usize,
@@ -42,11 +48,94 @@ impl Config {
     pub async fn load(path: &str) -> Result<Self> {
         let s = tokio::fs::read(path).await.with_context(|| "read file")?;
         let s = String::from_utf8(s).with_context(|| "parse utf8")?;
-        serde_yaml_ng::from_str(&s).with_context(|| "parse yaml")
+        Self::from_yaml_str(&s)
+    }
+
+    pub fn from_yaml_str(s: &str) -> Result<Self> {
+        serde_yaml_ng::from_str(s).with_context(|| "parse yaml")
+    }
+
+    pub fn to_yaml_string(&self) -> Result<String> {
+        serde_yaml_ng::to_string(self).with_context(|| "serialize yaml")
+    }
+
+    pub async fn save(&self, path: &Path) -> Result<()> {
+        let yaml = self.to_yaml_string()?;
+        #[cfg(unix)]
+        let target_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::metadata(path)
+                .await
+                .map(|m| m.permissions().mode() & 0o7777)
+                .unwrap_or(0o600)
+        };
+
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.yaml");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+
+        write_config_file(&tmp, &yaml, {
+            #[cfg(unix)]
+            {
+                target_mode
+            }
+            #[cfg(not(unix))]
+            {
+                0
+            }
+        })
+        .await
+        .with_context(|| format!("write temp config {}", tmp.display()))?;
+
+        if let Err(rename_err) = tokio::fs::rename(&tmp, path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(rename_err)
+                .with_context(|| format!("replace config {} atomically", path.display()));
+        }
+        Ok(())
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+async fn write_config_file(
+    path: &Path,
+    yaml: &str,
+    #[allow(unused_variables)] target_mode: u32,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        // Always create with restrictive 0o600 first so secrets are never exposed via umask.
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(path).await?;
+    file.write_all(yaml.as_bytes()).await?;
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(target_mode)).await?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Timeouts {
     #[serde(default = "default_timeout")]

@@ -10,6 +10,7 @@ use tokio::{
     io::{AsyncWriteExt, BufWriter},
     sync::mpsc::{Receiver, Sender, WeakSender, channel},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 #[cfg(unix)]
@@ -20,7 +21,7 @@ use crate::{
     rules::script_ext::{compile_script, script_globals},
 };
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum Format {
     Json,
@@ -81,21 +82,77 @@ pub struct AccessLog {
     format: Format,
     #[serde(skip)]
     tx: Option<Sender<Option<Arc<ContextProps>>>>,
+    #[serde(skip)]
+    cancel: Option<CancellationToken>,
+}
+
+impl Clone for AccessLog {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            format: self.format.clone(),
+            tx: None,
+            cancel: None,
+        }
+    }
+}
+
+impl PartialEq for AccessLog {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.format == other.format
+    }
+}
+
+impl Eq for AccessLog {}
+
+impl Drop for AccessLog {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 impl AccessLog {
+    pub async fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.path.as_os_str().is_empty(),
+            "accessLog path cannot be empty"
+        );
+        if let Ok(meta) = tokio::fs::metadata(&self.path).await {
+            ensure!(
+                !meta.is_dir(),
+                "accessLog path is a directory: {}",
+                self.path.display()
+            );
+        }
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            ensure!(
+                parent.exists(),
+                "accessLog parent directory does not exist: {}",
+                parent.display()
+            );
+        }
+        let _ = self.format.create().await?;
+        Ok(())
+    }
+
     pub async fn init(&mut self) -> Result<()> {
         let path = self.path.to_owned();
         drop(log_open(&path).await?);
         let (tx, rx) = channel(100);
+        let cancel = CancellationToken::new();
         self.tx = Some(tx.clone());
+        self.cancel = Some(cancel.clone());
         let format = self.format.create().await?;
         tokio::spawn(async move {
             if let Err(e) = log_thread(format, rx, path).await {
                 error!("Access log thread failed: {} cause: {:?}", e, e.source());
             }
         });
-        tokio::spawn(signal_watch(tx.downgrade()));
+        tokio::spawn(signal_watch(tx.downgrade(), cancel));
         Ok(())
     }
 
@@ -103,7 +160,7 @@ impl AccessLog {
     pub async fn reopen(&self) -> Result<()> {
         self.tx
             .as_ref()
-            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("access log not initialized"))?
             .send(None)
             .await
             .context("enqueue log")
@@ -112,7 +169,7 @@ impl AccessLog {
     pub async fn write(&self, e: Arc<ContextProps>) -> Result<()> {
         self.tx
             .as_ref()
-            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("access log not initialized"))?
             .send(Some(e))
             .await
             .context("enqueue log")
@@ -162,13 +219,16 @@ async fn log_thread(
 }
 
 #[cfg(target_os = "windows")]
-async fn signal_watch(_tx: WeakSender<Option<Arc<ContextProps>>>) {}
+async fn signal_watch(_tx: WeakSender<Option<Arc<ContextProps>>>, _cancel: CancellationToken) {}
 
 #[cfg(not(target_os = "windows"))]
-async fn signal_watch(tx: WeakSender<Option<Arc<ContextProps>>>) {
+async fn signal_watch(tx: WeakSender<Option<Arc<ContextProps>>>, cancel: CancellationToken) {
     let mut stream = signal(SignalKind::user_defined1()).unwrap();
     loop {
-        let e = stream.recv().await;
+        let e = tokio::select! {
+            _ = cancel.cancelled() => return,
+            e = stream.recv() => e,
+        };
         if e.is_some() {
             // A weak sender, so this task does not keep the log channel open.
             let Some(tx) = tx.upgrade() else { return };

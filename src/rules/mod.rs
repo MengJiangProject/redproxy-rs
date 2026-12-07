@@ -148,6 +148,11 @@ impl Rule {
     pub fn target_name(&self) -> &str {
         self.target_name.as_str()
     }
+
+    /// Get the raw filter expression string, if any.
+    pub fn filter_str(&self) -> Option<&str> {
+        self.filter_str.as_deref()
+    }
 }
 
 impl std::fmt::Debug for Rule {

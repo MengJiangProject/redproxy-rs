@@ -90,6 +90,7 @@ fn escape_name(s: &str) -> String {
 }
 
 fn list_files(base: &Path, dir: &Path, list: &mut Vec<String>) {
+    println!("cargo:rerun-if-changed={}", dir.display());
     for entry in dir.read_dir().expect("read_dir") {
         let entry = entry.expect("read_dir_entry");
         let p = entry.path();
@@ -97,6 +98,7 @@ fn list_files(base: &Path, dir: &Path, list: &mut Vec<String>) {
             continue;
         }
         if p.is_file() {
+            println!("cargo:rerun-if-changed={}", p.display());
             list.push(p.strip_prefix(base).unwrap().to_str().unwrap().to_owned());
         } else if p.is_dir() {
             list_files(base, &p, list)

@@ -109,6 +109,13 @@ pub struct HttpxListenerConfig {
     auth: AuthData,
 }
 
+#[cfg(feature = "h3")]
+#[derive(Default, Debug)]
+struct H3EndpointState {
+    reused: Option<(SocketAddr, quinn::Endpoint)>,
+    active: Option<(SocketAddr, quinn::Endpoint, tokio::task::JoinHandle<()>)>,
+}
+
 /// Unified HTTP listener supporting HTTP/1.1, HTTP/2, and HTTP/3
 /// Uses ALPN negotiation to determine protocol version
 #[derive(Debug, Clone, Serialize)]
@@ -120,6 +127,9 @@ where
     config: HttpxListenerConfig,
     #[serde(skip)]
     socket_ops: Arc<S>,
+    #[cfg(feature = "h3")]
+    #[serde(skip)]
+    h3_state: Arc<tokio::sync::Mutex<H3EndpointState>>,
 }
 
 impl<S: SocketOps> Deref for HttpxListener<S> {
@@ -137,7 +147,12 @@ impl<S: SocketOps> DerefMut for HttpxListener<S> {
 
 impl<S: SocketOps> HttpxListener<S> {
     pub fn new(config: HttpxListenerConfig, socket_ops: Arc<S>) -> Self {
-        Self { config, socket_ops }
+        Self {
+            config,
+            socket_ops,
+            #[cfg(feature = "h3")]
+            h3_state: Arc::new(tokio::sync::Mutex::new(H3EndpointState::default())),
+        }
     }
 }
 
@@ -323,10 +338,22 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
             };
             let config = http3::server_config(tls, &settings, request_timeout)?;
             let udp_bind = self.protocols.http3.bind.unwrap_or(self.bind);
-            let endpoint = quinn::Endpoint::server(config, udp_bind)
-                .with_context(|| format!("{}: HTTP/3 bind on UDP {}", self.name, udp_bind))?;
+            let endpoint = {
+                let mut state = self.h3_state.lock().await;
+                if let Some((addr, ep)) = state.reused.take()
+                    && addr == udp_bind
+                {
+                    ep.set_server_config(Some(config));
+                    ep
+                } else {
+                    quinn::Endpoint::server(config, udp_bind).with_context(|| {
+                        format!("{}: HTTP/3 bind on UDP {}", self.name, udp_bind)
+                    })?
+                }
+            };
+            let ep_for_state = endpoint.clone();
             info!("{} listening on UDP {} (HTTP/3)", self.name, udp_bind);
-            tokio::spawn(http3::serve_endpoint(
+            let h3_handle = tokio::spawn(http3::serve_endpoint(
                 endpoint,
                 contexts.clone(),
                 queue.clone(),
@@ -336,9 +363,49 @@ impl<S: SocketOps + Send + Sync + 'static> Listener for HttpxListener<S> {
                 request_timeout,
                 shutdown,
             ));
+            self.h3_state.lock().await.active = Some((udp_bind, ep_for_state, h3_handle));
         }
 
         Ok(())
+    }
+
+    #[cfg(feature = "quic")]
+    fn quic_bind_addr(&self) -> Option<SocketAddr> {
+        #[cfg(feature = "h3")]
+        if self.protocols.http3.enable {
+            return Some(self.protocols.http3.bind.unwrap_or(self.bind));
+        }
+        None
+    }
+
+    #[cfg(feature = "quic")]
+    async fn take_quic_endpoint(&self) -> Option<(SocketAddr, quinn::Endpoint)> {
+        #[cfg(feature = "h3")]
+        {
+            let (active, reused) = {
+                let mut state = self.h3_state.lock().await;
+                (state.active.take(), state.reused.take())
+            };
+            if let Some((addr, ep, handle)) = active {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), handle).await;
+                return Some((addr, ep));
+            }
+            return reused;
+        }
+        #[cfg(not(feature = "h3"))]
+        None
+    }
+
+    #[cfg(feature = "quic")]
+    async fn set_reused_quic_endpoint(&self, addr: SocketAddr, ep: quinn::Endpoint) {
+        #[cfg(feature = "h3")]
+        {
+            self.h3_state.lock().await.reused = Some((addr, ep));
+        }
+        #[cfg(not(feature = "h3"))]
+        {
+            let _ = (addr, ep);
+        }
     }
 }
 

@@ -48,6 +48,21 @@ pub trait Listener: Send + Sync {
         Ok(())
     }
     fn name(&self) -> &str;
+    /// Configured UDP bind address for QUIC/HTTP3 listeners, if any.
+    #[cfg(feature = "quic")]
+    fn quic_bind_addr(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+    /// Wait for the accept loop to stop and take back the live QUIC endpoint so a
+    /// replacement listener on the same address can reconfigure it in-place without
+    /// breaking established connections.
+    #[cfg(feature = "quic")]
+    async fn take_quic_endpoint(&self) -> Option<(std::net::SocketAddr, quinn::Endpoint)> {
+        None
+    }
+    /// Supply an existing QUIC endpoint to reconfigure in-place on the next `listen()`.
+    #[cfg(feature = "quic")]
+    async fn set_reused_quic_endpoint(&self, _addr: std::net::SocketAddr, _ep: quinn::Endpoint) {}
 }
 
 pub fn from_config(cfg: &[Value]) -> Result<HashMap<String, Arc<dyn Listener>>> {
@@ -66,8 +81,13 @@ pub fn from_value(value: &Value) -> Result<Box<dyn Listener>> {
     let name = value
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing listener name"))?;
-    let tname = value.get("type").and_then(Value::as_str).unwrap_or(name);
+        .ok_or_else(|| anyhow!("missing or non-string listener name"))?;
+    let tname = match value.get("type") {
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| anyhow!("listener type must be a string"))?,
+        None => name,
+    };
     match tname {
         "http" => http::from_value(value),
         "httpx" => httpx::from_value(value),

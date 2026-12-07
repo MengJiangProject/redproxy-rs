@@ -1,163 +1,116 @@
-<html>
+<!DOCTYPE html>
+<html lang="en">
 
 <head>
-    <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
-    <link rel="stylesheet" href="style.css" type="text/css" media="screen" />
-    <link rel="stylesheet" href="lib/bootstrap.min.css" type="text/css" media="screen" />
-    <link rel="apple-touch-icon" sizes="180x180" href="images/apple-touch-icon.png">
-    <link rel="icon" type="image/png" sizes="32x32" href="images/favicon-32x32.png">
-    <link rel="icon" type="image/png" sizes="16x16" href="images/favicon-16x16.png">
-    <script src="lib/vue.global.prod.js"></script>
-    <script src="app.js"></script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("redproxy-color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>redproxy-rs console</title>
+  <link rel="apple-touch-icon" sizes="180x180" href="images/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="images/favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="images/favicon-16x16.png">
+  <link rel="stylesheet" href="css/app.css">
+  <script type="module" src="js/app.js"></script>
 </head>
 
 <body>
-    <div id="root-component" class="root container">
-        <div id="nav" class="row">
-            <div class="col-10">
-                <button v-for="tab in tabs" :key="tab" :class="['tab-button', { active: currentTab === tab.slug }]"
-                    @click="currentTab = tab.slug">
-                    {{ tab.title }}
-                </button>
-            </div>
-            <div class="col-2 form-check form-switch">
-                <input class="form-check-input" type="checkbox" v-model="autoRefresh">
-                <label class="form-check-label" for="auto_refresh">Auto Refresh</label>
-            </div>
-        </div>
-        <component :is="currentTabComponent" class="tab" ref="current"></component>
-    </div>
-</body>
-<script type="text/x-template" id="tab-rules">
-    <div class="rules-tab">
-        <div v-if="!editing">
-            <ol class="list-group list-group-numbered">
-                <li v-for="item in list" class="list-group-item d-flex justify-content-between align-items-start">
-                    <dl class="row ms-2 me-auto">
-                        <dt v-if=item.filter>filter</dt>
-                        <dd v-if=item.filter>{{item.filter}}</dd>
-                        <dt>target</dt>
-                        <dd>{{item.target}}</dd>
-                    </dl>
-                    <rule-stats :stats=item.stats></rule-stats>
-                </li>
-            </ol>
-            <button @click="startEditing" class="btn btn-primary">Edit Rules</button>
-        </div>
-        <div v-else>
-            <edit-rules :rules="list" @done="finishEditing"></edit-rules>
-        </div>
-    </div>
-</script>
-<script type="text/x-template" id="tab-rules-edit">
-    <div>
-        <ol class="list-group list-group-numbered">
-            <li v-for="(rule, index) in rules" class="list-group-item d-flex justify-content-between align-items-start">
-                <dl class="row ms-2 me-auto w-100">
-                    <dt>filter</dt>
-                    <dd>
-                        <input v-model="rule.filter" class="form-control">
-                    </dd>
-                    <dt>target</dt>
-                    <dd>
-                        <select v-model="rule.target" @change="updateRule(index)" class="form-control">
-                            <option v-for="target in targets" :value="target">{{target}}</option>
-                        </select>
-                    </dd>
-                </dl>
-                <button @click="moveUp(index)" v-if="index > 0" class="close">
-                    <span>↑</span>
-                </button>
-                <button @click="moveDown(index)" v-if="index < rules.length - 1" class="close">
-                    <span>↓</span>
-                </button>
-                <button @click="deleteRule(index)" class="close">
-                    <span>&times;</span>
-                </button>
-            </li>
-        </ol>
-        <div class="my-3">
-        <button @click="addRule" class="btn btn-primary">Add Rule</button>
-        &nbsp;
-        <button @click="commitChanges" class="btn btn-primary">Commit Changes</button>
-        </div>
-    </div>
-</script>
-<script type="text/x-template" id="context-row">
-    <tr scope="row">
-        <td>{{ item.id }}</td>
-        <td>{{ item.source }}</td>
-        <td>{{ item.target }}</td>
-        <td>{{ item.listener }}</td>
-        <td>
-            <tooltip>
-                <template #tip>
-                    local: {{ item.local_addr }}<br />
-                    remote: {{ item.server_addr }}
-                </template>
-                <template #content>{{ item.connector }}</template>
-            </tooltip>
-        </td>
-        <td>
-            <context-state :item=item></context-state>
-        </td>
-        <td class="nowrap">
-            <tooltip>
-                <template #tip>{{ item.client_stat.last_read.timeSince() }}</template>
-                <template #content>&#9650; {{ item.client_stat.read_bytes.fileSize() }}</template>
-            </tooltip>
-        </td>
-        <td class="nowrap">
-            <tooltip>
-                <template #tip>{{ item.server_stat.last_read.timeSince()}}</template>
-                <template #content>&#9660; {{ item.server_stat.read_bytes.fileSize() }}</template>
-            </tooltip>
-        </td>
-    </tr>
-</script>
-<script type="text/x-template" id="tooltip">
-    <span class="my_tooltip">
-        <slot name="content"></slot>
-        <span class="my_tooltiptext">
-            <slot name="tip"></slot>
+  <div class="app-shell" id="app-shell">
+    <aside class="sidebar" id="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
         </span>
-    </span>
-</script>
-<script type="text/x-template" id="context-state">
-    <tooltip>
-        <template #content>
-          {{ state }}
-        </template>
-        <template #tip>
-          <table class="table-dark table-sm">
-            <tr v-for="st in item.state">
-              <td>{{ st.state }}</td>
-              <td>{{ st.time.timeSince() }}</td>
-            </tr>
-            <tr v-if=error>
-              <td>Error</td>
-              <td>{{ error }}</td>
-            </tr>
-          </table>
-        </template>
-    </tooltip>
-</script>
-<script type="text/x-template" id="context-list">
-    <table id="context-list" class="table table-striped table-hover">
-        <thead>
-            <tr>
-                <th scope="col">#</th>
-                <th scope="col">Source</th>
-                <th scope="col">Target</th>
-                <th scope="col">Listener</th>
-                <th scope="col">Connector</th>
-                <th scope="col">State</th>
-                <th scope="col" colspan="2">Stats</th>
-        </thead>
-        <tbody>
-            <context-row v-for="item in list" :item=item></context-row>
-        </tbody>
-    </table>
-</script>
+        <div class="brand-meta">
+          <span class="brand-name">redproxy-rs</span>
+          <span class="brand-version" id="brand-version">v…</span>
+        </div>
+        <button type="button" class="icon-btn mobile-only" id="btn-close-sidebar" aria-label="Close navigation">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" id="sidebar-nav"></nav>
+
+      <div class="sidebar-footer" id="sidebar-footer"></div>
+    </aside>
+
+    <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-btn mobile-only" id="btn-open-sidebar" aria-label="Open navigation">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+          </button>
+          <div class="topbar-heading">
+            <h1 class="page-title" id="page-title">Overview</h1>
+            <span class="connection-pill" id="connection-pill" data-state="ok">
+              <span class="dot" aria-hidden="true"></span>
+              <span id="connection-label">Connected</span>
+            </span>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <label class="switch-inline" id="auto-refresh-wrap">
+            <input type="checkbox" id="toggle-auto-refresh">
+            <span data-i18n="topbar.autoRefresh">Auto Refresh</span>
+          </label>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh" aria-label="Refresh">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+            <span class="hide-sm" data-i18n="actions.refresh">Refresh</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-lang" title="Switch language"></button>
+          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch theme"></button>
+        </div>
+      </header>
+
+      <div class="dirty-bar" id="dirty-bar" hidden>
+        <div class="dirty-bar-info">
+          <span class="dirty-dot" aria-hidden="true"></span>
+          <span id="dirty-bar-text"></span>
+        </div>
+        <div class="dirty-bar-actions">
+          <label class="switch-inline" id="save-to-disk-wrap">
+            <input type="checkbox" id="toggle-save-disk" checked>
+            <span data-i18n="config.saveToDisk">Save to disk</span>
+          </label>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-discard" data-i18n="actions.discard">Discard</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-validate" data-i18n="actions.validate">Validate</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-apply" data-i18n="actions.applyReload">Apply &amp; Hot Reload</button>
+        </div>
+      </div>
+
+      <main class="main-content" id="main-content" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <dialog class="modal-dialog" id="app-modal" aria-labelledby="modal-title">
+    <div class="modal-shell">
+      <div class="modal-header">
+        <h1 class="modal-title" id="modal-title"></h1>
+        <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Close">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-footer" id="modal-footer"></div>
+    </div>
+  </dialog>
+
+  <div class="toast-stack" id="toast-stack" role="status" aria-live="polite"></div>
+</body>
 
 </html>

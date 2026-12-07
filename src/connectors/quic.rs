@@ -113,6 +113,13 @@ impl super::Connector for QuicConnector {
         Ok(())
     }
 
+    async fn validate_dry_run(&mut self) -> Result<()> {
+        self.tls.init()?;
+        let _ = create_quic_client(&self.tls, self.bbr)?;
+        let _: SocketAddr = self.bind.parse().context("parse bind")?;
+        Ok(())
+    }
+
     async fn connect(self: Arc<Self>, ctx: ContextRef) -> Result<()> {
         let (conn, sessions) = self.get_connection().await?;
         let remote = conn.remote_address();

@@ -1,17 +1,29 @@
-use crate::{ProxyServer, VERSION, rules::Rule};
-use anyhow::{Error, Result, ensure};
+use crate::{
+    Config, ProxyServer, TargetAddress, VERSION,
+    context::{ContextProps, Feature},
+    rules::{
+        Rule,
+        script_ext::{compile_script, script_globals},
+    },
+    server::ReloadSummary,
+};
+use anyhow::{Error, Result, anyhow, ensure};
 use axum::{
     Json, Router,
     body::Body,
-    extract::Extension,
+    extract::{Extension, Query, Request},
     http::{
         HeaderValue, Response, StatusCode,
-        header::{self, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE},
+        header::{
+            self, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, VARY,
+        },
     },
+    middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
 };
 use futures::StreamExt;
+use milu::script::Type;
 use prometheus::{
     Encoder, HistogramVec, IntCounterVec, TextEncoder, register_histogram_vec,
     register_int_counter_vec,
@@ -24,22 +36,22 @@ use std::{
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer, trace::TraceLayer};
 use tracing::{error, info};
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MetricsServer {
-    bind: SocketAddr,
+    pub bind: SocketAddr,
 
-    #[serde(default = "default_prefix")]
-    api_prefix: String,
+    #[serde(default = "default_prefix", alias = "api_prefix")]
+    pub api_prefix: String,
 
     #[serde(default = "default_ui_source")]
-    ui: Option<String>,
+    pub ui: Option<String>,
 
-    #[serde(default = "default_history_size")]
+    #[serde(default = "default_history_size", alias = "history_size")]
     pub history_size: usize,
 
     #[serde(default = "default_cors")]
-    cors: String,
+    pub cors: String,
 }
 
 fn default_prefix() -> String {
@@ -76,32 +88,27 @@ impl MetricsServer {
         Ok(())
     }
 
-    pub async fn listen(self: Arc<Self>, state: Arc<ProxyServer>) -> Result<()> {
-        let api = Router::new()
-            .route("/status", get(get_status))
-            .route("/live", get(get_alive))
-            .route("/history", get(get_history))
-            .route("/rules", get(get_rules).post(post_rules))
-            .route("/metrics", get(get_metrics))
-            .route("/logrotate", post(post_logrotate))
-            .layer(Extension(state))
-            .layer(SetResponseHeaderLayer::if_not_present(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-store"),
-            ));
+    pub fn build_router(&self, state: Arc<ProxyServer>) -> Result<Router> {
+        let cors_header =
+            HeaderValue::from_str(&self.cors).unwrap_or_else(|_| HeaderValue::from_static("*"));
+        let api = Self::api_router_with_cors(state, Some(cors_header.clone()));
 
-        let root = ui_service(self.ui.as_deref())?
+        let ui = ui_service(self.ui.as_deref())?.layer(SetResponseHeaderLayer::if_not_present(
+            ACCESS_CONTROL_ALLOW_ORIGIN,
+            cors_header,
+        ));
+
+        Ok(ui
             .nest(&self.api_prefix, api)
-            .layer(SetResponseHeaderLayer::if_not_present(
-                ACCESS_CONTROL_ALLOW_ORIGIN,
-                HeaderValue::from_str(&self.cors).unwrap_or_else(|_| HeaderValue::from_static("*")),
-            ))
             .layer(SetResponseHeaderLayer::if_not_present(
                 CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=3600"),
             ))
-            .layer(TraceLayer::new_for_http());
-        // .fallback(not_found.into_service());
+            .layer(TraceLayer::new_for_http()))
+    }
+
+    pub async fn listen(self: Arc<Self>, state: Arc<ProxyServer>) -> Result<()> {
+        let root = self.build_router(state)?;
 
         tokio::spawn(async move {
             info!("metrics server listening on {}", self.bind);
@@ -119,6 +126,101 @@ impl MetricsServer {
 
         Ok(())
     }
+
+    pub fn api_router(state: Arc<ProxyServer>) -> Router {
+        Self::api_router_with_cors(state, None)
+    }
+
+    fn api_router_with_cors(state: Arc<ProxyServer>, cors_header: Option<HeaderValue>) -> Router {
+        let monitoring = Router::new()
+            .route("/status", get(get_status))
+            .route("/live", get(get_alive))
+            .route("/history", get(get_history))
+            .route("/rules", get(get_rules).post(post_rules))
+            .route("/metrics", get(get_metrics))
+            .route("/logrotate", post(post_logrotate));
+
+        let monitoring = if let Some(cors) = cors_header {
+            monitoring.layer(SetResponseHeaderLayer::if_not_present(
+                ACCESS_CONTROL_ALLOW_ORIGIN,
+                cors,
+            ))
+        } else {
+            monitoring
+        };
+
+        // Config endpoints can read/write secrets (passwords, credentials, SSH keys/passphrases);
+        // enforce same-origin access and never attach wildcard CORS headers to them.
+        let config_admin = Router::new()
+            .route("/config", get(get_config).put(put_config).post(put_config))
+            .route("/config/validate", post(validate_config))
+            .route("/config/reload", post(reload_config))
+            .route("/scripts/test", post(test_script))
+            .layer(middleware::from_fn(require_same_origin))
+            .layer(SetResponseHeaderLayer::if_not_present(
+                VARY,
+                HeaderValue::from_static("Origin, Sec-Fetch-Site"),
+            ));
+
+        monitoring
+            .merge(config_admin)
+            .layer(Extension(state))
+            .layer(SetResponseHeaderLayer::if_not_present(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            ))
+    }
+}
+
+async fn require_same_origin(req: Request, next: Next) -> Response<Body> {
+    if let Some(fetch_site) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        && !matches!(fetch_site, "same-origin" | "none")
+    {
+        return forbidden_cross_origin(
+            "Cross-origin access to configuration endpoints is forbidden",
+        );
+    }
+
+    if let Some(origin) = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        let Some(host) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) else {
+            return forbidden_cross_origin("Missing Host header for origin check");
+        };
+        let Ok(parsed) = url::Url::parse(origin) else {
+            return forbidden_cross_origin("Invalid Origin header");
+        };
+        let Some(origin_host) = parsed.host_str() else {
+            return forbidden_cross_origin("Origin header missing host");
+        };
+        let origin_authority = match parsed.port() {
+            Some(port) => format!("{origin_host}:{port}"),
+            None => origin_host.to_string(),
+        };
+        let host_matches = origin_authority.eq_ignore_ascii_case(host)
+            || match (parsed.scheme(), parsed.port()) {
+                ("http", None) => format!("{origin_host}:80").eq_ignore_ascii_case(host),
+                ("https", None) => format!("{origin_host}:443").eq_ignore_ascii_case(host),
+                _ => false,
+            };
+        if !host_matches {
+            return forbidden_cross_origin(
+                "Cross-origin access to configuration endpoints is forbidden",
+            );
+        }
+    }
+
+    next.run(req).await
+}
+
+fn forbidden_cross_origin(msg: &str) -> Response<Body> {
+    let body = serde_json::json!({ "error": msg }).to_string();
+    Response::builder()
+        .status(StatusCode::FORBIDDEN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
 fn ui_service(ui: Option<&str>) -> Result<Router> {
@@ -183,20 +285,61 @@ macro_rules! handler {
     };
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FeaturesInfo {
+    quic: bool,
+    h3: bool,
+    ssh: bool,
+    tproxy: bool,
+    metrics: bool,
+    embedded_ui: bool,
+}
+
 handler!(get_status(state: Extension<Arc<ProxyServer>>) -> impl IntoResponse {
     #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
     struct Status {
         version: String,
         listeners: Vec<String>,
         connectors: Vec<String>,
+        features: FeaturesInfo,
+        os: String,
+        config_path: Option<String>,
+        uptime_secs: u64,
+        alive_count: usize,
+        history_count: usize,
+        rules_count: usize,
+        has_access_log: bool,
     }
-    Json(
-        Status {
-            version: VERSION.to_string(),
-            listeners: state.listeners.keys().cloned().collect(),
-            connectors: state.connectors.keys().cloned().collect(),
-        }
-    )
+    let listeners = state.listener_names().await;
+    let connectors = state.connector_names().await;
+    let history_count = state.contexts.terminated.lock().await.len();
+    let rules_count = state.rules_manager.rules().await.len();
+    let has_access_log = state.contexts.access_log().await.is_some();
+    Json(Status {
+        version: VERSION.to_string(),
+        listeners,
+        connectors,
+        features: FeaturesInfo {
+            quic: cfg!(feature = "quic"),
+            h3: cfg!(feature = "h3"),
+            ssh: cfg!(feature = "ssh"),
+            tproxy: cfg!(any(target_os = "android", target_os = "linux")),
+            metrics: cfg!(feature = "metrics"),
+            embedded_ui: cfg!(feature = "embedded-ui"),
+        },
+        os: std::env::consts::OS.to_string(),
+        config_path: state
+            .config_path
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        alive_count: state.contexts.alive_count(),
+        history_count,
+        rules_count,
+        has_access_log,
+    })
 });
 
 handler!(get_alive(state: Extension<Arc<ProxyServer>>) -> impl IntoResponse {
@@ -233,12 +376,311 @@ handler!(get_rules(state: Extension<Arc<ProxyServer>>) -> impl IntoResponse {
     Json(state.rules_manager.rules().await.clone())
 });
 
+#[derive(Deserialize, Default)]
+struct RulesQuery {
+    #[serde(default)]
+    persist: bool,
+}
+
 handler!(post_rules(
     state: Extension<Arc<ProxyServer>>,
+    query: Query<RulesQuery>,
     rules: Json<Vec<Arc<Rule>>>
 ) -> Result<impl IntoResponse, MyError> {
-    state.rules_manager.set_rules(rules.0, &state.connectors).await.map_err(MyError)?;
+    state
+        .set_rules_live(rules.0, query.persist)
+        .await
+        .map_err(MyError::bad_request)?;
     Ok(Json(state.rules_manager.rules().await.clone()))
+});
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigResponse {
+    config: Config,
+    yaml: String,
+    config_path: Option<String>,
+    writable: bool,
+}
+
+handler!(get_config(state: Extension<Arc<ProxyServer>>) -> Result<impl IntoResponse, MyError> {
+    let config = state.current_config().await;
+    let yaml = config.to_yaml_string().map_err(MyError::internal)?;
+    let writable = state.config_path.is_some();
+    Ok(Json(ConfigResponse {
+        config,
+        yaml,
+        config_path: state
+            .config_path
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        writable,
+    }))
+});
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigPayload {
+    config: Option<serde_json::Value>,
+    yaml: Option<String>,
+    #[serde(default = "default_true")]
+    save: bool,
+    #[serde(default = "default_true")]
+    reload: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn parse_config_payload(payload: &ConfigPayload) -> Result<Config> {
+    if let Some(yaml) = &payload.yaml {
+        Config::from_yaml_str(yaml)
+    } else if let Some(json_val) = &payload.config {
+        // Parse through serde_yaml_ng so singleton_map_recursive fields (accessLog.format, etc.)
+        // match the exact YAML deserialization semantics.
+        let json_str = serde_json::to_string(json_val)?;
+        Config::from_yaml_str(&json_str)
+    } else {
+        Err(anyhow!("Request must contain either `config` or `yaml`"))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ValidateConfigResponse {
+    valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<Config>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    yaml: Option<String>,
+    restart_required: Vec<String>,
+    warnings: Vec<String>,
+}
+
+handler!(validate_config(
+    state: Extension<Arc<ProxyServer>>,
+    payload: Json<ConfigPayload>
+) -> impl IntoResponse {
+    let cfg = match parse_config_payload(&payload.0) {
+        Ok(c) => c,
+        Err(e) => {
+            return Json(ValidateConfigResponse {
+                valid: false,
+                error: Some(format!("{e:#}")),
+                config: None,
+                yaml: None,
+                restart_required: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+    };
+
+    match state.validate_config(&cfg).await {
+        Ok(report) => {
+            let yaml = cfg.to_yaml_string().ok();
+            Json(ValidateConfigResponse {
+                valid: true,
+                error: None,
+                config: Some(cfg),
+                yaml,
+                restart_required: report.restart_required,
+                warnings: report.warnings,
+            })
+        }
+        Err(e) => Json(ValidateConfigResponse {
+            valid: false,
+            error: Some(format!("{e:#}")),
+            config: None,
+            yaml: None,
+            restart_required: Vec::new(),
+            warnings: Vec::new(),
+        }),
+    }
+});
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PutConfigResponse {
+    saved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    save_error: Option<String>,
+    reloaded: bool,
+    config: Config,
+    yaml: String,
+    summary: ReloadSummary,
+}
+
+handler!(put_config(
+    state: Extension<Arc<ProxyServer>>,
+    payload: Json<ConfigPayload>
+) -> Result<impl IntoResponse, MyError> {
+    let cfg = parse_config_payload(&payload.0).map_err(MyError::bad_request)?;
+    let save = payload.0.save && state.config_path.is_some();
+    let reload = payload.0.reload;
+    let summary = state
+        .apply_config(cfg.clone(), save, reload)
+        .await
+        .map_err(MyError::bad_request)?;
+    let returned = if reload {
+        state.current_config().await
+    } else {
+        cfg
+    };
+    let yaml = returned.to_yaml_string().map_err(MyError::internal)?;
+    Ok(Json(PutConfigResponse {
+        saved: summary.saved,
+        save_error: summary.save_error.clone(),
+        reloaded: reload,
+        config: returned,
+        yaml,
+        summary,
+    }))
+});
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReloadConfigResponse {
+    config: Config,
+    yaml: String,
+    summary: ReloadSummary,
+}
+
+handler!(reload_config(state: Extension<Arc<ProxyServer>>) -> Result<impl IntoResponse, MyError> {
+    let (config, summary) = state.reload_from_disk().await.map_err(MyError::bad_request)?;
+    let yaml = config.to_yaml_string().map_err(MyError::internal)?;
+    Ok(Json(ReloadConfigResponse {
+        config,
+        yaml,
+        summary,
+    }))
+});
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScriptTestRequest {
+    script: String,
+    #[serde(default = "default_script_mode")]
+    mode: String,
+    #[serde(default)]
+    sample: Option<ScriptSampleRequest>,
+}
+
+fn default_script_mode() -> String {
+    "filter".to_string()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ScriptSampleRequest {
+    source: Option<String>,
+    target: Option<String>,
+    listener: Option<String>,
+    connector: Option<String>,
+    feature: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScriptTestResponse {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+handler!(test_script(payload: Json<ScriptTestRequest>) -> impl IntoResponse {
+    let program = match compile_script(&payload.0.script) {
+        Ok(p) => p,
+        Err(e) => {
+            return Json(ScriptTestResponse {
+                ok: false,
+                output_type: None,
+                result: None,
+                error: Some(format!("{e}")),
+            });
+        }
+    };
+
+    let output_type = program.output_type().clone();
+    match payload.0.mode.as_str() {
+        "filter" if output_type != Type::Boolean => {
+            return Json(ScriptTestResponse {
+                ok: false,
+                output_type: Some(output_type.to_string()),
+                result: None,
+                error: Some(format!(
+                    "filter return type mismatch: required boolean, got {output_type}"
+                )),
+            });
+        }
+        "format" if output_type != Type::String => {
+            return Json(ScriptTestResponse {
+                ok: false,
+                output_type: Some(output_type.to_string()),
+                result: None,
+                error: Some(format!(
+                    "log script type mismatch: required string, got {output_type}"
+                )),
+            });
+        }
+        _ => {}
+    }
+
+    let sample = payload.0.sample.unwrap_or_default();
+    let source: SocketAddr = sample
+        .source
+        .as_deref()
+        .unwrap_or("127.0.0.1:54321")
+        .parse()
+        .unwrap_or_else(|_| ([127, 0, 0, 1], 54321).into());
+    let target: TargetAddress = sample
+        .target
+        .as_deref()
+        .unwrap_or("example.com:443")
+        .parse()
+        .unwrap_or_else(|_| TargetAddress::DomainPort("example.com".to_string(), 443));
+    let feature = match sample.feature.as_deref().unwrap_or("TcpForward") {
+        "UdpForward" => Feature::UdpForward,
+        "UdpBind" => Feature::UdpBind,
+        "TcpBind" => Feature::TcpBind,
+        _ => Feature::TcpForward,
+    };
+
+    let props = Arc::new(ContextProps {
+        listener: sample.listener.unwrap_or_else(|| "http".to_string()),
+        connector: sample.connector.or_else(|| Some("direct".to_string())),
+        source,
+        target,
+        request_feature: feature,
+        ..Default::default()
+    });
+
+    match program.eval(&script_globals(props)).await {
+        Ok(val) => {
+            let rendered = val
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|_| format!("{val}"));
+            Json(ScriptTestResponse {
+                ok: true,
+                output_type: Some(output_type.to_string()),
+                result: Some(rendered),
+                error: None,
+            })
+        }
+        Err(e) => Json(ScriptTestResponse {
+            ok: false,
+            output_type: Some(output_type.to_string()),
+            result: None,
+            error: Some(format!("{e:#}")),
+        }),
+    }
 });
 
 handler!(get_metrics() -> impl IntoResponse {
@@ -259,21 +701,48 @@ handler!(get_metrics() -> impl IntoResponse {
 });
 
 handler!(post_logrotate(state: Extension<Arc<ProxyServer>>) -> Result<(), MyError> {
-    if let Some(log) = &state.contexts.access_log {
-        log.reopen().await.map_err(MyError)
+    if let Some(log) = state.contexts.access_log().await {
+        log.reopen().await.map_err(MyError::internal)
     } else {
         Ok(())
     }
 });
 
-struct MyError(Error);
+struct MyError {
+    status: StatusCode,
+    err: Error,
+}
+
+impl MyError {
+    fn bad_request(err: Error) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            err,
+        }
+    }
+
+    fn internal(err: Error) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            err,
+        }
+    }
+}
 
 impl IntoResponse for MyError {
     fn into_response(self) -> Response<Body> {
-        let body = Body::from(format!("{} cause: {:?}", self.0, self.0.source()));
+        #[derive(Serialize)]
+        struct ErrBody {
+            error: String,
+        }
+        let body = serde_json::to_string(&ErrBody {
+            error: format!("{:#}", self.err),
+        })
+        .unwrap_or_else(|_| format!("{{\"error\":{:?}}}", self.err.to_string()));
         Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(body)
+            .status(self.status)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
             .unwrap_or_else(|_| Response::new(Body::empty()))
             .into_response()
     }

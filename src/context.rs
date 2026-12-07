@@ -458,7 +458,7 @@ fn context_metrics() -> &'static ContextMetrics {
 }
 
 pub struct ContextManager {
-    pub history_size: usize,
+    pub history_size: AtomicUsize,
     next_id: AtomicU64,
     // Efficient atomic counter for alive contexts
     alive_count: AtomicUsize,
@@ -466,8 +466,8 @@ pub struct ContextManager {
     pub terminated: Mutex<LinkedList<Arc<ContextProps>>>,
     // use std Mutex here because Drop is not async
     pub gc_list: StdMutex<Vec<Arc<ContextProps>>>,
-    pub access_log: Option<AccessLog>,
-    pub default_timeout: u64,
+    pub access_log: RwLock<Option<Arc<AccessLog>>>,
+    pub default_timeout: AtomicU64,
     // Efficient notification for connection termination
     termination_notify: Arc<Notify>,
 }
@@ -475,20 +475,44 @@ pub struct ContextManager {
 impl Default for ContextManager {
     fn default() -> Self {
         Self {
-            history_size: Default::default(),
+            history_size: AtomicUsize::new(0),
             next_id: Default::default(),
             alive_count: AtomicUsize::new(0),
             alive: Default::default(),
             terminated: Default::default(),
             gc_list: Default::default(),
-            access_log: None,
-            default_timeout: Default::default(),
+            access_log: RwLock::new(None),
+            default_timeout: AtomicU64::new(0),
             termination_notify: Arc::new(Notify::new()),
         }
     }
 }
 
 impl ContextManager {
+    pub fn set_default_timeout(&self, timeout: u64) {
+        self.default_timeout.store(timeout, Ordering::Relaxed);
+    }
+
+    pub fn default_timeout(&self) -> u64 {
+        self.default_timeout.load(Ordering::Relaxed)
+    }
+
+    pub fn set_history_size(&self, size: usize) {
+        self.history_size.store(size, Ordering::Relaxed);
+    }
+
+    pub fn history_size(&self) -> usize {
+        self.history_size.load(Ordering::Relaxed)
+    }
+
+    pub async fn set_access_log(&self, log: Option<Arc<AccessLog>>) {
+        *self.access_log.write().await = log;
+    }
+
+    pub async fn access_log(&self) -> Option<Arc<AccessLog>> {
+        self.access_log.read().await.clone()
+    }
+
     pub async fn create_context(
         self: &Arc<Self>,
         listener: String,
@@ -499,7 +523,7 @@ impl ContextManager {
             id,
             listener,
             source,
-            idle_timeout: self.default_timeout,
+            idle_timeout: self.default_timeout.load(Ordering::Relaxed),
             state: vec![(ContextState::ClientConnected, SystemTime::now()).into()],
             ..Default::default()
         });
@@ -544,7 +568,8 @@ impl ContextManager {
                         context_metrics().gc_count.inc_by(list.len() as u64);
                         context_metrics().gc_time.start_timer()
                     };
-                    if let Some(log) = &self.access_log {
+                    let access_log = self.access_log.read().await.clone();
+                    if let Some(log) = &access_log {
                         for props in list.iter().cloned() {
                             if let Err(e) = log.write(props).await {
                                 error!("Failed to write access log: {}", e);
@@ -559,7 +584,8 @@ impl ContextManager {
                         }
                         terminated.push_front(props);
                     }
-                    while terminated.len() > self.history_size {
+                    let history_size = self.history_size.load(Ordering::Relaxed);
+                    while terminated.len() > history_size {
                         terminated.pop_back();
                     }
                     #[cfg(feature = "metrics")]

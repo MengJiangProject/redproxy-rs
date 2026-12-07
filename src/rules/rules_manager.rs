@@ -19,12 +19,11 @@ impl RulesManager {
         }
     }
 
-    /// Set rules after initializing them with connectors
-    pub async fn set_rules(
-        &self,
+    /// Validate, compile, and bind connector targets without mutating live rules.
+    pub async fn prepare_rules(
         mut rules: Vec<Arc<Rule>>,
         connectors: &HashMap<String, Arc<dyn Connector>>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<Arc<Rule>>, Error> {
         // Initialize rules before putting them in Arc
         for r in rules.iter_mut() {
             if let Some(rule_mut) = Arc::get_mut(r) {
@@ -56,7 +55,22 @@ impl RulesManager {
             }
         }
 
+        Ok(rules)
+    }
+
+    /// Atomically replace live rules with a previously prepared list.
+    pub async fn commit_rules(&self, rules: Vec<Arc<Rule>>) {
         *self.rules.write().await = rules;
+    }
+
+    /// Set rules after initializing them with connectors
+    pub async fn set_rules(
+        &self,
+        rules: Vec<Arc<Rule>>,
+        connectors: &HashMap<String, Arc<dyn Connector>>,
+    ) -> Result<(), Error> {
+        let prepared = Self::prepare_rules(rules, connectors).await?;
+        self.commit_rules(prepared).await;
         Ok(())
     }
 
