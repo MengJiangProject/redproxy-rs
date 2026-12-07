@@ -602,6 +602,22 @@ metrics:
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
+    // And POST /rules?persist=true leaves live rules untouched when disk persistence fails
+    let rules_before = server.rules_manager.rules().await.len();
+    let (status, _) = json_request(
+        &app,
+        Method::POST,
+        "/rules?persist=true",
+        Some(json!([
+            { "filter": "request.target.port == 80", "target": "direct" },
+            { "target": "deny" }
+        ])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(server.rules_manager.rules().await.len(), rules_before);
+    assert_eq!(server.current_config().await.rules.len(), rules_before);
+
     Ok(())
 }
 

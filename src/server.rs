@@ -153,24 +153,23 @@ impl ProxyServer {
 
     pub async fn set_rules_live(&self, rules: Vec<Arc<Rule>>, persist: bool) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
-        let connectors = self.connectors.read().await;
-        self.rules_manager.set_rules(rules, &connectors).await?;
-        drop(connectors);
-
-        // Keep current_config.rules in sync with the live rules
-        let live_rules = self.rules_manager.rules().await;
-        let seq = rules_to_sequence(&live_rules);
-        drop(live_rules);
-
-        let updated_cfg = {
-            let mut cfg = self.current_config.write().await;
-            cfg.rules = seq;
-            cfg.clone()
+        // Prepare and validate rules without mutating live state yet.
+        let prepared = {
+            let connectors = self.connectors.read().await;
+            RulesManager::prepare_rules(rules, &connectors).await?
         };
+        let seq = rules_to_sequence(&prepared);
 
+        // If persistence is requested, write to disk BEFORE committing live rules so a
+        // save failure leaves both runtime rules and `current_config` completely untouched.
         if persist && let Some(path) = &self.config_path {
+            let mut updated_cfg = self.current_config.read().await.clone();
+            updated_cfg.rules = seq.clone();
             updated_cfg.save(path).await?;
         }
+
+        self.rules_manager.commit_rules(prepared).await;
+        self.current_config.write().await.rules = seq;
 
         Ok(())
     }
