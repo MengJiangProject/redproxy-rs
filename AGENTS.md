@@ -14,7 +14,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 - `cargo run -- --log debug` - Run with debug logging (levels: erro, warn, info, debug, trace)
 
 ### Feature-specific builds
-- `cargo build --no-default-features` - Build without QUIC, HTTP/3, metrics, embedded UI and SSH (currently broken, see #728)
+- `cargo build --no-default-features` - Build without QUIC, HTTP/3, metrics, embedded UI and SSH
 - `cargo build --features "quic"` - Build with only QUIC support
 - `cargo build --no-default-features --features "quic metrics embedded-ui ssh"` - Build without HTTP/3 (`h3`)
 - `cargo build --features "metrics embedded-ui"` - Build with metrics and web UI

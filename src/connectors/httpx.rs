@@ -1030,6 +1030,7 @@ mod tests {
         assert!(from_value(&value).is_err());
     }
 
+    #[cfg(feature = "h3")]
     #[test]
     fn h3_is_accepted_with_tls_and_valid_quic_settings() {
         let load = |extra: &str| {
@@ -1051,6 +1052,16 @@ mod tests {
         ] {
             assert!(load(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[cfg(not(feature = "h3"))]
+    #[test]
+    fn h3_is_rejected_without_h3_feature() {
+        let yaml = "name: t\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: h3\ntls: {}\n";
+        let err = from_value(&serde_yaml_ng::from_str(yaml).unwrap())
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("h3"), "{err}");
     }
 
     #[test]

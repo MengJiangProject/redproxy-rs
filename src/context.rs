@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize, de::Visitor, ser::SerializeStruct};
 use std::{
     collections::{HashMap, LinkedList},
     fmt::{Debug, Display},
+    future::Future,
     io::{Error as IoError, Result as IoResult},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     ops::DerefMut,
@@ -695,12 +696,7 @@ pub fn run_io_task(
 }
 
 /// IO loop function signature - same as copy_bidi
-pub type IOLoopFn = fn(
-    ContextRef,
-    &IoParams,
-) -> Pin<
-    Box<dyn futures_util::Future<Output = std::result::Result<(), anyhow::Error>> + Send>,
->;
+pub type IOLoopFn = fn(ContextRef, &IoParams) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
 pub struct Context {
     props: Arc<ContextProps>,

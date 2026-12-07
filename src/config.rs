@@ -86,14 +86,35 @@ fn default_timeout() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::{connectors, listeners, rules};
 
     #[tokio::test]
     async fn test_load() {
-        use super::*;
         let cfg = Config::load("config.yaml").await.unwrap();
         let _listeners = listeners::from_config(&cfg.listeners).unwrap();
+        #[cfg(feature = "quic")]
         let _connectors = connectors::from_config(&cfg.connectors).unwrap();
+        #[cfg(not(feature = "quic"))]
+        {
+            let err = connectors::from_config(&cfg.connectors).err().unwrap();
+            assert!(
+                err.to_string().contains("unknown connector type: \"quic\""),
+                "{err}"
+            );
+            let non_quic: Vec<_> = cfg
+                .connectors
+                .iter()
+                .filter(|c| {
+                    c.get("type")
+                        .or_else(|| c.get("name"))
+                        .and_then(|v| v.as_str())
+                        != Some("quic")
+                })
+                .cloned()
+                .collect();
+            let _connectors = connectors::from_config(&non_quic).unwrap();
+        }
         let _rules = rules::from_config(&cfg.rules).unwrap();
     }
 }

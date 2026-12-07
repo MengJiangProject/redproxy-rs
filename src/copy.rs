@@ -98,13 +98,13 @@ async fn copy_frames_bidi(
             // Idle timeout check
             _ = interval.tick() => {
                 if server_stat.is_timeout(idle_timeout) && client_stat.is_timeout(idle_timeout) {
-                    return Err(anyhow::anyhow!("idle timeout"));
+                    return Err(anyhow!("idle timeout"));
                 }
             }
             // Cancellation
             _ = cancellation_token.cancelled() => {
                 tracing::info!("Frame copy cancelled");
-                return Err(anyhow::anyhow!("cancelled"));
+                return Err(anyhow!("cancelled"));
             }
         }
     }
@@ -149,15 +149,19 @@ pub fn copy_bidi(
         // Create futures for available transports
         let mut tasks = Vec::new();
 
+        #[cfg(feature = "metrics")]
         let server_counter = io_metrics()
             .server_bytes
             .with_label_values(&[server_label.as_str()]);
+        #[cfg(feature = "metrics")]
         let client_counter = io_metrics()
             .client_bytes
             .with_label_values(&[client_label.as_str()]);
         // Add stream copy task if streams exist
         if let Some((client_stream, server_stream)) = streams {
+            #[cfg(feature = "metrics")]
             let client_counter = client_counter.clone();
+            #[cfg(feature = "metrics")]
             let server_counter = server_counter.clone();
             let stream_task =
                 crate::io::BufferedStream::copy_bidirectional(client_stream, server_stream)
@@ -167,7 +171,6 @@ pub fn copy_bidi(
                     .with_stats(
                         {
                             let client_stat = client_stat.clone();
-                            #[cfg(feature = "metrics")]
                             move |bytes| {
                                 client_stat.incr_sent_bytes(bytes);
                                 #[cfg(feature = "metrics")]
@@ -176,7 +179,6 @@ pub fn copy_bidi(
                         },
                         {
                             let server_stat = server_stat.clone();
-                            #[cfg(feature = "metrics")]
                             move |bytes| {
                                 server_stat.incr_sent_bytes(bytes);
                                 #[cfg(feature = "metrics")]
@@ -205,14 +207,7 @@ pub fn copy_bidi(
                 idle_timeout,
                 cancellation_token.clone(),
                 #[cfg(feature = "metrics")]
-                (
-                    io_metrics()
-                        .client_bytes
-                        .with_label_values(&[client_label.as_str()]),
-                    io_metrics()
-                        .server_bytes
-                        .with_label_values(&[server_label.as_str()]),
-                ),
+                (client_counter, server_counter),
             );
             tasks.push(Box::pin(async move {
                 frame_task.await.context("Frame copy failed")?;

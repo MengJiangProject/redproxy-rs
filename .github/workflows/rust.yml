@@ -61,8 +61,14 @@ jobs:
       - name: Clippy check
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      - name: Clippy check (no default features)
+        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+
       - name: Run tests
         run: cargo test --workspace --all-features --verbose
+
+      - name: Run tests (no default features)
+        run: cargo test --workspace --no-default-features
 
       - name: Build debug
         run: cargo build --workspace --all-targets --all-features
