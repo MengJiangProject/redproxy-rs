@@ -35,7 +35,7 @@
           rustc = toolchain;
         }).buildRustPackage {
           pname = "redproxy-rs";
-          version = "0.10.0";
+          version = "0.11.0";
           src = ./.;
           doCheck = false;
           doInstallCheck = false;
