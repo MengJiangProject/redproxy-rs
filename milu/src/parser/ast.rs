@@ -88,7 +88,7 @@ pub enum ExprKind {
     Match(Box<Expr>, Vec<MatchArm>),
 }
 
-/// One arm `pattern if guard => body` of a `match`.
+/// One arm `pattern if guard -> body` of a `match`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchArm {
     pub pat: MatchPat,
@@ -463,7 +463,7 @@ impl fmt::Display for Expr {
                     if let Some(g) = &arm.guard {
                         write!(f, " if {g}")?;
                     }
-                    write!(f, " => {})", arm.body)?;
+                    write!(f, " -> {})", arm.body)?;
                 }
                 write!(f, ")")
             }

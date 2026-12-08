@@ -340,17 +340,17 @@ metrics:
         async move { json_request(&app, Method::POST, "/scripts/test", Some(body)).await }
     };
 
-    let router = r#"match extra(request, "user") {
-  Some(u) => if u == "alice" then Connector::Derive({
-                base: "tpl_socks", server: `egress-${u}.internal`, port: 1080 })
+    let router = r#"match extra(request, "user") with
+| Some(u) -> if u == "alice" then Connector::Derive({
+               base: "tpl_socks", server: `egress-${u}.internal`, port: 1080 })
              else if u == "bob" then Connector::Static("direct")
              else if u == "carol" then Connector::Httpx({
-                server: "edge.example", port: 443, protocol: HttpProtocol::H2({}),
-                tlsProfile: "corp", tag: "edge" })
+               server: "edge.example", port: 443, protocol: HttpProtocol::H2({}),
+               tlsProfile: "corp", tag: "edge" })
              else if u == "dave" then Connector::Derive({ base: "tpl_hx", server: "other.example" })
-             else Connector::Socks({ server: "s.example", port: 1080 }),
-  None => Connector::Deny
-}"#;
+             else Connector::Socks({ server: "s.example", port: 1080 })
+| None -> Connector::Deny
+end"#;
 
     // Deny
     let (status, r) = preview(router, json!({})).await;

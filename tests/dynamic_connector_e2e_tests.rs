@@ -368,8 +368,8 @@ struct Ports {
 }
 
 const ROUTER_SCRIPT: &str = r#"
-match extra(request, "user") {
-  Some(u) =>
+match extra(request, "user") with
+| Some(u) ->
     if u == "alice" then Connector::Derive({
       base: "tpl_socks", server: "127.0.0.1", port: @SOCKS@,
       auth: { username: u, password: `pw-${u}` }, tag: "via_socks" })
@@ -401,9 +401,9 @@ match extra(request, "user") {
       base: "tpl_socks", port: 1 / (request.source.port - request.source.port) })
     else if u == "bigport" then Connector::Derive({
       base: "tpl_socks", server: "127.0.0.1", port: 70000 })
-    else Connector::Deny,
-  None => Connector::Deny
-}
+    else Connector::Deny
+| None -> Connector::Deny
+end
 "#;
 
 async fn start_main(up: &Upstreams, extra_rules: &str) -> (Proxy, Ports) {

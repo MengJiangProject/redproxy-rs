@@ -1340,44 +1340,83 @@ mod phase1b {
 
     #[test]
     fn match_expressions() {
-        assert_eq!(sexp("match x {}"), "(match x)");
-        assert_eq!(sexp("match x { _ => 1 }"), "(match x (_ => 1))");
-        assert_eq!(sexp("match x { _ => 1, }"), "(match x (_ => 1))");
+        assert_eq!(sexp("match x with end"), "(match x)");
+        assert_eq!(sexp("match x with _ -> 1 end"), "(match x (_ -> 1))");
+        assert_eq!(sexp("match x with | _ -> 1 end"), "(match x (_ -> 1))");
         assert_eq!(
-            sexp("match x { 1 => 2, -1 => 3, true => 4, \"s\" => 5, y => y }"),
-            "(match x (1 => 2) (-1 => 3) (true => 4) (\"s\" => 5) (y => y))"
+            sexp("match x with | 1 -> 2 | -1 -> 3 | true -> 4 | \"s\" -> 5 | y -> y end"),
+            "(match x (1 -> 2) (-1 -> 3) (true -> 4) (\"s\" -> 5) (y -> y))"
         );
         assert_eq!(
-            sexp("match x { y if y > 1 => 1, _ => 0 }"),
-            "(match x (y if (> y 1) => 1) (_ => 0))"
+            sexp("match x with 1 -> 2 | 3 -> 4 end"),
+            "(match x (1 -> 2) (3 -> 4))"
+        );
+        assert_eq!(
+            sexp("match x with | y if y > 1 -> 1 | _ -> 0 end"),
+            "(match x (y if (> y 1) -> 1) (_ -> 0))"
         );
         // `match` is an expression of the same level as `if` and `let`
         assert_eq!(
-            sexp("if match x { _ => true } then 1 else 2"),
-            "(if (match x (_ => true)) 1 2)"
+            sexp("if match x with | _ -> true end then 1 else 2"),
+            "(if (match x (_ -> true)) 1 2)"
         );
-        assert_eq!(sexp("1 + (match x { _ => 1 })"), "(+ 1 (match x (_ => 1)))");
-        assert!(parse_err("1 + match x { _ => 1 }").contains("expected expression"));
         assert_eq!(
-            sexp("match match x { _ => 1 } { _ => 2 }"),
-            "(match (match x (_ => 1)) (_ => 2))"
+            sexp("1 + (match x with | _ -> 1 end)"),
+            "(+ 1 (match x (_ -> 1)))"
         );
-        // a record literal can be scrutinee and result
+        assert!(parse_err("1 + match x with | _ -> 1 end").contains("expected expression"));
         assert_eq!(
-            sexp("match {a: 1} { _ => {b: 2} }"),
-            "(match (record (a 1)) (_ => (record (b 2))))"
+            sexp("match match x with | _ -> 1 end with | _ -> 2 end"),
+            "(match (match x (_ -> 1)) (_ -> 2))"
+        );
+        // nested match inside an arm body needs no parentheses because `end` closes it
+        assert_eq!(
+            sexp("match x with | 1 -> match y with | 2 -> 20 | _ -> 30 end | _ -> 40 end"),
+            "(match x (1 -> (match y (2 -> 20) (_ -> 30))) (_ -> 40))"
+        );
+        // a record literal can be scrutinee and result without brace collision
+        assert_eq!(
+            sexp("match {a: 1} with | _ -> {b: 2} end"),
+            "(match (record (a 1)) (_ -> (record (b 2))))"
         );
         // the ternary is part of the arm body
         assert_eq!(
-            sexp("match x { _ => a ? 1 : 2 }"),
-            "(match x (_ => (if a 1 2)))"
+            sexp("match x with | _ -> a ? 1 : 2 end"),
+            "(match x (_ -> (if a 1 2)))"
         );
     }
 
     #[test]
+    fn match_bar_and_bitwise_or() {
+        // `||` (logical OR) stays an operator inside arm bodies
+        assert_eq!(
+            sexp("match x with | 1 -> a || b | _ -> false end"),
+            "(match x (1 -> (|| a b)) (_ -> false))"
+        );
+        // bitwise `|` works freely in scrutinee, guard, brackets, records,
+        // `if` cond/then, ternary yes, and `let` binding values
+        assert_eq!(
+            sexp("match a | b with | x if (x | 1) > 0 -> (x | 2) | _ -> 0 end"),
+            "(match (| a b) (x if (> (| x 1) 0) -> (| x 2)) (_ -> 0))"
+        );
+        assert_eq!(
+            sexp("match x with | x if x | 1 == 1 -> [x | 2] | _ -> [{k: 1 | 2}.k] end"),
+            "(match x (x if (| x (== 1 1)) -> [(| x 2)]) (_ -> [(. (record (k (| 1 2))) k)]))"
+        );
+        assert_eq!(
+            sexp(
+                "match x with | 1 -> if a | b then c | d else (e | f) | 2 -> let v = 1 | 2 in v | _ -> c ? a | b : 0 end"
+            ),
+            "(match x (1 -> (if (| a b) (| c d) (| e f))) (2 -> (let ((v (| 1 2))) v)) (_ -> (if c (| a b) 0)))"
+        );
+        // unparenthesized `|` at the top level of an arm body starts the next arm
+        assert!(parse_err("match x with | 1 -> a | b end").contains("'if' or '->'"));
+    }
+
+    #[test]
     fn match_patterns() {
-        let pat = |p: &str| sexp(&format!("match x {{ {p} => 1 }}"));
-        let arm = |p: &str| format!("(match x ({p} => 1))");
+        let pat = |p: &str| sexp(&format!("match x with | {p} -> 1 end"));
+        let arm = |p: &str| format!("(match x ({p} -> 1))");
         assert_eq!(pat("None"), arm("None"));
         assert_eq!(pat("Some(y)"), arm("(Some y)"));
         assert_eq!(pat("Some(Some(_))"), arm("(Some (Some _))"));
@@ -1399,7 +1438,10 @@ mod phase1b {
         assert_eq!(pat("0x10"), arm("16"));
         assert_eq!(pat("_x"), arm("_x"));
         // reserved words are fine as explicit keys
-        assert_eq!(pat("{ match: m, in: _ }"), arm("(record (match m) (in _))"));
+        assert_eq!(
+            pat("{ match: m, with: w, end: e, in: _ }"),
+            arm("(record (match m) (with w) (end e) (in _))")
+        );
         // whitespace and comments between tokens
         assert_eq!(pat("Some ( /* c */ y )"), arm("(Some y)"));
     }
@@ -1407,69 +1449,124 @@ mod phase1b {
     #[test]
     fn match_pattern_errors() {
         let e = |src: &str| parse_err(src);
-        assert!(e("match x { Some(a, b) => 1 }").contains("single pattern"));
-        assert!(e("match x { C::V(a, b) => 1 }").contains("C::V((a, b))"));
-        assert!(e("match x { { a, a } => 1 }").contains("duplicate field `a`"));
-        assert!(e("match x { { a: 1, a: 2 } => 1 }").contains("duplicate field `a`"));
-        assert!(e("match x { { .., .. } => 1 }").contains("only appear once"));
-        assert!(e("match x { { if } => 1 }").contains("shorthand"));
-        assert!(e("match x { { _ } => 1 }").contains("shorthand"));
-        assert!(e("match x { { None } => 1 }").contains("shorthand"));
-        assert!(e("match x { 1 }").contains("'if' or '=>'"));
-        assert!(e("match x { 1 if y }").contains("'=>'"));
-        assert!(e("match x { 1 => 2 3 }").contains("',' or '}'"));
-        assert!(e("match x { - => 1 }").contains("expected pattern"));
-        assert!(e("match x { if => 1 }").contains("expected pattern"));
-        assert!(e("match x { C:: => 1 }").contains("variant name"));
-        assert!(e("match x").contains("'{' after match scrutinee"));
-        assert!(e("match x {").contains("unclosed '{'"));
-        assert!(e("match x { 1 => 2,, }").contains("expected pattern"));
+        assert!(e("match x with | Some(a, b) -> 1 end").contains("single pattern"));
+        assert!(e("match x with | C::V(a, b) -> 1 end").contains("C::V((a, b))"));
+        assert!(e("match x with | { a, a } -> 1 end").contains("duplicate field `a`"));
+        assert!(e("match x with | { a: 1, a: 2 } -> 1 end").contains("duplicate field `a`"));
+        assert!(e("match x with | { .., .. } -> 1 end").contains("only appear once"));
+        assert!(e("match x with | { if } -> 1 end").contains("shorthand"));
+        assert!(e("match x with | { _ } -> 1 end").contains("shorthand"));
+        assert!(e("match x with | { None } -> 1 end").contains("shorthand"));
+        assert!(e("match x with | 1 end").contains("'if' or '->'"));
+        assert!(e("match x with | 1 if y end").contains("'->'"));
+        assert!(e("match x with | 1 -> 2 3 end").contains("'|' or 'end'"));
+        assert!(e("match x with | - -> 1 end").contains("expected pattern"));
+        assert!(e("match x with | -> 1 end").contains("expected pattern"));
+        assert!(e("match x with | if -> 1 end").contains("expected pattern"));
+        assert!(e("match x with | C:: -> 1 end").contains("variant name"));
+        assert!(e("match x").contains("unclosed 'match'"));
+        assert!(e("match x with").contains("unclosed 'match'"));
+        assert!(e("match x with | 1 -> 2").contains("unclosed 'match'"));
+        assert!(e("match x with | end").contains("expected pattern"));
+        assert!(e("match x with | 1 -> 2 | end").contains("expected pattern"));
+        assert!(e("match x with || 1 -> 2 end").contains("expected pattern"));
+        assert!(e("match x with | 1 -> 2 || 3 -> 4 end").contains("'|' or 'end'"));
     }
 
     #[test]
     fn match_is_reserved_but_usable_as_a_key() {
-        for src in ["let match = 1 in match", "match", "match + 1", "f(match)"] {
+        for src in [
+            "let match = 1 in match",
+            "match",
+            "match + 1",
+            "f(match)",
+            "let with = 1 in with",
+            "let end = 1 in end",
+            "with + 1",
+            "end + 1",
+        ] {
             assert!(parse(src).is_err(), "{src}");
         }
         assert_eq!(sexp("x.match"), "(. x match)");
-        assert_eq!(sexp("{match: 1}"), "(record (match 1))");
+        assert_eq!(sexp("x.with"), "(. x with)");
+        assert_eq!(sexp("x.end"), "(. x end)");
+        assert_eq!(
+            sexp("{match: 1, with: 2, end: 3}"),
+            "(record (match 1) (with 2) (end 3))"
+        );
         assert_eq!(sexp("{match: 1}.match"), "(. (record (match 1)) match)");
         assert!(parse_err("{match}").contains("reserved word 'match'"));
+        assert!(parse_err("{with}").contains("reserved word 'with'"));
+        assert!(parse_err("{end}").contains("reserved word 'end'"));
         assert_eq!(sexp("matches"), "matches");
-        assert_eq!(sexp("rematch + match_1"), "(+ rematch match_1)");
+        assert_eq!(
+            sexp("rematch + match_1 + within + ends"),
+            "(+ rematch match_1 within ends)"
+        );
         // case-sensitive
         assert_eq!(sexp("Match"), "Match");
+        assert_eq!(sexp("With"), "With");
+        assert_eq!(sexp("End"), "End");
         assert!(parse_err("match = 1").contains("expected"));
     }
 
     #[test]
     fn guard_arrow_is_not_an_assignment() {
-        // `=>` after a pattern is never `=`; `let` still needs `in`
+        // `->` stops guard expressions cleanly (does not parse as `-` followed by `>`)
         assert_eq!(
-            sexp("match x { y if y == 1 => 2, z => 3 }"),
-            "(match x (y if (== y 1) => 2) (z => 3))"
+            sexp("match x with | y if y == 1 -> 2 | z -> 3 end"),
+            "(match x (y if (== y 1) -> 2) (z -> 3))"
         );
         assert_eq!(
-            sexp("match x { y if let a = 1 in a == y => 2, _ => 3 }"),
-            "(match x (y if (let ((a 1)) (== a y)) => 2) (_ => 3))"
+            sexp("match x with | y if y - 1 == 0 -> 2 | z -> 3 end"),
+            "(match x (y if (== (- y 1) 0) -> 2) (z -> 3))"
+        );
+        assert_eq!(
+            sexp("match x with | y if let a = 1 in a == y -> 2 | _ -> 3 end"),
+            "(match x (y if (let ((a 1)) (== a y)) -> 2) (_ -> 3))"
         );
     }
 
     #[test]
     fn match_nesting_limits() {
-        let nested = |k: usize| format!("{}1{}", "match 1 { _ => ".repeat(k), " }".repeat(k));
+        let nested =
+            |k: usize| format!("{}1{}", "match 1 with | _ -> ".repeat(k), " end".repeat(k));
         assert!(parse(&nested(100)).is_ok());
         assert!(parse_err(&nested(MAX_DEPTH + 10)).contains("nested too deeply"));
-        let pat = |k: usize| format!("match 1 {{ {}x{} => 1 }}", "Some(".repeat(k), ")".repeat(k));
+        let pat = |k: usize| {
+            format!(
+                "match 1 with | {}x{} -> 1 end",
+                "Some(".repeat(k),
+                ")".repeat(k)
+            )
+        };
         assert!(parse(&pat(100)).is_ok());
         assert!(parse_err(&pat(MAX_DEPTH + 10)).contains("nested too deeply"));
-        let pat = |k: usize| format!("match 1 {{ {}x{} => 1 }}", "(".repeat(k), ",)".repeat(k));
+        let pat = |k: usize| {
+            format!(
+                "match 1 with | {}x{} -> 1 end",
+                "(".repeat(k),
+                ",)".repeat(k)
+            )
+        };
         assert!(parse(&pat(100)).is_ok());
         assert!(parse_err(&pat(MAX_DEPTH + 10)).contains("nested too deeply"));
-        let pat = |k: usize| format!("match 1 {{ {}x{} => 1 }}", "{a: ".repeat(k), "}".repeat(k));
+        let pat = |k: usize| {
+            format!(
+                "match 1 with | {}x{} -> 1 end",
+                "{a: ".repeat(k),
+                "}".repeat(k)
+            )
+        };
         assert!(parse(&pat(100)).is_ok());
         assert!(parse_err(&pat(MAX_DEPTH + 10)).contains("nested too deeply"));
-        let pat = |k: usize| format!("match 1 {{ {}x{} => 1 }}", "E::V(".repeat(k), ")".repeat(k));
+        let pat = |k: usize| {
+            format!(
+                "match 1 with | {}x{} -> 1 end",
+                "E::V(".repeat(k),
+                ")".repeat(k)
+            )
+        };
         assert!(parse(&pat(100)).is_ok());
         assert!(parse_err(&pat(MAX_DEPTH + 10)).contains("nested too deeply"));
     }
@@ -1479,22 +1576,34 @@ mod phase1b {
         type Shape = fn(usize) -> String;
         let shapes: &[(&str, Shape)] = &[
             ("match", |k| {
-                format!("{}1{}", "match 1 { _ => ".repeat(k), " }".repeat(k))
+                format!("{}1{}", "match 1 with | _ -> ".repeat(k), " end".repeat(k))
             }),
             ("some pattern", |k| {
-                format!("match 1 {{ {}x{} => 1 }}", "Some(".repeat(k), ")".repeat(k))
+                format!(
+                    "match 1 with | {}x{} -> 1 end",
+                    "Some(".repeat(k),
+                    ")".repeat(k)
+                )
             }),
             ("tuple pattern", |k| {
-                format!("match 1 {{ {}x{} => 1 }}", "(".repeat(k), ",)".repeat(k))
+                format!(
+                    "match 1 with | {}x{} -> 1 end",
+                    "(".repeat(k),
+                    ",)".repeat(k)
+                )
             }),
             ("record pattern", |k| {
-                format!("match 1 {{ {}x{} => 1 }}", "{a: ".repeat(k), "}".repeat(k))
+                format!(
+                    "match 1 with | {}x{} -> 1 end",
+                    "{a: ".repeat(k),
+                    "}".repeat(k)
+                )
             }),
             ("guard", |k| {
                 format!(
-                    "match 1 {{ _ if {}true{} => 1 }}",
-                    "match 1 { _ => ".repeat(k),
-                    " }".repeat(k)
+                    "match 1 with | _ if {}true{} -> 1 end",
+                    "match 1 with | _ -> ".repeat(k),
+                    " end".repeat(k)
                 )
             }),
         ];
@@ -1528,16 +1637,16 @@ mod phase1b {
     #[test]
     fn match_ast_ignores_spans() {
         assert_eq!(
-            parse("match x{Some(a)if a>1=>a,_=>0}").unwrap(),
-            parse("match  x { Some( a ) if a > 1 => a , _ => 0 , }").unwrap()
+            parse("match x with Some(a)if a>1->a|_->0 end").unwrap(),
+            parse("match  x  with | Some( a ) if a > 1 -> a | _ -> 0 end").unwrap()
         );
         assert_ne!(
-            parse("match x { 1 => 1 }").unwrap(),
-            parse("match x { 2 => 1 }").unwrap()
+            parse("match x with | 1 -> 1 end").unwrap(),
+            parse("match x with | 2 -> 1 end").unwrap()
         );
         assert_ne!(
-            parse("match x { a => 1 }").unwrap(),
-            parse("match x { _ => 1 }").unwrap()
+            parse("match x with | a -> 1 end").unwrap(),
+            parse("match x with | _ -> 1 end").unwrap()
         );
     }
 

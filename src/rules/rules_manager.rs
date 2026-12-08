@@ -832,14 +832,14 @@ mod tests {
         let m = manager(&script_rule(
             Some("router"),
             None,
-            r#"match extra(request, "user") {
-  Some(u) => if u == "static" then Connector::Static("plain_socks")
+            r#"match extra(request, "user") with
+| Some(u) -> if u == "static" then Connector::Static("plain_socks")
              else if u == "alice" then Connector::Derive({
                base: "tpl_socks", server: `egress-${u}.internal`, port: 1080,
                auth: { username: u, password: "pw" } })
-             else Connector::Deny,
-  None => Connector::Deny
-}"#,
+             else Connector::Deny
+| None -> Connector::Deny
+end"#,
         ))
         .await;
         assert!(matches!(
@@ -916,12 +916,12 @@ mod tests {
         let m = manager(&script_rule(
             None,
             None,
-            r#"match request.target.port {
-  1 => Connector::Derive({ base: "tpl_http", server: "10.0.0.5", port: 8080, forceConnect: true }),
-  2 => Connector::Derive({ base: "plain_socks", server: "10.0.0.6", port: 2222 }),
-  3 => Connector::Derive({ base: "plain_socks", port: 9 }),
-  _ => Connector::Derive({ base: "tpl_direct", fwmark: 7 })
-}"#,
+            r#"match request.target.port with
+| 1 -> Connector::Derive({ base: "tpl_http", server: "10.0.0.5", port: 8080, forceConnect: true })
+| 2 -> Connector::Derive({ base: "plain_socks", server: "10.0.0.6", port: 2222 })
+| 3 -> Connector::Derive({ base: "plain_socks", port: 9 })
+| _ -> Connector::Derive({ base: "tpl_direct", fwmark: 7 })
+end"#,
         ))
         .await;
         let det = |port| {
@@ -982,7 +982,7 @@ mod tests {
             None,
             None,
             r#"Connector::Derive({ base: "tpl_http", auth: { username: "u",
-  password: match env("REDPROXY_TEST_UPSTREAM_PASS") { Some(p) => p, None => "none" } } })"#,
+  password: match env("REDPROXY_TEST_UPSTREAM_PASS") with | Some(p) -> p | None -> "none" end } })"#,
         ))
         .await;
         let (spec, _, _) = dynamic(m.eval_rules(&request(None, 1).await).await.unwrap());
@@ -1088,14 +1088,14 @@ mod tests {
         let m = manager(&script_rule(
             None,
             None,
-            r#"match request.target.port {
-  1 => Connector::Httpx({ server: "h", port: 443 }),
-  2 => Connector::Httpx({ server: "h", port: 443, protocol: HttpProtocol::Http1({ keepAlive: false }) }),
-  3 => Connector::Httpx({ server: "h", port: 443, protocol: HttpProtocol::H2({ maxConcurrentStreams: 10 }),
+            r#"match request.target.port with
+| 1 -> Connector::Httpx({ server: "h", port: 443 })
+| 2 -> Connector::Httpx({ server: "h", port: 443, protocol: HttpProtocol::Http1({ keepAlive: false }) })
+| 3 -> Connector::Httpx({ server: "h", port: 443, protocol: HttpProtocol::H2({ maxConcurrentStreams: 10 }),
          enableForwardProxy: false, interceptWebsocketUpgrades: true, connectTimeoutSecs: 3,
-         auth: { username: "a", password: "b" }, tlsProfile: "corp", tag: "edge" }),
-  _ => Connector::Httpx({ server: "h", port: 443, protocol: HttpProtocol::Http1({}) })
-}"#,
+         auth: { username: "a", password: "b" }, tlsProfile: "corp", tag: "edge" })
+| _ -> Connector::Httpx({ server: "h", port: 443, protocol: HttpProtocol::Http1({}) })
+end"#,
         ))
         .await;
         let d = |port| {
@@ -1315,12 +1315,12 @@ mod tests {
         let m = manager(&script_rule(
             None,
             None,
-            r#"match request.target.port {
-  1 => Connector::Derive({ base: "tpl_hx", server: "edge.example", port: 8443,
-         auth: { username: "u", password: "p" } }),
-  2 => Connector::Derive({ base: "tpl_hx2", server: "edge.example", port: 9443 }),
-  _ => Connector::Derive({ base: "hx", tag: "static_hx" })
-}"#,
+            r#"match request.target.port with
+| 1 -> Connector::Derive({ base: "tpl_hx", server: "edge.example", port: 8443,
+         auth: { username: "u", password: "p" } })
+| 2 -> Connector::Derive({ base: "tpl_hx2", server: "edge.example", port: 9443 })
+| _ -> Connector::Derive({ base: "hx", tag: "static_hx" })
+end"#,
         ))
         .await;
         let d = |port| {
@@ -1380,13 +1380,13 @@ mod tests {
         let m = manager(&script_rule(
             None,
             None,
-            r#"match request.target.port {
-  1 => Connector::Direct({ bind: "127.0.0.1" }),
-  2 => Connector::Socks({ server: "127.0.0.1", port: 1, version: 4 }),
-  3 => Connector::Socks({ server: "127.0.0.1", port: 1, tlsProfile: "corp" }),
-  4 => Connector::Http({ server: "127.0.0.1", port: 1, tlsProfile: "corp" }),
-  _ => Connector::Derive({ base: "tpl_socks", port: 9 })
-}"#,
+            r#"match request.target.port with
+| 1 -> Connector::Direct({ bind: "127.0.0.1" })
+| 2 -> Connector::Socks({ server: "127.0.0.1", port: 1, version: 4 })
+| 3 -> Connector::Socks({ server: "127.0.0.1", port: 1, tlsProfile: "corp" })
+| 4 -> Connector::Http({ server: "127.0.0.1", port: 1, tlsProfile: "corp" })
+| _ -> Connector::Derive({ base: "tpl_socks", port: 9 })
+end"#,
         ))
         .await;
         let mut seen: Vec<Arc<dyn Connector>> = Vec::new();
@@ -1452,18 +1452,18 @@ mod tests {
         let m = manager(&script_rule(
             None,
             None,
-            r#"match request.target.port {
-  1 => Connector::Httpx({ server: "127.0.0.1", port: 1 }),
-  2 => Connector::Httpx({ server: "127.0.0.1", port: 1,
-         protocol: HttpProtocol::Http1({ keepAlive: true }), enableForwardProxy: false }),
-  3 => Connector::Httpx({ server: "127.0.0.1", port: 1,
-         protocol: HttpProtocol::Http1({ keepAlive: false }) }),
-  4 => Connector::Httpx({ server: "127.0.0.1", port: 2 }),
-  5 => Connector::Httpx({ server: "127.0.0.1", port: 1, tlsProfile: "corp" }),
-  6 => Connector::Httpx({ server: "127.0.0.1", port: 1, tlsProfile: "other" }),
-  7 => Connector::Httpx({ server: "127.0.0.1", port: 1, protocol: HttpProtocol::H2({}), tlsProfile: "corp" }),
-  _ => Connector::Derive({ base: "tpl_hx", port: 1 })
-}"#,
+            r#"match request.target.port with
+| 1 -> Connector::Httpx({ server: "127.0.0.1", port: 1 })
+| 2 -> Connector::Httpx({ server: "127.0.0.1", port: 1,
+         protocol: HttpProtocol::Http1({ keepAlive: true }), enableForwardProxy: false })
+| 3 -> Connector::Httpx({ server: "127.0.0.1", port: 1,
+         protocol: HttpProtocol::Http1({ keepAlive: false }) })
+| 4 -> Connector::Httpx({ server: "127.0.0.1", port: 2 })
+| 5 -> Connector::Httpx({ server: "127.0.0.1", port: 1, tlsProfile: "corp" })
+| 6 -> Connector::Httpx({ server: "127.0.0.1", port: 1, tlsProfile: "other" })
+| 7 -> Connector::Httpx({ server: "127.0.0.1", port: 1, protocol: HttpProtocol::H2({}), tlsProfile: "corp" })
+| _ -> Connector::Derive({ base: "tpl_hx", port: 1 })
+end"#,
         ))
         .await;
         let mut keys = Vec::new();

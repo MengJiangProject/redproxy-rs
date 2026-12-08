@@ -3424,118 +3424,147 @@ mod matching {
     #[tokio::test]
     async fn literal_patterns() {
         assert_eq!(
-            show("match 2 { 1 => \"a\", 2 => \"b\", _ => \"c\" }").await,
+            show("match 2 with | 1 -> \"a\" | 2 -> \"b\" | _ -> \"c\" end").await,
             "\"b\""
         );
         assert_eq!(
-            show("match 9 { 1 => \"a\", 2 => \"b\", _ => \"c\" }").await,
+            show("match 9 with | 1 -> \"a\" | 2 -> \"b\" | _ -> \"c\" end").await,
             "\"c\""
         );
-        assert_eq!(show("match -1 { -1 => 1, _ => 0 }").await, "1");
+        assert_eq!(show("match -1 with | -1 -> 1 | _ -> 0 end").await, "1");
         assert_eq!(
-            show("match 0 { -1 => 1, 0 => 2, 1 => 3, _ => 4 }").await,
+            show("match 0 with | -1 -> 1 | 0 -> 2 | 1 -> 3 | _ -> 4 end").await,
             "2"
         );
-        assert_eq!(show("match n - 8 { -1 => 1, _ => 0 }").await, "1");
-        assert_eq!(show("match 0xff { 255 => 1, _ => 0 }").await, "1");
-        assert_eq!(show("match true { true => 1, false => 0 }").await, "1");
-        assert_eq!(show("match n == 8 { true => 1, false => 0 }").await, "0");
+        assert_eq!(show("match n - 8 with | -1 -> 1 | _ -> 0 end").await, "1");
+        assert_eq!(show("match 0xff with | 255 -> 1 | _ -> 0 end").await, "1");
         assert_eq!(
-            show("match \"x\" { \"x\" => 1, \"y\" => 2, _ => 3 }").await,
+            show("match true with | true -> 1 | false -> 0 end").await,
             "1"
         );
-        assert_eq!(show("match \"\" { \"\" => 1, _ => 2 }").await, "1");
-        assert_eq!(show("match \"é\" { \"é\" => 1, _ => 2 }").await, "1");
+        assert_eq!(
+            show("match n == 8 with | true -> 1 | false -> 0 end").await,
+            "0"
+        );
+        assert_eq!(
+            show("match \"x\" with | \"x\" -> 1 | \"y\" -> 2 | _ -> 3 end").await,
+            "1"
+        );
+        assert_eq!(show("match \"\" with | \"\" -> 1 | _ -> 2 end").await, "1");
+        assert_eq!(
+            show("match \"é\" with | \"é\" -> 1 | _ -> 2 end").await,
+            "1"
+        );
         // a host global
-        assert_eq!(show("match s { \"host\" => 1, _ => 2 }").await, "1");
-        assert_eq!(show("match n { 7 => 1, _ => 2 }").await, "1");
+        assert_eq!(show("match s with | \"host\" -> 1 | _ -> 2 end").await, "1");
+        assert_eq!(show("match n with | 7 -> 1 | _ -> 2 end").await, "1");
         // empty arms at the end are allowed with a trailing comma
-        assert_eq!(show("match 1 { _ => 2, }").await, "2");
+        assert_eq!(show("match 1 with | _ -> 2 end").await, "2");
     }
 
     #[tokio::test]
     async fn binding_and_wildcard_patterns() {
-        assert_eq!(show("match 5 { x => x + 1 }").await, "6");
-        assert_eq!(show("match 5 { _ => 1 }").await, "1");
-        assert_eq!(show("match (1, 2) { (a, b) => a * 10 + b }").await, "12");
-        assert_eq!(show("match (1, 2) { (_, b) => b }").await, "2");
+        assert_eq!(show("match 5 with | x -> x + 1 end").await, "6");
+        assert_eq!(show("match 5 with | _ -> 1 end").await, "1");
         assert_eq!(
-            show("match (1, (2, 3)) { (a, (b, c)) => a + b + c }").await,
+            show("match (1, 2) with | (a, b) -> a * 10 + b end").await,
+            "12"
+        );
+        assert_eq!(show("match (1, 2) with | (_, b) -> b end").await, "2");
+        assert_eq!(
+            show("match (1, (2, 3)) with | (a, (b, c)) -> a + b + c end").await,
             "6"
         );
         // bindings keep the value as it is
-        assert_eq!(show("match [1, 2] { a => a[1] }").await, "2");
-        assert_eq!(show("match {a: 1} { r => r.a }").await, "1");
+        assert_eq!(show("match [1, 2] with | a -> a[1] end").await, "2");
+        assert_eq!(show("match {a: 1} with | r -> r.a end").await, "1");
         // binding names shadow outer ones and the prelude (but None stays a constructor)
-        assert_eq!(show("let x = 100 in match 5 { x => x }").await, "5");
-        assert_eq!(show("match 5 { Some_ => Some_ }").await, "5");
-        assert_eq!(show("match None { None => 1, Some(_) => 2 }").await, "1");
+        assert_eq!(show("let x = 100 in match 5 with | x -> x end").await, "5");
+        assert_eq!(show("match 5 with | Some_ -> Some_ end").await, "5");
         assert_eq!(
-            show("let None = 5 in match Some(1) { None => 1, Some(_) => 2 }").await,
+            show("match None with | None -> 1 | Some(_) -> 2 end").await,
+            "1"
+        );
+        assert_eq!(
+            show("let None = 5 in match Some(1) with | None -> 1 | Some(_) -> 2 end").await,
             "2"
         );
-        assert_eq!(show("match 5 { _x => _x }").await, "5");
+        assert_eq!(show("match 5 with | _x -> _x end").await, "5");
     }
 
     #[tokio::test]
     async fn option_patterns() {
-        assert_eq!(show("match Some(4) { Some(x) => x, None => 0 }").await, "4");
-        assert_eq!(show("match None { Some(x) => x, None => 0 }").await, "0");
         assert_eq!(
-            show("match Some(4) { Option::Some(x) => x, Option::None => 0 }").await,
+            show("match Some(4) with | Some(x) -> x | None -> 0 end").await,
             "4"
         );
         assert_eq!(
-            show("match opt { Some(3) => \"three\", Some(_) => \"other\", None => \"none\" }")
+            show("match None with | Some(x) -> x | None -> 0 end").await,
+            "0"
+        );
+        assert_eq!(
+            show("match Some(4) with | Option::Some(x) -> x | Option::None -> 0 end").await,
+            "4"
+        );
+        assert_eq!(
+            show("match opt with | Some(3) -> \"three\" | Some(_) -> \"other\" | None -> \"none\" end")
                 .await,
             "\"three\""
         );
         assert_eq!(
-            show("match Some(Some(1)) { Some(Some(x)) => x, Some(None) => -1, None => -2 }").await,
+            show(
+                "match Some(Some(1)) with | Some(Some(x)) -> x | Some(None) -> -1 | None -> -2 end"
+            )
+            .await,
             "1"
         );
         assert_eq!(
-            show("match Some(None) { Some(Some(x)) => x, Some(None) => -1, None => -2 }").await,
+            show("match Some(None) with | Some(Some(x)) -> x | Some(None) -> -1 | None -> -2 end")
+                .await,
             "-1"
         );
         assert_eq!(
-            show("match Some(Some(Some(7))) { Some(Some(Some(x))) => x, _ => 0 }").await,
+            show("match Some(Some(Some(7))) with | Some(Some(Some(x))) -> x | _ -> 0 end").await,
             "7"
         );
         assert_eq!(
-            show("match Some((1, \"a\")) { Some((n, s)) => s, None => \"\" }").await,
+            show("match Some((1, \"a\")) with | Some((n, s)) -> s | None -> \"\" end").await,
             "\"a\""
         );
         assert_eq!(
-            type_of("match opt { Some(x) => Some(x + 1), None => None }"),
+            type_of("match opt with | Some(x) -> Some(x + 1) | None -> None end"),
             "Option<integer>"
         );
-        assert_eq!(type_of("match opt { Some(x) => x, None => 0 }"), "integer");
+        assert_eq!(
+            type_of("match opt with | Some(x) -> x | None -> 0 end"),
+            "integer"
+        );
     }
 
     #[tokio::test]
     async fn tuple_patterns() {
-        assert_eq!(show("match () { () => 1 }").await, "1");
-        assert_eq!(show("match (1,) { (x,) => x }").await, "1");
-        assert_eq!(show("match (1) { x => x }").await, "1");
-        assert_eq!(show("match (true, Some(1)) { (true, Some(x)) => x, (true, None) => 0, (false, _) => -1 }").await, "1");
+        assert_eq!(show("match () with | () -> 1 end").await, "1");
+        assert_eq!(show("match (1,) with | (x,) -> x end").await, "1");
+        assert_eq!(show("match (1) with | x -> x end").await, "1");
+        assert_eq!(show("match (true, Some(1)) with | (true, Some(x)) -> x | (true, None) -> 0 | (false, _) -> -1 end").await, "1");
         assert_eq!(
             show(
-                "match (false, None) { (true, Some(x)) => x, (true, None) => 0, (false, _) => -1 }"
+                "match (false, None) with | (true, Some(x)) -> x | (true, None) -> 0 | (false, _) -> -1 end"
             )
             .await,
             "-1"
         );
         assert_eq!(
-            show("match (1, \"b\") { (1, \"a\") => 1, (1, \"b\") => 2, (_, _) => 3 }").await,
+            show("match (1, \"b\") with | (1, \"a\") -> 1 | (1, \"b\") -> 2 | (_, _) -> 3 end")
+                .await,
             "2"
         );
         assert_eq!(
-            show("match ((1, 2), 3) { ((a, _), c) => a + c }").await,
+            show("match ((1, 2), 3) with | ((a, _), c) -> a + c end").await,
             "4"
         );
         assert_eq!(
-            show("match (1, 2, 3) { (a, b, c,) => a + b + c }").await,
+            show("match (1, 2, 3) with | (a, b, c,) -> a + b + c end").await,
             "6"
         );
     }
@@ -3543,68 +3572,81 @@ mod matching {
     #[tokio::test]
     async fn record_patterns() {
         assert_eq!(
-            show("match {a: 1, b: \"x\"} { {a, b} => b }").await,
-            "\"x\""
-        );
-        assert_eq!(show("match {a: 1, b: \"x\"} { {a, ..} => a }").await, "1");
-        assert_eq!(
-            show("match {a: 1, b: \"x\"} { {b: y, ..} => y }").await,
+            show("match {a: 1, b: \"x\"} with | {a, b} -> b end").await,
             "\"x\""
         );
         assert_eq!(
-            show("match {a: 1, b: \"x\"} { {a: 2, ..} => 0, {a: 1, b} => 10, _ => 20 }").await,
+            show("match {a: 1, b: \"x\"} with | {a, ..} -> a end").await,
+            "1"
+        );
+        assert_eq!(
+            show("match {a: 1, b: \"x\"} with | {b: y, ..} -> y end").await,
+            "\"x\""
+        );
+        assert_eq!(
+            show("match {a: 1, b: \"x\"} with | {a: 2, ..} -> 0 | {a: 1, b} -> 10 | _ -> 20 end")
+                .await,
             "10"
         );
-        assert_eq!(show("match {a: 1, b: \"x\"} { {..} => 0 }").await, "0");
-        assert_eq!(show("match {} { {} => 1 }").await, "1");
         assert_eq!(
-            show("match {a: {b: Some(2)}} { {a: {b: Some(x)}} => x, {a: {b: None}} => 0 }").await,
+            show("match {a: 1, b: \"x\"} with | {..} -> 0 end").await,
+            "0"
+        );
+        assert_eq!(show("match {} with | {} -> 1 end").await, "1");
+        assert_eq!(
+            show("match {a: {b: Some(2)}} with | {a: {b: Some(x)}} -> x | {a: {b: None}} -> 0 end")
+                .await,
             "2"
         );
         assert_eq!(
-            show("match {a: (1, 2)} { {a: (x, y)} => x + y }").await,
+            show("match {a: (1, 2)} with | {a: (x, y)} -> x + y end").await,
             "3"
         );
-        assert_eq!(show("match {a: 1} { {a: x} => x }").await, "1");
+        assert_eq!(show("match {a: 1} with | {a: x} -> x end").await, "1");
         // keys that are reserved words
         assert_eq!(
-            show("match {in: 1, match: 2} { {in: a, match: b} => a + b }").await,
+            show("match {in: 1, match: 2} with | {in: a, match: b} -> a + b end").await,
             "3"
         );
-        assert_eq!(type_of("match {a: 1, b: \"x\"} { {a, b} => b }"), "string");
+        assert_eq!(
+            type_of("match {a: 1, b: \"x\"} with | {a, b} -> b end"),
+            "string"
+        );
     }
 
     #[tokio::test]
     async fn enum_patterns() {
         let src = |v: &str| {
             format!(
-                "match {v} {{ Connector::Deny => \"deny\", Connector::Static(s) => s, \
-                 Connector::Pair((h, p)) => h }}"
+                "match {v} with | Connector::Deny -> \"deny\" | Connector::Static(s) -> s \
+                 | Connector::Pair((h, p)) -> h end"
             )
         };
         assert_eq!(show(&src("Connector::Deny")).await, "\"deny\"");
         assert_eq!(show(&src("Connector::Static(\"a\")")).await, "\"a\"");
         assert_eq!(show(&src("Connector::Pair((\"h\", 1))")).await, "\"h\"");
         assert_eq!(
-            show("match Connector::Static(\"x\") { Connector::Static(\"y\") => 1, Connector::Static(_) => 2, _ => 3 }").await,
+            show("match Connector::Static(\"x\") with | Connector::Static(\"y\") -> 1 | Connector::Static(_) -> 2 | _ -> 3 end").await,
             "2"
         );
         assert_eq!(
-            show("match Connector::Pair((\"h\", 9)) { Connector::Pair((_, 9)) => 1, _ => 2 }")
-                .await,
+            show(
+                "match Connector::Pair((\"h\", 9)) with | Connector::Pair((_, 9)) -> 1 | _ -> 2 end"
+            )
+            .await,
             "1"
         );
         assert_eq!(
-            show("match Some(Connector::Deny) { Some(Connector::Deny) => 1, Some(_) => 2, None => 3 }").await,
+            show("match Some(Connector::Deny) with | Some(Connector::Deny) -> 1 | Some(_) -> 2 | None -> 3 end").await,
             "1"
         );
         assert_eq!(
-            show("match (Connector::Deny, 1) { (Connector::Deny, 1) => 1, (Connector::Deny, _) => 2, (_, _) => 3 }").await,
+            show("match (Connector::Deny, 1) with | (Connector::Deny, 1) -> 1 | (Connector::Deny, _) -> 2 | (_, _) -> 3 end").await,
             "1"
         );
         // enum names are in their own namespace
         assert_eq!(
-            show("let Connector = 1 in match Connector::Deny { Connector::Deny => 5, _ => 6 }")
+            show("let Connector = 1 in match Connector::Deny with | Connector::Deny -> 5 | _ -> 6 end")
                 .await,
             "5"
         );
@@ -3614,7 +3656,7 @@ mod matching {
     async fn guards() {
         let size = |n: i64| {
             format!(
-                "match {n} {{ x if x > 100 => \"big\", x if x > 10 => \"mid\", 0 => \"zero\", _ => \"small\" }}"
+                "match {n} with | x if x > 100 -> \"big\" | x if x > 10 -> \"mid\" | 0 -> \"zero\" | _ -> \"small\" end"
             )
         };
         assert_eq!(show(&size(500)).await, "\"big\"");
@@ -3623,35 +3665,36 @@ mod matching {
         assert_eq!(show(&size(5)).await, "\"small\"");
         // the guard may use outer and bound names
         assert_eq!(
-            show("let k = 3 in match (1, 5) { (a, b) if a + b > k => a * b, _ => 0 }").await,
+            show("let k = 3 in match (1, 5) with | (a, b) if a + b > k -> a * b | _ -> 0 end")
+                .await,
             "5"
         );
-        assert_eq!(show("match Some(5) { Some(x) if x > 9 => 1, Some(x) if x > 3 => 2, Some(_) => 3, None => 4 }").await, "2");
+        assert_eq!(show("match Some(5) with | Some(x) if x > 9 -> 1 | Some(x) if x > 3 -> 2 | Some(_) -> 3 | None -> 4 end").await, "2");
         // a guarded arm does not make the match exhaustive
-        fails("match 1 { x if x > 0 => 1 }", "non-exhaustive match").await;
+        fails("match 1 with | x if x > 0 -> 1 end", "non-exhaustive match").await;
         fails(
-            "match Some(1) { Some(x) if x > 0 => 1, None => 2 }",
+            "match Some(1) with | Some(x) if x > 0 -> 1 | None -> 2 end",
             "missing: Some(_)",
         )
         .await;
         fails(
-            "match 1 { x if 1 => 1, _ => 2 }",
+            "match 1 with | x if 1 -> 1 | _ -> 2 end",
             "match guard type integer is not a Boolean",
         )
         .await;
         // guards are evaluated only when the pattern matched
         assert_eq!(
-            show("match None { Some(x) if x / 0 > 1 => 1, _ => 2 }").await,
+            show("match None with | Some(x) if x / 0 > 1 -> 1 | _ -> 2 end").await,
             "2"
         );
         fails(
-            "match Some(1) { Some(x) if x / 0 > 1 => 1, _ => 2 }",
+            "match Some(1) with | Some(x) if x / 0 > 1 -> 1 | _ -> 2 end",
             "division by zero",
         )
         .await;
         // a guarded arm can still be unreachable
         fails(
-            "match 1 { _ => 1, 2 if true => 2 }",
+            "match 1 with | _ -> 1 | 2 if true -> 2 end",
             "unreachable match arm",
         )
         .await;
@@ -3659,42 +3702,50 @@ mod matching {
 
     #[tokio::test]
     async fn arm_bodies_and_scopes() {
-        assert_eq!(show("match 1 { x => match 2 { y => x + y } }").await, "3");
-        assert_eq!(show("match 1 { x => match 2 { x => x } }").await, "2");
         assert_eq!(
-            show("match (1, 2) { (a, b) => let c = a + b in c * 2 }").await,
+            show("match 1 with | x -> match 2 with | y -> x + y end end").await,
+            "3"
+        );
+        assert_eq!(
+            show("match 1 with | x -> match 2 with | x -> x end end").await,
+            "2"
+        );
+        assert_eq!(
+            show("match (1, 2) with | (a, b) -> let c = a + b in c * 2 end").await,
             "6"
         );
         assert_eq!(
-            show("let k = 100; f(a) = match a { (x, y) => let z = x + y + k in z } in f((1, 2))")
+            show("let k = 100; f(a) = match a with | (x, y) -> let z = x + y + k in z end in f((1, 2))")
                 .await,
             "103"
         );
         assert_eq!(
-            show("let f(a) = match a { Some(x) => x, None => 0 } in f(Some(4)) + f(None)").await,
+            show("let f(a) = match a with | Some(x) -> x | None -> 0 end in f(Some(4)) + f(None)")
+                .await,
             "4"
         );
         // match inside arguments, templates and operators
-        assert_eq!(show("1 + (match 2 { x => x }) * 3").await, "7");
-        assert_eq!(show("`v=${match 2 { x => x }}`").await, "\"v=2\"");
+        assert_eq!(show("1 + (match 2 with | x -> x end) * 3").await, "7");
+        assert_eq!(show("`v=${match 2 with | x -> x end}`").await, "\"v=2\"");
         assert_eq!(
-            show("[match 1 { x => x }, match 2 { x => x }]").await,
+            show("[match 1 with | x -> x end, match 2 with | x -> x end]").await,
             "[1,2]"
         );
         assert_eq!(
-            show("if match true { true => false, false => true } then 1 else 2").await,
+            show("if match true with | true -> false | false -> true end then 1 else 2").await,
             "2"
         );
         // patterns of one arm do not leak into the next
-        fails("match 1 { x => 1, y => x }", "\"x\" is undefined").await;
+        fails("match 1 with | x -> 1 | y -> x end", "\"x\" is undefined").await;
         // a function of the let in a guard and body
         assert_eq!(
-            show("let dbl(x) = x * 2 in match 3 { x if dbl(x) > 5 => dbl(x), _ => 0 }").await,
+            show("let dbl(x) = x * 2 in match 3 with | x if dbl(x) > 5 -> dbl(x) | _ -> 0 end")
+                .await,
             "6"
         );
         // several variables in one arm
         assert_eq!(
-            show("match (1, (2, Some(3))) { (a, (b, Some(c))) => a * 100 + b * 10 + c, _ => 0 }")
+            show("match (1, (2, Some(3))) with | (a, (b, Some(c))) -> a * 100 + b * 10 + c | _ -> 0 end")
                 .await,
             "123"
         );
@@ -3703,35 +3754,37 @@ mod matching {
     #[tokio::test]
     async fn closures_capture_pattern_variables() {
         assert_eq!(
-            show("(match (10, 1) { (x, y) => (let add(z) = x + y + z in add) })(5)").await,
+            show("(match (10, 1) with | (x, y) -> (let add(z) = x + y + z in add) end)(5)").await,
             "16"
         );
         assert_eq!(
-            show("let f = match (10, 2) { (x, y) => (let add(z) = x + y + z in add) } in f(5)")
-                .await,
+            show(
+                "let f = match (10, 2) with | (x, y) -> (let add(z) = x + y + z in add) end in f(5)"
+            )
+            .await,
             "17"
         );
         assert_eq!(
-            show("match 3 { x => (let sq() = x * x in sq()) }").await,
+            show("match 3 with | x -> (let sq() = x * x in sq()) end").await,
             "9"
         );
         assert_eq!(
-            show("let mk(o) = match o { Some(x) => (let add(y) = x + y in add), None => (let loop(y) = loop(y) in loop(0)) } in mk(Some(10))(5)").await,
+            show("let mk(o) = match o with | Some(x) -> (let add(y) = x + y in add) | None -> (let loop(y) = loop(y) in loop(0)) end in mk(Some(10))(5)").await,
             "15"
         );
         // the escaped closure still sees its variables after the match is done
         assert_eq!(
-            show("let adders = map([1, 2, 3], (let mk(k) = match k { x => (let f(y) = x * 10 + y in f) } in mk)) in map(adders, (let ap(f) = f(1) in ap))").await,
+            show("let adders = map([1, 2, 3], (let mk(k) = match k with | x -> (let f(y) = x * 10 + y in f) end in mk)) in map(adders, (let ap(f) = f(1) in ap))").await,
             "[11,21,31]"
         );
         // closure created in a guard
         assert_eq!(
-            show("match 4 { x if (let big(y) = y > 3 in big)(x) => 1, _ => 0 }").await,
+            show("match 4 with | x if (let big(y) = y > 3 in big)(x) -> 1 | _ -> 0 end").await,
             "1"
         );
         // a closure over a variable of an outer arm
         assert_eq!(
-            show("match 1 { a => match 2 { b => (let f(c) = a * 100 + b * 10 + c in f)(3) } }")
+            show("match 1 with | a -> match 2 with | b -> (let f(c) = a * 100 + b * 10 + c in f)(3) end end")
                 .await,
             "123"
         );
@@ -3746,11 +3799,11 @@ mod matching {
             v.unwrap();
             steps
         };
-        let first = steps("match 1 { 1 => 0, 2 => 0, 3 => 0, 4 => 0, 5 => 0, _ => 0 }");
-        let last = steps("match 9 { 1 => 0, 2 => 0, 3 => 0, 4 => 0, 5 => 0, _ => 0 }");
+        let first = steps("match 1 with | 1 -> 0 | 2 -> 0 | 3 -> 0 | 4 -> 0 | 5 -> 0 | _ -> 0 end");
+        let last = steps("match 9 with | 1 -> 0 | 2 -> 0 | 3 -> 0 | 4 -> 0 | 5 -> 0 | _ -> 0 end");
         assert_eq!(last - first, 5, "{first} {last}");
         // a budget error inside the arms
-        let p = prog("match 9 { 1 => 0, 2 => 0, 3 => 0, 4 => 0, 5 => 0, _ => 0 }");
+        let p = prog("match 9 with | 1 -> 0 | 2 -> 0 | 3 -> 0 | 4 -> 0 | 5 -> 0 | _ -> 0 end");
         let e = futures_block(p.eval_with_limits(
             &globals(),
             EvalLimits {
@@ -3771,192 +3824,202 @@ mod matching {
 
     #[tokio::test]
     async fn result_types() {
-        assert_eq!(type_of("match 1 { _ => 1 }"), "integer");
-        assert_eq!(type_of("match 1 { 1 => 1, _ => 2 }"), "integer");
+        assert_eq!(type_of("match 1 with | _ -> 1 end"), "integer");
+        assert_eq!(type_of("match 1 with | 1 -> 1 | _ -> 2 end"), "integer");
         assert_eq!(
-            type_of("match 1 { 1 => Some(1), _ => None }"),
+            type_of("match 1 with | 1 -> Some(1) | _ -> None end"),
             "Option<integer>"
         );
         assert_eq!(
-            type_of("match 1 { 1 => None, _ => Some(1) }"),
+            type_of("match 1 with | 1 -> None | _ -> Some(1) end"),
             "Option<integer>"
         );
-        assert_eq!(type_of("match 1 { 1 => [], _ => [1] }"), "[integer]");
         assert_eq!(
-            type_of("match 1 { 1 => {a: 1}, _ => {a: 2} }"),
+            type_of("match 1 with | 1 -> [] | _ -> [1] end"),
+            "[integer]"
+        );
+        assert_eq!(
+            type_of("match 1 with | 1 -> {a: 1} | _ -> {a: 2} end"),
             "{a: integer}"
         );
         assert_eq!(
-            type_of("match Some(1) { Some(x) => (x, \"a\"), None => (0, \"b\") }"),
+            type_of("match Some(1) with | Some(x) -> (x, \"a\") | None -> (0, \"b\") end"),
             "(integer,string)"
         );
         assert_eq!(
-            type_of("match n { 1 => Connector::Deny, _ => Connector::Static(\"x\") }"),
+            type_of("match n with | 1 -> Connector::Deny | _ -> Connector::Static(\"x\") end"),
             "Connector"
         );
-        assert_eq!(type_of("match opt { Some(x) => x, None => 0 }"), "integer");
+        assert_eq!(
+            type_of("match opt with | Some(x) -> x | None -> 0 end"),
+            "integer"
+        );
         // bindings keep their type, including host objects through `any`
-        assert_eq!(type_of("match (1, \"a\") { (x, y) => y }"), "string");
+        assert_eq!(type_of("match (1, \"a\") with | (x, y) -> y end"), "string");
         fails(
-            "match 1 { 1 => 1, _ => \"a\" }",
+            "match 1 with | 1 -> 1 | _ -> \"a\" end",
             "match arms must have the same type: integer and string",
         )
         .await;
         fails(
-            "match 1 { 1 => [1], _ => [\"a\"] }",
+            "match 1 with | 1 -> [1] | _ -> [\"a\"] end",
             "match arms must have the same type",
         )
         .await;
-        fails("match 1 { x => x, } + 1 + match", "expected").await;
+        fails("match 1 with | x -> x end + 1 + match", "expected").await;
     }
 
     #[tokio::test]
     async fn pattern_type_errors() {
         fails(
-            "match 1 { \"a\" => 1, _ => 2 }",
+            "match 1 with | \"a\" -> 1 | _ -> 2 end",
             "a string pattern cannot match a value of type integer",
         )
         .await;
         fails(
-            "match 1 { true => 1, _ => 2 }",
+            "match 1 with | true -> 1 | _ -> 2 end",
             "a boolean pattern cannot match a value of type integer",
         )
         .await;
         fails(
-            "match \"a\" { 1 => 1, _ => 2 }",
+            "match \"a\" with | 1 -> 1 | _ -> 2 end",
             "an integer pattern cannot match a value of type string",
         )
         .await;
         fails(
-            "match 1 { None => 1, _ => 2 }",
+            "match 1 with | None -> 1 | _ -> 2 end",
             "`None` cannot match a value of type integer",
         )
         .await;
         fails(
-            "match 1 { Some(x) => 1, _ => 2 }",
+            "match 1 with | Some(x) -> 1 | _ -> 2 end",
             "`Some(..)` cannot match a value of type integer",
         )
         .await;
         fails(
-            "match 1 { (a, b) => 1 }",
+            "match 1 with | (a, b) -> 1 end",
             "a tuple pattern of 2 elements cannot match a value of type integer",
         )
         .await;
         fails(
-            "match (1, 2) { (a, b, c) => 1 }",
+            "match (1, 2) with | (a, b, c) -> 1 end",
             "a tuple pattern of 3 elements cannot match",
         )
         .await;
         fails(
-            "match (1, 2) { (a, 1) => 1, (a, \"x\") => 2, _ => 3 }",
+            "match (1, 2) with | (a, 1) -> 1 | (a, \"x\") -> 2 | _ -> 3 end",
             "a string pattern cannot match a value of type integer",
         )
         .await;
         fails(
-            "match 1 { {a} => 1 }",
+            "match 1 with | {a} -> 1 end",
             "a record pattern cannot match a value of type integer",
         )
         .await;
         fails(
-            "match {a: 1} { {b, ..} => 1 }",
+            "match {a: 1} with | {b, ..} -> 1 end",
             "has no field `b` (fields: a)",
         )
         .await;
         fails(
-            "match {a: 1, b: 2} { {a} => 1 }",
+            "match {a: 1, b: 2} with | {a} -> 1 end",
             "does not list the fields b",
         )
         .await;
         fails(
-            "match {a: 1, b: 2, c: 3} { {a} => 1 }",
+            "match {a: 1, b: 2, c: 3} with | {a} -> 1 end",
             "does not list the fields b, c",
         )
         .await;
         fails(
-            "match Connector::Deny { L::Static(x) => 1, _ => 2 }",
+            "match Connector::Deny with | L::Static(x) -> 1 | _ -> 2 end",
             "a pattern of enum `L` cannot match a value of type Connector",
         )
         .await;
         fails(
-            "match 1 { Connector::Deny => 1, _ => 2 }",
+            "match 1 with | Connector::Deny -> 1 | _ -> 2 end",
             "pattern of enum `Connector` cannot match a value of type integer",
         )
         .await;
         fails(
-            "match Connector::Deny { Connector::Nope => 1, _ => 2 }",
+            "match Connector::Deny with | Connector::Nope -> 1 | _ -> 2 end",
             "enum `Connector` has no variant `Nope`",
         )
         .await;
         fails(
-            "match Connector::Deny { Connector::Deny(x) => 1, _ => 2 }",
+            "match Connector::Deny with | Connector::Deny(x) -> 1 | _ -> 2 end",
             "`Connector::Deny` takes no payload",
         )
         .await;
         fails(
-            "match Connector::Deny { Connector::Static => 1, _ => 2 }",
+            "match Connector::Deny with | Connector::Static -> 1 | _ -> 2 end",
             "has a payload of type string; write `Connector::Static(p)`",
         )
         .await;
         fails(
-            "match Connector::Deny { Nope::X => 1, _ => 2 }",
+            "match Connector::Deny with | Nope::X -> 1 | _ -> 2 end",
             "unknown enum `Nope`",
         )
         .await;
         fails(
-            "match Connector::Static(\"a\") { Connector::Static(1) => 1, _ => 2 }",
+            "match Connector::Static(\"a\") with | Connector::Static(1) -> 1 | _ -> 2 end",
             "an integer pattern cannot match a value of type string",
         )
         .await;
         fails(
-            "match Some(1) { Some => 1, _ => 2 }",
+            "match Some(1) with | Some -> 1 | _ -> 2 end",
             "`Some` is a constructor and needs an argument",
         )
         .await;
         fails(
-            "match Some(1) { None(x) => 1, _ => 2 }",
+            "match Some(1) with | None(x) -> 1 | _ -> 2 end",
             "`None` takes no argument",
         )
         .await;
         fails(
-            "match Some(1) { Option::None(x) => 1, _ => 2 }",
+            "match Some(1) with | Option::None(x) -> 1 | _ -> 2 end",
             "`Option::None` takes no argument",
         )
         .await;
         fails(
-            "match Some(1) { Option::Some => 1, _ => 2 }",
+            "match Some(1) with | Option::Some -> 1 | _ -> 2 end",
             "`Option::Some` needs an argument",
         )
         .await;
         fails(
-            "match Some(1) { Option::Other => 1, _ => 2 }",
+            "match Some(1) with | Option::Other -> 1 | _ -> 2 end",
             "enum `Option` has no variant `Other`",
         )
         .await;
         fails(
-            "match Some(1) { Foo(x) => 1, _ => 2 }",
+            "match Some(1) with | Foo(x) -> 1 | _ -> 2 end",
             "unknown constructor `Foo`",
         )
         .await;
         fails(
-            "match (1, 2) { (x, x) => 1 }",
+            "match (1, 2) with | (x, x) -> 1 end",
             "variable `x` is bound more than once",
         )
         .await;
         fails(
-            "match Some((1, 2)) { Some((a, (b, a))) => 1, _ => 2 }",
+            "match Some((1, 2)) with | Some((a, (b, a))) -> 1 | _ -> 2 end",
             "variable `a` is bound more than once",
         )
         .await;
         fails(
-            "match {a: 1, b: 2} { {a: x, b: x} => 1 }",
+            "match {a: 1, b: 2} with | {a: x, b: x} -> 1 end",
             "variable `x` is bound more than once",
         )
         .await;
-        fails("match request { r => 1 }", "\"request\" is undefined").await;
+        fails(
+            "match request with | r -> 1 end",
+            "\"request\" is undefined",
+        )
+        .await;
         // the same name in different arms is fine
-        assert_eq!(show("match 1 { 1 => 0, x => x }").await, "0");
+        assert_eq!(show("match 1 with | 1 -> 0 | x -> x end").await, "0");
         assert_eq!(
-            show("match (Some(1), None) { (Some(x), None) => x, (None, Some(x)) => x, _ => 0 }")
+            show("match (Some(1), None) with | (Some(x), None) -> x | (None, Some(x)) -> x | _ -> 0 end")
                 .await,
             "1"
         );
@@ -3967,148 +4030,170 @@ mod matching {
     #[tokio::test]
     async fn non_exhaustive_matches_report_a_witness() {
         fails(
-            "match Connector::Deny { Connector::Deny => 1, Connector::Static(_) => 2 }",
+            "match Connector::Deny with | Connector::Deny -> 1 | Connector::Static(_) -> 2 end",
             "non-exhaustive match, missing: Connector::Pair(_)",
         )
         .await;
         fails(
-            "match Connector::Deny { Connector::Static(_) => 2, Connector::Pair(_) => 3 }",
+            "match Connector::Deny with | Connector::Static(_) -> 2 | Connector::Pair(_) -> 3 end",
             "missing: Connector::Deny",
         )
         .await;
-        fails("match Some(1) { Some(_) => 1 }", "missing: None").await;
-        fails("match Some(1) { None => 1 }", "missing: Some(_)").await;
+        fails("match Some(1) with | Some(_) -> 1 end", "missing: None").await;
+        fails("match Some(1) with | None -> 1 end", "missing: Some(_)").await;
         fails(
-            "match Some(Some(1)) { Some(Some(_)) => 1, None => 2 }",
+            "match Some(Some(1)) with | Some(Some(_)) -> 1 | None -> 2 end",
             "missing: Some(None)",
         )
         .await;
-        fails("match true { true => 1 }", "missing: false").await;
-        fails("match true { false => 1 }", "missing: true").await;
-        fails("match 1 { 1 => 1 }", "missing: _").await;
-        fails("match 1 { 1 => 1, 2 => 2 }", "non-exhaustive match").await;
-        fails("match \"a\" { \"a\" => 1 }", "missing: _").await;
-        fails("match 1 {}", "non-exhaustive match, missing: _").await;
+        fails("match true with | true -> 1 end", "missing: false").await;
+        fails("match true with | false -> 1 end", "missing: true").await;
+        fails("match 1 with | 1 -> 1 end", "missing: _").await;
+        fails("match 1 with | 1 -> 1 | 2 -> 2 end", "non-exhaustive match").await;
+        fails("match \"a\" with | \"a\" -> 1 end", "missing: _").await;
+        fails("match 1 with end", "non-exhaustive match, missing: _").await;
         fails(
-            "match (true, Some(1)) { (true, Some(_)) => 1, (false, _) => 2 }",
+            "match (true, Some(1)) with | (true, Some(_)) -> 1 | (false, _) -> 2 end",
             "missing: (true, None)",
         )
         .await;
         fails(
-            "match (true, true) { (true, true) => 1, (false, false) => 2 }",
+            "match (true, true) with | (true, true) -> 1 | (false, false) -> 2 end",
             "missing: (true, false)",
         )
         .await;
         fails(
-            "match (true, true) { (true, _) => 1 }",
+            "match (true, true) with | (true, _) -> 1 end",
             "missing: (false, _)",
         )
         .await;
         fails(
-            "match (Some(1), Some(2)) { (Some(_), None) => 1, (None, _) => 2 }",
+            "match (Some(1), Some(2)) with | (Some(_), None) -> 1 | (None, _) -> 2 end",
             "missing: (Some(_), Some(_))",
         )
         .await;
-        fails("match {a: true, b: 1} { {a: true, ..} => 1 }", "a: false").await;
-        fails("match {a: Some(1)} { {a: Some(_)} => 1 }", "{ a: None }").await;
-        fails("match (1, true) { (_, true) => 1 }", "missing: (_, false)").await;
-        fails("match [1] { x if true => 1 }", "missing: _").await;
+        fails(
+            "match {a: true, b: 1} with | {a: true, ..} -> 1 end",
+            "a: false",
+        )
+        .await;
+        fails(
+            "match {a: Some(1)} with | {a: Some(_)} -> 1 end",
+            "{ a: None }",
+        )
+        .await;
+        fails(
+            "match (1, true) with | (_, true) -> 1 end",
+            "missing: (_, false)",
+        )
+        .await;
+        fails("match [1] with | x if true -> 1 end", "missing: _").await;
         // exhaustive
         assert_eq!(
             show(
-                "match (true, Some(1)) { (true, Some(_)) => 1, (true, None) => 2, (false, _) => 3 }"
+                "match (true, Some(1)) with | (true, Some(_)) -> 1 | (true, None) -> 2 | (false, _) -> 3 end"
             )
             .await,
             "1"
         );
         assert_eq!(
-            show("match (true, false) { (true, true) => 1, (true, false) => 2, (false, _) => 3 }")
+            show("match (true, false) with | (true, true) -> 1 | (true, false) -> 2 | (false, _) -> 3 end")
                 .await,
             "2"
         );
         assert_eq!(
-            show("match Some(Some(1)) { Some(Some(_)) => 1, Some(None) => 2, None => 3 }").await,
+            show("match Some(Some(1)) with | Some(Some(_)) -> 1 | Some(None) -> 2 | None -> 3 end")
+                .await,
             "1"
         );
         assert_eq!(
-            show("match {a: true, b: false} { {a: true, b} => 1, {a: false, ..} => 2 }").await,
+            show("match {a: true, b: false} with | {a: true, b} -> 1 | {a: false, ..} -> 2 end")
+                .await,
             "1"
         );
-        assert_eq!(show("match () { _ => 1 }").await, "1");
-        assert_eq!(show("match (1, 2) { (_, _) => 1 }").await, "1");
+        assert_eq!(show("match () with | _ -> 1 end").await, "1");
+        assert_eq!(show("match (1, 2) with | (_, _) -> 1 end").await, "1");
     }
 
     #[tokio::test]
     async fn unreachable_arms_are_errors() {
         let unreachable = "unreachable match arm";
         fails(
-            "match None { None => 1, None => 2, Some(_) => 3 }",
+            "match None with | None -> 1 | None -> 2 | Some(_) -> 3 end",
             unreachable,
         )
         .await;
         fails(
-            "match Some(1) { Some(_) => 1, Some(1) => 2, None => 3 }",
+            "match Some(1) with | Some(_) -> 1 | Some(1) -> 2 | None -> 3 end",
             unreachable,
         )
         .await;
         fails(
-            "match (true, true) { (true, _) => 1, (true, false) => 2, (false, _) => 3 }",
+            "match (true, true) with | (true, _) -> 1 | (true, false) -> 2 | (false, _) -> 3 end",
             unreachable,
         )
         .await;
         fails(
-            "match (true, Some(1)) { (true, Some(_)) => 1, (true, Some(5)) => 2, _ => 3 }",
+            "match (true, Some(1)) with | (true, Some(_)) -> 1 | (true, Some(5)) -> 2 | _ -> 3 end",
             unreachable,
         )
         .await;
-        fails("match 1 { _ => 1, 2 => 3 }", unreachable).await;
-        fails("match 1 { x => 1, 2 => 3 }", unreachable).await;
-        fails("match 1 { 1 => 1, 1 => 2, _ => 3 }", unreachable).await;
+        fails("match 1 with | _ -> 1 | 2 -> 3 end", unreachable).await;
+        fails("match 1 with | x -> 1 | 2 -> 3 end", unreachable).await;
+        fails("match 1 with | 1 -> 1 | 1 -> 2 | _ -> 3 end", unreachable).await;
         fails(
-            "match \"a\" { \"a\" => 1, \"a\" => 2, _ => 3 }",
-            unreachable,
-        )
-        .await;
-        fails("match true { true => 1, false => 2, _ => 3 }", unreachable).await;
-        fails(
-            "match Some(1) { Some(_) => 1, None => 2, _ => 3 }",
+            "match \"a\" with | \"a\" -> 1 | \"a\" -> 2 | _ -> 3 end",
             unreachable,
         )
         .await;
         fails(
-            "match Connector::Deny { Connector::Deny => 1, Connector::Deny => 2, _ => 3 }",
-            unreachable,
-        )
-        .await;
-        fails("match Connector::Static(\"a\") { Connector::Static(_) => 1, Connector::Static(\"a\") => 2, _ => 3 }", unreachable).await;
-        fails(
-            "match {a: 1, b: 2} { {a, ..} => 1, {a, b} => 2 }",
+            "match true with | true -> 1 | false -> 2 | _ -> 3 end",
             unreachable,
         )
         .await;
         fails(
-            "match {a: 1, b: 2} { {..} => 1, {a: 1, ..} => 2 }",
+            "match Some(1) with | Some(_) -> 1 | None -> 2 | _ -> 3 end",
             unreachable,
         )
         .await;
-        fails("match (1, 2) { (_, _) => 1, (1, _) => 2 }", unreachable).await;
         fails(
-            "match Some(Some(1)) { Some(_) => 1, Some(Some(_)) => 2, None => 3 }",
+            "match Connector::Deny with | Connector::Deny -> 1 | Connector::Deny -> 2 | _ -> 3 end",
             unreachable,
         )
         .await;
-        fails("match Some(Some(1)) { Some(Some(_)) => 1, Some(None) => 2, None => 3, Some(Some(1)) => 4 }", unreachable).await;
+        fails("match Connector::Static(\"a\") with | Connector::Static(_) -> 1 | Connector::Static(\"a\") -> 2 | _ -> 3 end", unreachable).await;
+        fails(
+            "match {a: 1, b: 2} with | {a, ..} -> 1 | {a, b} -> 2 end",
+            unreachable,
+        )
+        .await;
+        fails(
+            "match {a: 1, b: 2} with | {..} -> 1 | {a: 1, ..} -> 2 end",
+            unreachable,
+        )
+        .await;
+        fails(
+            "match (1, 2) with | (_, _) -> 1 | (1, _) -> 2 end",
+            unreachable,
+        )
+        .await;
+        fails(
+            "match Some(Some(1)) with | Some(_) -> 1 | Some(Some(_)) -> 2 | None -> 3 end",
+            unreachable,
+        )
+        .await;
+        fails("match Some(Some(1)) with | Some(Some(_)) -> 1 | Some(None) -> 2 | None -> 3 | Some(Some(1)) -> 4 end", unreachable).await;
         // a guard before makes the later arm reachable
         assert_eq!(
-            show("match Some(1) { Some(x) if x > 5 => 1, Some(_) => 2, None => 3 }").await,
+            show("match Some(1) with | Some(x) if x > 5 -> 1 | Some(_) -> 2 | None -> 3 end").await,
             "2"
         );
         assert_eq!(
-            show("match 1 { 1 if false => 1, 1 => 2, _ => 3 }").await,
+            show("match 1 with | 1 if false -> 1 | 1 -> 2 | _ -> 3 end").await,
             "2"
         );
         // the position of the error is the pattern
-        let e = compile("match 1 {\n  _ => 1,\n  2 => 3\n}", &env()).unwrap_err();
+        let e = compile("match 1 with | \n  _ -> 1 | \n  2 -> 3\n end", &env()).unwrap_err();
         assert_eq!((e.line(), e.column()), (3, 3), "{e}");
     }
 
@@ -4120,13 +4205,13 @@ mod matching {
         for i in 0..cols {
             let mut t = vec!["_"; cols];
             t[i] = "true";
-            arms.push(format!("({}) => {i}", t.join(", ")));
+            arms.push(format!("| ({}) -> {i}", t.join(", ")));
         }
-        arms.push(format!("({}) => 99", vec!["_"; cols].join(", ")));
+        arms.push(format!("| ({}) -> 99", vec!["_"; cols].join(", ")));
         let src = format!(
-            "match ({}) {{ {} }}",
+            "match ({}) with {} end",
             vec!["true"; cols].join(", "),
-            arms.join(", ")
+            arms.join(" ")
         );
         // exhaustive thanks to the catch-all; the analysis stays tractable
         let r = run(&src).await;
@@ -4134,7 +4219,7 @@ mod matching {
         // a very wide tuple is rejected, not a stack overflow
         let wide = 3000;
         let src = format!(
-            "match ({}) {{ ({}) => 1 }}",
+            "match ({}) with | ({}) -> 1 end",
             vec!["1"; wide].join(", "),
             vec!["_"; wide].join(", ")
         );
@@ -4151,70 +4236,90 @@ mod matching {
     #[tokio::test]
     async fn uncalled_functions_with_any_arguments() {
         assert_eq!(
-            show("let f(o) = match o { Some(v) => v, None => 0 } in 1").await,
+            show("let f(o) = match o with | Some(v) -> v | None -> 0 end in 1").await,
             "1"
         );
-        assert_eq!(show("let f(o) = match o { Connector::Deny => 1, Connector::Static(_) => 2, Connector::Pair(_) => 3 } in 1").await, "1");
+        assert_eq!(show("let f(o) = match o with | Connector::Deny -> 1 | Connector::Static(_) -> 2 | Connector::Pair(_) -> 3 end in 1").await, "1");
         assert_eq!(
-            show("let f(o) = match o { true => 1, false => 2 } in 1").await,
-            "1"
-        );
-        assert_eq!(
-            show("let f(o) = match o { 1 => 1, _ => 2 } in 1").await,
+            show("let f(o) = match o with | true -> 1 | false -> 2 end in 1").await,
             "1"
         );
         assert_eq!(
-            show("let f(o) = match o { \"a\" => 1, x => 2 } in 1").await,
+            show("let f(o) = match o with | 1 -> 1 | _ -> 2 end in 1").await,
             "1"
         );
-        assert_eq!(show("let f(o) = match o { x => 1 } in 1").await, "1");
-        assert_eq!(show("let f(o) = match o { _ => 1 } in 1").await, "1");
-        assert_eq!(show("let f(o) = match o { (a, b) => a } in 1").await, "1");
-        assert_eq!(show("let f(o) = match o { {a, ..} => a } in 1").await, "1");
-        assert_eq!(show("let f(o) = match o { Some(Some(1)) => 1, Some(Some(_)) => 2, Some(None) => 3, None => 4 } in 1").await, "1");
         assert_eq!(
-            show("let f(o) = match o { Option::Some(x) => x, Option::None => 0 } in 1").await,
+            show("let f(o) = match o with | \"a\" -> 1 | x -> 2 end in 1").await,
+            "1"
+        );
+        assert_eq!(show("let f(o) = match o with | x -> 1 end in 1").await, "1");
+        assert_eq!(show("let f(o) = match o with | _ -> 1 end in 1").await, "1");
+        assert_eq!(
+            show("let f(o) = match o with | (a, b) -> a end in 1").await,
+            "1"
+        );
+        assert_eq!(
+            show("let f(o) = match o with | {a, ..} -> a end in 1").await,
+            "1"
+        );
+        assert_eq!(show("let f(o) = match o with | Some(Some(1)) -> 1 | Some(Some(_)) -> 2 | Some(None) -> 3 | None -> 4 end in 1").await, "1");
+        assert_eq!(
+            show("let f(o) = match o with | Option::Some(x) -> x | Option::None -> 0 end in 1")
+                .await,
             "1"
         );
         // exhaustiveness and reachability apply to `any` too
-        fails("let f(o) = match o { Some(_) => 1 } in 1", "missing: None").await;
         fails(
-            "let f(o) = match o { Connector::Deny => 1 } in 1",
+            "let f(o) = match o with | Some(_) -> 1 end in 1",
+            "missing: None",
+        )
+        .await;
+        fails(
+            "let f(o) = match o with | Connector::Deny -> 1 end in 1",
             "missing: Connector::Static(_)",
         )
         .await;
-        fails("let f(o) = match o { true => 1 } in 1", "missing: false").await;
-        fails("let f(o) = match o { 1 => 1 } in 1", "missing: _").await;
-        fails("let f(o) = match o { \"a\" => 1 } in 1", "missing: _").await;
         fails(
-            "let f(o) = match o { None => 1, None => 2, Some(_) => 3 } in 1",
+            "let f(o) = match o with | true -> 1 end in 1",
+            "missing: false",
+        )
+        .await;
+        fails("let f(o) = match o with | 1 -> 1 end in 1", "missing: _").await;
+        fails(
+            "let f(o) = match o with | \"a\" -> 1 end in 1",
+            "missing: _",
+        )
+        .await;
+        fails(
+            "let f(o) = match o with | None -> 1 | None -> 2 | Some(_) -> 3 end in 1",
             "unreachable match arm",
         )
         .await;
         fails(
-            "let f(o) = match o { x => 1, 2 => 2 } in 1",
+            "let f(o) = match o with | x -> 1 | 2 -> 2 end in 1",
             "unreachable match arm",
         )
         .await;
-        fails("let f(o) = match o {} in 1", "non-exhaustive match").await;
+        fails("let f(o) = match o with end in 1", "non-exhaustive match").await;
         // a function that is called is checked with its real argument types
         assert_eq!(
-            show("let f(o) = match o { Some(v) => v, None => 0 } in f(Some(4))").await,
+            show("let f(o) = match o with | Some(v) -> v | None -> 0 end in f(Some(4))").await,
             "4"
         );
         fails(
-            "let f(o) = match o { Some(v) => v, None => 0 } in f(5)",
+            "let f(o) = match o with | Some(v) -> v | None -> 0 end in f(5)",
             "`Some(..)` cannot match a value of type integer",
         )
         .await;
         fails(
-            "let f(o) = match o { 1 => 1, _ => 2 } in f(\"a\")",
+            "let f(o) = match o with | 1 -> 1 | _ -> 2 end in f(\"a\")",
             "an integer pattern cannot match a value of type string",
         )
         .await;
         // and a function used with several argument types
         assert_eq!(
-            show("let f(o) = match o { Some(v) => v, None => 0 } in f(Some(1)) + f(None)").await,
+            show("let f(o) = match o with | Some(v) -> v | None -> 0 end in f(Some(1)) + f(None)")
+                .await,
             "1"
         );
     }
@@ -4223,50 +4328,54 @@ mod matching {
     async fn mixed_constructor_families_are_errors() {
         let inc = "match patterns have incompatible types";
         fails(
-            "let f(o) = match o { Some(1) => 1, \"x\" => 2, _ => 3 } in 1",
+            "let f(o) = match o with | Some(1) -> 1 | \"x\" -> 2 | _ -> 3 end in 1",
             inc,
         )
         .await;
         fails(
-            "let f(o) = match o { Some(1) => 1, 5 => 2, _ => 3 } in 1",
-            inc,
-        )
-        .await;
-        fails("let f(o) = match o { true => 1, 5 => 2, _ => 3 } in 1", inc).await;
-        fails(
-            "let f(o) = match o { None => 1, Connector::Deny => 2, _ => 3 } in 1",
+            "let f(o) = match o with | Some(1) -> 1 | 5 -> 2 | _ -> 3 end in 1",
             inc,
         )
         .await;
         fails(
-            "let f(o) = match o { Connector::Deny => 1, L::Static(_) => 2, _ => 3 } in 1",
+            "let f(o) = match o with | true -> 1 | 5 -> 2 | _ -> 3 end in 1",
             inc,
         )
         .await;
         fails(
-            "let f(o) = match o { (a, b) => 1, (a, b, c) => 2, _ => 3 } in 1",
+            "let f(o) = match o with | None -> 1 | Connector::Deny -> 2 | _ -> 3 end in 1",
             inc,
         )
         .await;
         fails(
-            "let f(o) = match o { (a, b) => 1, {a, ..} => 2, _ => 3 } in 1",
+            "let f(o) = match o with | Connector::Deny -> 1 | L::Static(_) -> 2 | _ -> 3 end in 1",
             inc,
         )
         .await;
         fails(
-            "let f(o) = match o { (Some(1), true) => 1, (\"a\", false) => 2, _ => 3 } in 1",
+            "let f(o) = match o with | (a, b) -> 1 | (a, b, c) -> 2 | _ -> 3 end in 1",
+            inc,
+        )
+        .await;
+        fails(
+            "let f(o) = match o with | (a, b) -> 1 | {a, ..} -> 2 | _ -> 3 end in 1",
+            inc,
+        )
+        .await;
+        fails(
+            "let f(o) = match o with | (Some(1), true) -> 1 | (\"a\", false) -> 2 | _ -> 3 end in 1",
             inc,
         )
         .await;
         // mixed even when guarded
         fails(
-            "let f(o) = match o { 1 if true => 1, \"a\" if true => 2, _ => 3 } in 1",
+            "let f(o) = match o with | 1 if true -> 1 | \"a\" if true -> 2 | _ -> 3 end in 1",
             inc,
         )
         .await;
         // the wildcard is compatible with everything
         assert_eq!(
-            show("let f(o) = match o { 1 => 1, x => 2 } in 1").await,
+            show("let f(o) = match o with | 1 -> 1 | x -> 2 end in 1").await,
             "1"
         );
     }
@@ -4278,7 +4387,7 @@ mod matching {
             let env = env.clone();
             async move { eval_in(src, &env, &globals_with_any(v)).await }
         };
-        let some = "match any { Some(x) => 1, None => 2 }";
+        let some = "match any with | Some(x) -> 1 | None -> 2 end";
         assert_eq!(
             run_any(some, Value::option_some(1.into())).await,
             Ok(1.into())
@@ -4294,12 +4403,12 @@ mod matching {
             e.contains("patterns need a value of type Option<any>"),
             "{e}"
         );
-        let ints = "match any { 1 => \"one\", _ => \"other\" }";
+        let ints = "match any with | 1 -> \"one\" | _ -> \"other\" end";
         assert_eq!(run_any(ints, 1.into()).await, Ok("one".into()));
         assert_eq!(run_any(ints, 2.into()).await, Ok("other".into()));
         // the wildcard arm takes a value of another type
         assert_eq!(run_any(ints, "x".into()).await, Ok("other".into()));
-        let bools = "match any { true => 1, false => 2 }";
+        let bools = "match any with | true -> 1 | false -> 2 end";
         assert_eq!(run_any(bools, true.into()).await, Ok(1.into()));
         assert!(
             run_any(bools, 1.into())
@@ -4307,7 +4416,7 @@ mod matching {
                 .unwrap_err()
                 .contains("type boolean")
         );
-        let en = "match any { Connector::Deny => 1, Connector::Static(s) => 2, Connector::Pair(_) => 3 }";
+        let en = "match any with | Connector::Deny -> 1 | Connector::Static(s) -> 2 | Connector::Pair(_) -> 3 end";
         assert!(
             run_any(en, 1.into())
                 .await
@@ -4323,7 +4432,7 @@ mod matching {
         )
         .unwrap();
         assert_eq!(run_any(en, pair).await, Ok(3.into()));
-        let tup = "match any { (a, b) => a }";
+        let tup = "match any with | (a, b) -> a end";
         assert_eq!(
             run_any(tup, Value::tuple(vec![1.into(), 2.into()])).await,
             Ok(1.into())
@@ -4334,18 +4443,18 @@ mod matching {
                 .unwrap_err()
                 .contains("type (any,any)")
         );
-        let rec = "match any { {a, ..} => a }";
+        let rec = "match any with | {a, ..} -> a end";
         let r = Value::record(vec![("a".into(), 7.into())]);
         assert_eq!(run_any(rec, r).await, Ok(7.into()));
         let r = Value::record(vec![("b".into(), 7.into())]);
         assert!(run_any(rec, r).await.is_err());
         // only wildcards and bindings: no constraint
         assert_eq!(
-            run_any("match any { x => 1 }", 5.into()).await,
+            run_any("match any with | x -> 1 end", 5.into()).await,
             Ok(1.into())
         );
         // a nested position that is `any` is checked as it is matched
-        let nested = "match any { Some(Some(1)) => 1, Some(_) => 2, None => 3 }";
+        let nested = "match any with | Some(Some(1)) -> 1 | Some(_) -> 2 | None -> 3 end";
         assert_eq!(
             run_any(nested, Value::option_some(Value::option_some(1.into()))).await,
             Ok(1.into())
@@ -4357,7 +4466,7 @@ mod matching {
                 .contains("cannot match 5 against an option pattern")
         );
         // a function through `any` arguments (checked with the actual type per call)
-        let f = "let f(o) = match o { Some(v) => v, None => 0 } in f(any)";
+        let f = "let f(o) = match o with | Some(v) -> v | None -> 0 end in f(any)";
         assert_eq!(run_any(f, Value::option_some(9.into())).await, Ok(9.into()));
         assert!(run_any(f, 9.into()).await.is_err());
     }
@@ -4365,30 +4474,36 @@ mod matching {
     #[tokio::test]
     async fn never_scrutinee() {
         // an expression that never produces a value: no exhaustiveness check
-        assert!(compile("let f(x) = f(x) in match f(1) {}", &env()).is_ok());
-        assert!(compile("let f(x) = f(x) in match f(1) { 1 => 1 }", &env()).is_ok());
-        assert!(compile("let f(x) = f(x) in match f(1) { Some(x) => x }", &env()).is_ok());
+        assert!(compile("let f(x) = f(x) in match f(1) with end", &env()).is_ok());
+        assert!(compile("let f(x) = f(x) in match f(1) with | 1 -> 1 end", &env()).is_ok());
+        assert!(
+            compile(
+                "let f(x) = f(x) in match f(1) with | Some(x) -> x end",
+                &env()
+            )
+            .is_ok()
+        );
         assert_eq!(
-            compile("let f(x) = f(x) in match f(1) {}", &env())
+            compile("let f(x) = f(x) in match f(1) with end", &env())
                 .unwrap()
                 .output_type(),
             &Type::Never
         );
         // arms of a `never` scrutinee are still checked inside
         fails(
-            "let f(x) = f(x) in match f(1) { x => y }",
+            "let f(x) = f(x) in match f(1) with | x -> y end",
             "\"y\" is undefined",
         )
         .await;
         // at run time no arm matches
-        let e = run("match never {}").await.unwrap_err();
+        let e = run("match never with end").await.unwrap_err();
         assert!(e.contains("no arm matched for 5"), "{e}");
-        let e = run("match never { 1 => 1 }").await.unwrap_err();
+        let e = run("match never with | 1 -> 1 end").await.unwrap_err();
         assert!(e.contains("no arm matched for 5"), "{e}");
-        assert_eq!(run("match never { 5 => 1 }").await, Ok(1.into()));
+        assert_eq!(run("match never with | 5 -> 1 end").await, Ok(1.into()));
         // an arm whose body never returns joins with any type
         assert_eq!(
-            type_of("let f(x) = f(x) in match 1 { 1 => f(1), _ => 2 }"),
+            type_of("let f(x) = f(x) in match 1 with | 1 -> f(1) | _ -> 2 end"),
             "integer"
         );
     }
@@ -4402,13 +4517,13 @@ mod matching {
         };
         // record without the field
         let e = run_any(
-            "match any { {a: 1, b: _} => 1, _ => 2 }",
+            "match any with | {a: 1, b: _} -> 1 | _ -> 2 end",
             Value::record(vec![("a".into(), 1.into())]),
         )
         .await;
         assert!(e.unwrap_err().contains("record has no field `b`"));
         let e = run_any(
-            "match any { (1, x) => 1, _ => 2 }",
+            "match any with | (1, x) -> 1 | _ -> 2 end",
             Value::tuple(vec!["s".into(), 1.into()]),
         )
         .await;
@@ -4430,47 +4545,48 @@ mod matching {
         };
         // an object with a value matches like its value
         assert_eq!(
-            run("match request.target { \"example.com:443\" => 1, _ => 2 }").await,
+            run("match request.target with | \"example.com:443\" -> 1 | _ -> 2 end").await,
             Ok(1.into())
         );
         assert_eq!(
-            run("match request.target { \"x:1\" => 1, _ => 2 }").await,
+            run("match request.target with | \"x:1\" -> 1 | _ -> 2 end").await,
             Ok(2.into())
         );
         assert_eq!(
-            run("match (request.target, 1) { (\"example.com:443\", 1) => 1, _ => 2 }").await,
+            run("match (request.target, 1) with | (\"example.com:443\", 1) -> 1 | _ -> 2 end")
+                .await,
             Ok(1.into())
         );
-        assert_eq!(run("match Some(request.target) { Some(\"example.com:443\") => 1, Some(_) => 2, None => 3 }").await, Ok(1.into()));
+        assert_eq!(run("match Some(request.target) with | Some(\"example.com:443\") -> 1 | Some(_) -> 2 | None -> 3 end").await, Ok(1.into()));
         // a binding keeps the object, so its fields can be read
         assert_eq!(
-            run("match request.target { t => t.port }").await,
+            run("match request.target with | t -> t.port end").await,
             Ok(443.into())
         );
         assert_eq!(
-            run("match request.target { \"example.com:443\" => 0, t => t.port }").await,
+            run("match request.target with | \"example.com:443\" -> 0 | t -> t.port end").await,
             Ok(0.into())
         );
         assert_eq!(
-            run("match (request.target, 1) { (t, _) => t.host }").await,
+            run("match (request.target, 1) with | (t, _) -> t.host end").await,
             Ok("example.com".into())
         );
         assert_eq!(
-            run("match request { r => r.listener }").await,
+            run("match request with | r -> r.listener end").await,
             Ok("http".into())
         );
         assert_eq!(
-            run("match request { r if r.listener == \"http\" => 1, _ => 2 }").await,
+            run("match request with | r if r.listener == \"http\" -> 1 | _ -> 2 end").await,
             Ok(1.into())
         );
         // an object without a value cannot be matched by a literal
-        let e = compile("match request { \"x\" => 1, _ => 2 }", &env).unwrap_err();
+        let e = compile("match request with | \"x\" -> 1 | _ -> 2 end", &env).unwrap_err();
         assert!(
             e.message()
                 .contains("a string pattern cannot match a value of type request"),
             "{e}"
         );
-        let e = compile("match request.target { 1 => 1, _ => 2 }", &env).unwrap_err();
+        let e = compile("match request.target with | 1 -> 1 | _ -> 2 end", &env).unwrap_err();
         assert!(
             e.message()
                 .contains("an integer pattern cannot match a value of type string"),
@@ -4485,24 +4601,24 @@ mod matching {
                 let k = 200;
                 let value = format!("{}1{}", "Some(".repeat(k), ")".repeat(k));
                 let pat = format!("{}x{}", "Some(".repeat(k), ")".repeat(k));
-                let src = format!("match {value} {{ {pat} => x, _ => 0 }}");
+                let src = format!("match {value} with | {pat} -> x | _ -> 0 end");
                 assert_eq!(eval(&src).await, Ok(1.into()));
                 // nested matches in the arms use as many eval frames as `if`
                 let nested = format!(
                     "{}1{}",
-                    "match 1 { x => ".repeat(MAX_EVAL_DEPTH / 2 - 10),
-                    " }".repeat(MAX_EVAL_DEPTH / 2 - 10)
+                    "match 1 with | x -> ".repeat(MAX_EVAL_DEPTH / 2 - 10),
+                    " end".repeat(MAX_EVAL_DEPTH / 2 - 10)
                 );
                 assert_eq!(eval(&nested).await, Ok(1.into()));
                 let too_deep = format!(
                     "{}1{}",
-                    "match 1 { x => ".repeat(MAX_EVAL_DEPTH + 10),
-                    " }".repeat(MAX_EVAL_DEPTH + 10)
+                    "match 1 with | x -> ".repeat(MAX_EVAL_DEPTH + 10),
+                    " end".repeat(MAX_EVAL_DEPTH + 10)
                 );
                 assert!(eval(&too_deep).await.is_err());
                 // a long list of arms
-                let arms: Vec<String> = (0..2000).map(|i| format!("{i} => {i}")).collect();
-                let src = format!("match 1999 {{ {}, _ => -1 }}", arms.join(", "));
+                let arms: Vec<String> = (0..2000).map(|i| format!("| {i} -> {i}")).collect();
+                let src = format!("match 1999 with {} | _ -> -1 end", arms.join(" "));
                 assert_eq!(eval(&src).await, Ok(1999.into()));
             })
         });
@@ -4513,7 +4629,10 @@ mod matching {
     #[tokio::test]
     async fn match_as_a_field_name() {
         assert_eq!(show("{match: 1}.match").await, "1");
-        assert_eq!(show("match {match: 1} { {match: m} => m }").await, "1");
+        assert_eq!(
+            show("match {match: 1} with | {match: m} -> m end").await,
+            "1"
+        );
         let e = compile("{match}", &env()).unwrap_err();
         assert!(
             e.is_syntax_error() && e.message().contains("reserved word 'match'"),
@@ -4527,7 +4646,7 @@ mod matching {
     #[tokio::test]
     async fn literal_slots_see_through_match() {
         let p = compile(
-            "L::Static(match n { 1 => \"a\", 2 => (if s == \"x\" then \"b\" else \"c\"), _ => \"d\" })",
+            "L::Static(match n with | 1 -> \"a\" | 2 -> (if s == \"x\" then \"b\" else \"c\") | _ -> \"d\" end)",
             &env(),
         )
         .unwrap();
@@ -4539,36 +4658,36 @@ mod matching {
         assert_eq!(lits, &want);
         // through a let binding and with bindings in the arms
         let p = compile(
-            "let v = match (n, 1) { (1, _) => \"a\", (_, y) => \"b\" } in L::Static(v)",
+            "let v = match (n, 1) with | (1, _) -> \"a\" | (_, y) -> \"b\" end in L::Static(v)",
             &env(),
         )
         .unwrap();
         assert_eq!(p.referenced_literals("L", "Static", None).unwrap().len(), 2);
         // an arm that is not a literal is rejected
         fails(
-            "L::Static(match n { 1 => \"a\", _ => s })",
+            "L::Static(match n with | 1 -> \"a\" | _ -> s end)",
             "must be a string literal",
         )
         .await;
         fails(
-            "L::Static(match n { 1 => \"a\", _ => `x${s}` })",
+            "L::Static(match n with | 1 -> \"a\" | _ -> `x${s}` end)",
             "must be a string literal",
         )
         .await;
         fails(
-            "L::Static(match Some(\"q\") { Some(v) => v, None => \"b\" })",
+            "L::Static(match Some(\"q\") with | Some(v) -> v | None -> \"b\" end)",
             "must be a string literal",
         )
         .await;
         // an arm may use an outer let slot that is a literal
         let p = compile(
-            "let k = \"z\" in L::Static(match n { 1 => k, _ => \"b\" })",
+            "let k = \"z\" in L::Static(match n with | 1 -> k | _ -> \"b\" end)",
             &env(),
         )
         .unwrap();
         assert_eq!(p.referenced_literals("L", "Static", None).unwrap().len(), 2);
         // an arm that binds variables
-        let p = compile("L::Static(match n { x => \"deep\" })", &env()).unwrap();
+        let p = compile("L::Static(match n with | x -> \"deep\" end)", &env()).unwrap();
         assert!(
             p.referenced_literals("L", "Static", None)
                 .unwrap()
@@ -4576,7 +4695,7 @@ mod matching {
         );
         // a never-called function with a match is checked for literals too
         let p = compile(
-            "let f(o) = L::Static(match o { true => \"t\", false => \"f\" }) in 1",
+            "let f(o) = L::Static(match o with | true -> \"t\" | false -> \"f\" end) in 1",
             &env(),
         )
         .unwrap();
@@ -4649,7 +4768,7 @@ mod typedecl {
     #[tokio::test]
     async fn declarations_are_optional_and_do_not_change_the_result() {
         assert_eq!(show("type A = integer; 1 + 2").await, "3");
-        assert_eq!(show("type A = integer; type B = [A]; type C = | X(B); match C::X([1]) { C::X(l) => l[0] }").await, "1");
+        assert_eq!(show("type A = integer; type B = [A]; type C = | X(B); match C::X([1]) with | C::X(l) -> l[0] end").await, "1");
         assert_eq!(show("type A = | X; 1 ;;").await, "1");
     }
 
@@ -4658,7 +4777,7 @@ mod typedecl {
         // an omitted optional field becomes None, a bare value is wrapped
         let src = |arg: &str| {
             format!(
-                "{ROUTE}match Route::Via({arg}) {{ Route::Via({{ host, port }}) => port, _ => None }}"
+                "{ROUTE}match Route::Via({arg}) with | Route::Via({{ host, port }}) -> port | _ -> None end"
             )
         };
         assert_eq!(show(&src("{ host: h }")).await, "None");
@@ -4680,12 +4799,12 @@ mod typedecl {
         assert_eq!(p.output_type().to_string(), "Option<integer>");
         // `..` is optional when every field is listed
         assert_eq!(
-            show(&format!("{ROUTE}match Route::Via({{ host: h }}) {{ Route::Via({{ host: x, port: y }}) => x, _ => \"\" }}")).await,
+            show(&format!("{ROUTE}match Route::Via({{ host: h }}) with | Route::Via({{ host: x, port: y }}) -> x | _ -> \"\" end")).await,
             "\"example.com\""
         );
         // tuples of records are normalized as well
         assert_eq!(
-            show(&format!("{ROUTE}match Route::Both(({{ host: \"a\" }}, {{ host: \"b\", port: 2 }})) {{ Route::Both((_, {{ port, .. }})) => port, _ => None }}")).await,
+            show(&format!("{ROUTE}match Route::Both(({{ host: \"a\" }}, {{ host: \"b\", port: 2 }})) with | Route::Both((_, {{ port, .. }})) -> port | _ -> None end")).await,
             "Some(2)"
         );
         // a required field cannot be omitted, and no unknown fields
@@ -4709,17 +4828,17 @@ mod typedecl {
             "type In = { v?: integer }; type Out = { i?: In, n: integer }; type W = | W(Out);\n";
         assert_eq!(
             show(&format!(
-                "{nested}match W::W({{ n: 1 }}) {{ W::W({{ i, n }}) => i, }}"
+                "{nested}match W::W({{ n: 1 }}) with | W::W({{ i, n }}) -> i end"
             ))
             .await,
             "None"
         );
         assert_eq!(
-            show(&format!("{nested}match W::W({{ n: 1, i: {{}} }}) {{ W::W({{ i: Some({{ v }}), .. }}) => v, W::W(_) => Some(0) }}")).await,
+            show(&format!("{nested}match W::W({{ n: 1, i: {{}} }}) with | W::W({{ i: Some({{ v }}), .. }}) -> v | W::W(_) -> Some(0) end")).await,
             "None"
         );
         assert_eq!(
-            show(&format!("{nested}match W::W({{ n: 1, i: {{ v: 4 }} }}) {{ W::W({{ i: Some({{ v }}), .. }}) => v, W::W(_) => Some(0) }}")).await,
+            show(&format!("{nested}match W::W({{ n: 1, i: {{ v: 4 }} }}) with | W::W({{ i: Some({{ v }}), .. }}) -> v | W::W(_) -> Some(0) end")).await,
             "Some(4)"
         );
     }
@@ -4741,10 +4860,10 @@ mod typedecl {
         fails(&format!("{t}W::W({{ a: 1 }})"), "a").await;
         // Option<Option<T>> stays two levels
         let t = "type R = | X(Option<Option<string>>);\n";
-        assert_eq!(show(&format!("{t}match R::X(Some(None)) {{ R::X(Some(None)) => 1, R::X(Some(Some(_))) => 2, R::X(None) => 3 }}")).await, "1");
-        assert_eq!(show(&format!("{t}match R::X(Some(Some(\"a\"))) {{ R::X(Some(None)) => 1, R::X(Some(Some(s))) => 2, R::X(None) => 3 }}")).await, "2");
+        assert_eq!(show(&format!("{t}match R::X(Some(None)) with | R::X(Some(None)) -> 1 | R::X(Some(Some(_))) -> 2 | R::X(None) -> 3 end")).await, "1");
+        assert_eq!(show(&format!("{t}match R::X(Some(Some(\"a\"))) with | R::X(Some(None)) -> 1 | R::X(Some(Some(s))) -> 2 | R::X(None) -> 3 end")).await, "2");
         let t = "type R = | X(Option<Option<Option<integer>>>);\n";
-        assert_eq!(show(&format!("{t}match R::X(Some(Some(Some(1)))) {{ R::X(Some(Some(Some(n)))) => n, R::X(_) => 0 }}")).await, "1");
+        assert_eq!(show(&format!("{t}match R::X(Some(Some(Some(1)))) with | R::X(Some(Some(Some(n)))) -> n | R::X(_) -> 0 end")).await, "1");
     }
 
     #[tokio::test]
@@ -4772,7 +4891,7 @@ mod typedecl {
         let src = "type Shape = | Dot | Circle(integer) | Rect((integer, integer));\n";
         let area = |v: &str| {
             format!(
-                "{src}match {v} {{ Shape::Dot => 0, Shape::Circle(r) => 3 * r * r, Shape::Rect((w, h)) => w * h }}"
+                "{src}match {v} with | Shape::Dot -> 0 | Shape::Circle(r) -> 3 * r * r | Shape::Rect((w, h)) -> w * h end"
             )
         };
         assert_eq!(show(&area("Shape::Dot")).await, "0");
@@ -4800,7 +4919,7 @@ mod typedecl {
         );
         assert_eq!(
             show(&format!(
-                "{src}(match 1 {{ 1 => Shape::Dot, _ => Shape::Circle(1) }})"
+                "{src}(match 1 with | 1 -> Shape::Dot | _ -> Shape::Circle(1) end)"
             ))
             .await,
             "Shape::Dot"
@@ -4823,17 +4942,17 @@ mod typedecl {
         )
         .await;
         fails(
-            &format!("{src}match Shape::Dot {{ Shape::Dot => 1 }}"),
+            &format!("{src}match Shape::Dot with | Shape::Dot -> 1 end"),
             "missing: Shape::Circle(_)",
         )
         .await;
         // single variant needs the bar, and then works
         assert_eq!(
-            show("type W = | Wrap(integer); match W::Wrap(3) { W::Wrap(x) => x }").await,
+            show("type W = | Wrap(integer); match W::Wrap(3) with | W::Wrap(x) -> x end").await,
             "3"
         );
         assert_eq!(
-            show("type U = | Unit; match U::Unit { U::Unit => 1 }").await,
+            show("type U = | Unit; match U::Unit with | U::Unit -> 1 end").await,
             "1"
         );
         fails(
@@ -4843,12 +4962,13 @@ mod typedecl {
         .await;
         // multi-variant without leading bar
         assert_eq!(
-            show("type E = A | B(integer); match E::B(2) { E::A => 0, E::B(x) => x }").await,
+            show("type E = A | B(integer); match E::B(2) with | E::A -> 0 | E::B(x) -> x end")
+                .await,
             "2"
         );
         // user enums are different types from each other and from host enums
         fails(
-            "type A = | X; type B = | X; match A::X { B::X => 1 }",
+            "type A = | X; type B = | X; match A::X with | B::X -> 1 end",
             "cannot match a value of type A",
         )
         .await;
@@ -4862,12 +4982,12 @@ mod typedecl {
         );
         // user enum nested in another user type and in host function results
         assert_eq!(
-            show("type A = | X(integer); type B = | Y(A) | Z((A, A)); match B::Z((A::X(1), A::X(2))) { B::Z((A::X(a), A::X(b))) => a + b, B::Y(_) => 0 }").await,
+            show("type A = | X(integer); type B = | Y(A) | Z((A, A)); match B::Z((A::X(1), A::X(2))) with | B::Z((A::X(a), A::X(b))) -> a + b | B::Y(_) -> 0 end").await,
             "3"
         );
         // a user type may refer to a host enum
         assert_eq!(
-            show("type W = | Hold(Connector); match W::Hold(Connector::Static(\"s\")) { W::Hold(Connector::Static(s)) => s, W::Hold(Connector::Deny) => \"\" }").await,
+            show("type W = | Hold(Connector); match W::Hold(Connector::Static(\"s\")) with | W::Hold(Connector::Static(s)) -> s | W::Hold(Connector::Deny) -> \"\" end").await,
             "\"s\""
         );
     }
@@ -4889,7 +5009,7 @@ mod typedecl {
         .await;
         fails("type T = | A(string, integer); 1", "A((a, b))").await;
         assert_eq!(
-            show("type T = | A((string, integer)); match T::A((\"a\", 1)) { T::A((s, n)) => n }")
+            show("type T = | A((string, integer)); match T::A((\"a\", 1)) with | T::A((s, n)) -> n end")
                 .await,
             "1"
         );
@@ -4948,10 +5068,11 @@ mod typedecl {
             "1"
         );
         // a record alias of a record is allowed (same type)
-        assert_eq!(show("type A = { x: integer }; type B = A; type W = | W(B); match W::W({ x: 1 }) { W::W({ x }) => x }").await, "1");
+        assert_eq!(show("type A = { x: integer }; type B = A; type W = | W(B); match W::W({ x: 1 }) with | W::W({ x }) -> x end").await, "1");
         // scalar aliases
         assert_eq!(
-            show("type Port = integer; type W = | W(Port); match W::W(80) { W::W(x) => x }").await,
+            show("type Port = integer; type W = | W(Port); match W::W(80) with | W::W(x) -> x end")
+                .await,
             "80"
         );
     }
@@ -4986,7 +5107,7 @@ mod typedecl {
         fails("type A = integer; A", "\"A\" is undefined").await;
         fails("type A = | X; A", "\"A\" is undefined").await;
         // after the declaration it is fine
-        assert_eq!(show("type A = integer; type B = (A, A); type C = | C(B); match C::C((1, 2)) { C::C((a, b)) => a + b }").await, "3");
+        assert_eq!(show("type A = integer; type B = (A, A); type C = | C(B); match C::C((1, 2)) with | C::C((a, b)) -> a + b end").await, "3");
     }
 
     #[tokio::test]
@@ -5046,23 +5167,29 @@ mod typedecl {
     async fn parenthesized_types_in_declarations() {
         let t = "type A = | U(()) | G((integer)) | One((integer,)) | Two((integer, string,));\n";
         assert_eq!(
-            show(&format!("{t}match A::U(()) {{ A::U(()) => 0, _ => 1 }}")).await,
+            show(&format!(
+                "{t}match A::U(()) with | A::U(()) -> 0 | _ -> 1 end"
+            ))
+            .await,
             "0"
         );
         assert_eq!(
-            show(&format!("{t}match A::G(5) {{ A::G(n) => n, _ => 0 }}")).await,
-            "5"
-        );
-        assert_eq!(
             show(&format!(
-                "{t}match A::One((5,)) {{ A::One((n,)) => n, _ => 0 }}"
+                "{t}match A::G(5) with | A::G(n) -> n | _ -> 0 end"
             ))
             .await,
             "5"
         );
         assert_eq!(
             show(&format!(
-                "{t}match A::Two((5, \"a\")) {{ A::Two((n, s)) => s, _ => \"\" }}"
+                "{t}match A::One((5,)) with | A::One((n,)) -> n | _ -> 0 end"
+            ))
+            .await,
+            "5"
+        );
+        assert_eq!(
+            show(&format!(
+                "{t}match A::Two((5, \"a\")) with | A::Two((n, s)) -> s | _ -> \"\" end"
             ))
             .await,
             "\"a\""
@@ -5104,14 +5231,14 @@ mod typedecl {
 
     #[tokio::test]
     async fn script_apis() {
-        let src = "type A = | X(integer); match A::X(2) { A::X(n) => n }";
+        let src = "type A = | X(integer); match A::X(2) with | A::X(n) -> n end";
         let script = crate::parser::parse_script(src).unwrap();
         assert_eq!(script.types.len(), 1);
         let p = compile_script_ast(&script, src, &Env::new()).unwrap();
         assert_eq!(p.eval(&[]).await.unwrap(), 2.into());
         // `compile_expr` still compiles an expression without declarations
-        let e = crate::parser::parse("match 1 { x => x }").unwrap();
-        let p = compile_expr(&e, "match 1 { x => x }", &Env::new()).unwrap();
+        let e = crate::parser::parse("match 1 with | x -> x end").unwrap();
+        let p = compile_expr(&e, "match 1 with | x -> x end", &Env::new()).unwrap();
         assert_eq!(p.eval(&[]).await.unwrap(), 1.into());
         // each compilation of the same declarations makes new types
         let a = compile("type A = | X; A::X", &Env::new()).unwrap();
@@ -5135,16 +5262,16 @@ mod typedecl {
         assert_eq!(eval_in(src, &env, &[]).await, Ok("A::X(1)".into()));
         // a function over a user enum, called and uncalled
         assert_eq!(
-            show("type A = | X(integer) | Y; let f(a) = match a { A::X(n) => n, A::Y => 0 } in f(A::X(3)) + f(A::Y)").await,
+            show("type A = | X(integer) | Y; let f(a) = match a with | A::X(n) -> n | A::Y -> 0 end in f(A::X(3)) + f(A::Y)").await,
             "3"
         );
         assert_eq!(
-            show("type A = | X(integer) | Y; let f(a) = match a { A::X(n) => n, A::Y => 0 } in 7")
+            show("type A = | X(integer) | Y; let f(a) = match a with | A::X(n) -> n | A::Y -> 0 end in 7")
                 .await,
             "7"
         );
         fails(
-            "type A = | X(integer) | Y; let f(a) = match a { A::X(n) => n } in 7",
+            "type A = | X(integer) | Y; let f(a) = match a with | A::X(n) -> n end in 7",
             "missing: A::Y",
         )
         .await;
@@ -5221,7 +5348,7 @@ mod review {
         assert!(lits.contains("x"));
         // the same through a record field of a literal record
         let src = format!(
-            "match 1 {{ _ => L::Static(let {} in a{n}) }}",
+            "match 1 with | _ -> L::Static(let {} in a{n}) end",
             binds.join("; ")
         );
         assert!(compile(&src, &env()).is_ok());
@@ -5266,14 +5393,14 @@ mod review {
         let ints = wide(k, |_| "1".into());
         let wild = wide(k, |_| "_".into());
         // exhaustive
-        stack_safe(format!("match ({ints}) {{ ({wild}) => 1 }}"), want);
+        stack_safe(format!("match ({ints}) with | ({wild}) -> 1 end"), want);
         // `any` scrutinee
-        stack_safe(format!("match any {{ ({wild}) => 1 }}"), want);
+        stack_safe(format!("match any with | ({wild}) -> 1 end"), want);
         // witness path: not exhaustive
         let bools = wide(k, |_| "true".into());
         let first = wide(k, |i| if i == 0 { "true".into() } else { "_".into() });
-        stack_safe(format!("match ({bools}) {{ ({first}) => 1 }}"), want);
-        stack_safe(format!("match any {{ ({first}) => 1 }}"), want);
+        stack_safe(format!("match ({bools}) with | ({first}) -> 1 end"), want);
+        stack_safe(format!("match any with | ({first}) -> 1 end"), want);
     }
 
     #[test]
@@ -5283,10 +5410,10 @@ mod review {
             let arms: Vec<String> = (0..k)
                 .map(|i| {
                     let p = wide(k, |j| if i == j { "true".into() } else { "_".into() });
-                    format!("({p}) => {i}")
+                    format!("| ({p}) -> {i}")
                 })
                 .collect();
-            let src = format!("match ({scrut}) {{ {} }}", arms.join(", "));
+            let src = format!("match ({scrut}) with {} end", arms.join(" "));
             let t = Instant::now();
             let e = compile_err(&src);
             assert!(e.contains("too deeply nested or too wide"), "{e}");
@@ -5302,15 +5429,14 @@ mod review {
 
     #[tokio::test]
     async fn wildcard_arms_take_values_of_another_type_from_any() {
-        let src = r#"let f(x) = x == 2 in match find([1, 2, 3], f) { false => "none", v => to_string(v) }"#;
+        let src = r#"let f(x) = x == 2 in match find([1, 2, 3], f) with | false -> "none" | v -> to_string(v) end"#;
         assert_eq!(run(src).await, Ok("2".into()));
-        let src = r#"let f(x) = x == 9 in match find([1, 2, 3], f) { false => "none", v => to_string(v) }"#;
+        let src = r#"let f(x) = x == 9 in match find([1, 2, 3], f) with | false -> "none" | v -> to_string(v) end"#;
         assert_eq!(run(src).await, Ok("none".into()));
-        let src =
-            r#"let f(x) = x == 2 in match find([1, 2, 3], f) { false => "none", _ => "some" }"#;
+        let src = r#"let f(x) = x == 2 in match find([1, 2, 3], f) with | false -> "none" | _ -> "some" end"#;
         assert_eq!(run(src).await, Ok("some".into()));
         // without a wildcard or binding arm the type is still checked
-        let src = "let f(x) = x == 2 in match find([1, 2], f) { false => 0, true => 1 }";
+        let src = "let f(x) = x == 2 in match find([1, 2], f) with | false -> 0 | true -> 1 end";
         let e = run(src).await.unwrap_err();
         assert!(e.contains("patterns need a value of type boolean"), "{e}");
     }
@@ -5323,12 +5449,12 @@ mod review {
         assert!(compile(r#"C::A({base: "ok"})"#, &env()).is_ok());
         assert!(compile(r#"C::B(if true then {base: "a"} else {base: "b"})"#, &env()).is_ok());
         let e = compile_err(
-            r#"match C::A({base: "x"}) { C::A(cfg) => C::B(cfg), _ => C::A({base: "y"}) }"#,
+            r#"match C::A({base: "x"}) with | C::A(cfg) -> C::B(cfg) | _ -> C::A({base: "y"}) end"#,
         );
         assert!(e.contains("written in the constructor"), "{e}");
         let e = compile_err(
             r#"let c = C::A({base: "x"});
-                   inner = match c { C::A(cfg) => cfg, C::B(cfg) => cfg }
+                   inner = match c with | C::A(cfg) -> cfg | C::B(cfg) -> cfg end
                in C::B(if true then inner else {base: "r"})"#,
         );
         assert!(

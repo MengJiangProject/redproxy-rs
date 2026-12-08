@@ -1,8 +1,8 @@
 //! `match` expressions and their patterns.
 //!
 //! ```text
-//! match   := "match" expr "{" (arm ("," arm)* ","?)? "}"
-//! arm     := pat ("if" expr)? "=>" expr
+//! match   := "match" expr "with" ("|"? arm ("|" arm)*)? "end"
+//! arm     := pat ("if" expr)? "->" expr
 //! pat     := "_" | "-"? INTEGER | "true" | "false" | STRING
 //!          | IDENT                            -- None, or a binding
 //!          | IDENT "(" pat ")"                -- Some(p)
@@ -19,30 +19,33 @@ use super::super::lexer::{PErr, PResult, is_reserved_word};
 use super::{MAX_AST_DEPTH, MAX_DEPTH, Node, Parser};
 
 impl Parser<'_> {
-    /// `match expr { arms }`, cursor on `match`.
+    /// `match expr with ("|"? arm ("|" arm)*)? end`, cursor on `match`.
     pub(super) fn match_expr(&mut self) -> PResult<Node> {
         let start = self.cur.pos;
-        self.cur.pos += 5;
+        self.open("match");
         let scrutinee = self.expr()?;
-        self.cur.skip_blank()?;
-        if self.cur.byte(0) != Some(b'{') {
-            return Err(self.expected("'{' after match scrutinee"));
-        }
-        self.open("{");
+        self.expect_keyword("with")?;
         let mut d = scrutinee.d;
         let mut arms = Vec::new();
-        loop {
-            self.cur.skip_blank()?;
-            if self.cur.eat(b'}') {
-                break;
+        self.cur.skip_blank()?;
+        if self.cur.peek_word() == "end" {
+            self.cur.pos += 3;
+        } else {
+            if self.cur.byte(0) == Some(b'|') && self.cur.byte(1) != Some(b'|') {
+                self.cur.pos += 1;
             }
-            arms.push(self.match_arm(&mut d)?);
-            self.cur.skip_blank()?;
-            if self.cur.eat(b'}') {
-                break;
-            }
-            if !self.cur.eat(b',') {
-                return Err(self.expected("',' or '}'"));
+            loop {
+                arms.push(self.match_arm(&mut d)?);
+                self.cur.skip_blank()?;
+                if self.cur.peek_word() == "end" {
+                    self.cur.pos += 3;
+                    break;
+                }
+                if self.cur.byte(0) == Some(b'|') && self.cur.byte(1) != Some(b'|') {
+                    self.cur.pos += 1;
+                } else {
+                    return Err(self.expected("'|' or 'end'"));
+                }
             }
         }
         self.close();
@@ -58,20 +61,24 @@ impl Parser<'_> {
         let mut guard = None;
         if self.cur.peek_word() == "if" {
             self.cur.pos += 2;
+            self.stop_at_bar = false;
             let g = self.expr()?;
             *d = (*d).max(g.d);
             guard = Some(g.e);
             self.cur.skip_blank()?;
         }
-        if !self.cur.starts_with("=>") {
+        if !self.cur.starts_with("->") {
             return Err(self.expected(if guard.is_some() {
-                "'=>'"
+                "'->'"
             } else {
-                "'if' or '=>'"
+                "'if' or '->'"
             }));
         }
         self.cur.pos += 2;
-        let body = self.expr()?;
+        self.stop_at_bar = true;
+        let body = self.expr();
+        self.stop_at_bar = false;
+        let body = body?;
         *d = (*d).max(body.d);
         Ok(MatchArm {
             pat,

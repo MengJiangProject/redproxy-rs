@@ -495,8 +495,7 @@ mod tests {
 
     #[tokio::test]
     async fn extra_reads_request_extras() {
-        let src =
-            r#"match extra(request, "user") { Some(u) => `hello ${u}`, None => "anonymous" }"#;
+        let src = r#"match extra(request, "user") with | Some(u) -> `hello ${u}` | None -> "anonymous" end"#;
         assert_eq!(
             eval_with(src, props_with(&[("user", "alice")], None)).await,
             "hello alice".into()
@@ -521,13 +520,15 @@ mod tests {
         unsafe { std::env::set_var("REDPROXY_TEST_SCRIPT_ENV", "from-env") };
         unsafe { std::env::remove_var("REDPROXY_TEST_SCRIPT_ENV_MISSING") };
         assert_eq!(
-            eval(r#"match env("REDPROXY_TEST_SCRIPT_ENV") { Some(v) => v, None => "unset" }"#)
-                .await,
+            eval(
+                r#"match env("REDPROXY_TEST_SCRIPT_ENV") with | Some(v) -> v | None -> "unset" end"#
+            )
+            .await,
             "from-env".into()
         );
         assert_eq!(
             eval(
-                r#"match env("REDPROXY_TEST_SCRIPT_ENV_MISSING") { Some(v) => v, None => "unset" }"#
+                r#"match env("REDPROXY_TEST_SCRIPT_ENV_MISSING") with | Some(v) -> v | None -> "unset" end"#
             )
             .await,
             "unset".into()
@@ -541,9 +542,10 @@ mod tests {
     async fn extra_and_env_are_available_in_every_script_kind() {
         // filter / access log / hashBy all compile against the base env
         let p = props_with(&[("user", "bob")], None);
-        let filter = r#"match extra(request, "user") { Some(u) => u == "bob", None => false }"#;
+        let filter =
+            r#"match extra(request, "user") with | Some(u) -> u == "bob" | None -> false end"#;
         assert_eq!(eval_with(filter, p.clone()).await, true.into());
-        let log = r#"`user=${match extra(request, "user") { Some(u) => u, None => "-" }}`"#;
+        let log = r#"`user=${match extra(request, "user") with | Some(u) -> u | None -> "-" end}`"#;
         assert_eq!(eval_with(log, p).await, "user=bob".into());
     }
 
@@ -588,7 +590,7 @@ mod tests {
         );
         // and still has the base declarations
         assert!(compile_routing_script(
-            r#"match extra(request, "u") { Some(_) => Connector::Deny, None => Connector::Static("x") }"#
+            r#"match extra(request, "u") with | Some(_) -> Connector::Deny | None -> Connector::Static("x") end"#
         )
         .is_ok());
     }

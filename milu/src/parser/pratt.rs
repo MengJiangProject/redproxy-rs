@@ -7,7 +7,7 @@
 //! root    := type_decl* expr ";;"? EOF        -- type_decl: see `decl.rs`
 //! expr    := "if" expr "then" expr "else" expr
 //!          | "let" (assign (";" assign)*)? ";"? "in" expr
-//!          | "match" expr "{" (arm ("," arm)* ","?)? "}"   -- see `matching.rs`
+//!          | "match" expr "with" ("|"? arm ("|" arm)*)? "end"   -- see `matching.rs`
 //!          | binary ("?" expr ":" expr)?
 //! assign  := IDENT "(" (IDENT ("," IDENT)*)? ")" "=" expr     -- function
 //!          | IDENT "=" expr                                    -- (name, value)
@@ -79,6 +79,7 @@ fn parser(src: &str) -> Parser<'_> {
         cur: Cursor::new(src),
         depth: 0,
         open: Vec::new(),
+        stop_at_bar: false,
     }
 }
 
@@ -118,9 +119,12 @@ impl Parser<'_> {
 struct Parser<'a> {
     cur: Cursor<'a>,
     depth: usize,
-    /// Currently open brackets (byte offset, opening text), innermost last.
-    /// Hitting end of input inside one is reported at the opener.
-    open: Vec<(usize, &'static str)>,
+    /// Currently open brackets and `match` blocks: `(byte offset, opening text, previous stop_at_bar)`,
+    /// innermost last. Hitting end of input inside one is reported at the opener.
+    open: Vec<(usize, &'static str, bool)>,
+    /// True at the top level of a `match` arm body (outside brackets), where a single `|`
+    /// starts the next arm instead of bitwise OR.
+    stop_at_bar: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -128,7 +132,7 @@ impl<'a> Parser<'a> {
     fn expected(&self, what: &str) -> PErr {
         let pos = self.cur.pos;
         if self.cur.at_end()
-            && let Some(&(at, opener)) = self.open.last()
+            && let Some(&(at, opener, _)) = self.open.last()
         {
             return self.cur.error_at(
                 at,
@@ -208,12 +212,15 @@ impl<'a> Parser<'a> {
     }
 
     fn open(&mut self, opener: &'static str) {
-        self.open.push((self.cur.pos, opener));
+        self.open.push((self.cur.pos, opener, self.stop_at_bar));
+        self.stop_at_bar = false;
         self.cur.pos += opener.len();
     }
 
     fn close(&mut self) {
-        self.open.pop();
+        if let Some((_, _, saved)) = self.open.pop() {
+            self.stop_at_bar = saved;
+        }
     }
 
     // ---- expr -------------------------------------------------------------
@@ -256,9 +263,22 @@ impl<'a> Parser<'a> {
     fn if_expr(&mut self) -> PResult<Node> {
         let start = self.cur.pos;
         self.cur.pos += 2;
-        let cond = self.expr()?;
-        self.expect_keyword("then")?;
-        let yes = self.expr()?;
+        let saved = self.stop_at_bar;
+        self.stop_at_bar = false;
+        let cond = match self.expr() {
+            Ok(c) => c,
+            Err(e) => {
+                self.stop_at_bar = saved;
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.expect_keyword("then") {
+            self.stop_at_bar = saved;
+            return Err(e);
+        }
+        let yes = self.expr();
+        self.stop_at_bar = saved;
+        let yes = yes?;
         self.expect_keyword("else")?;
         let no = self.expr()?;
         let d = cond.d.max(yes.d).max(no.d);
@@ -271,7 +291,11 @@ impl<'a> Parser<'a> {
         let pos = self.cur.pos;
         let start = cond.e.span.start;
         self.cur.pos += 1;
-        let yes = self.expr()?;
+        let saved = self.stop_at_bar;
+        self.stop_at_bar = false;
+        let yes = self.expr();
+        self.stop_at_bar = saved;
+        let yes = yes?;
         self.expect_byte(b':', "':'")?;
         let no = self.expr()?;
         let d = cond.d.max(yes.d).max(no.d);
@@ -377,7 +401,11 @@ impl<'a> Parser<'a> {
         params: Option<Vec<String>>,
         start: usize,
     ) -> PResult<(Binding, usize)> {
-        let value = self.expr()?;
+        let saved = self.stop_at_bar;
+        self.stop_at_bar = false;
+        let value = self.expr();
+        self.stop_at_bar = saved;
+        let value = value?;
         let d = value.d + 1;
         if d > MAX_AST_DEPTH {
             return Err(self.tree_too_deep(start));
@@ -520,6 +548,7 @@ impl<'a> Parser<'a> {
             (b'/', _) => (Div, 1),
             (b'%', _) => (Mod, 1),
             (b'+', _) => (Plus, 1),
+            (b'-', Some(b'>')) => return Ok(None),
             (b'-', _) => (Minus, 1),
             (b'<', Some(b'<')) => (Shl, 2),
             (b'<', Some(b'=')) => (Le, 2),
@@ -538,6 +567,7 @@ impl<'a> Parser<'a> {
             (b'^', Some(b'^')) => (Xor, 2),
             (b'^', _) => (BitXor, 1),
             (b'|', Some(b'|')) => (Or, 2),
+            (b'|', _) if self.stop_at_bar => return Ok(None),
             (b'|', _) => (BitOr, 1),
             _ => {
                 let word = self.cur.peek_word();

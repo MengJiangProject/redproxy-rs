@@ -22,16 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Record literals with spread: `{ a: 1, ..other, b }`, field shorthand, reserved words as explicit keys, structural equality.
   - Host schemas and enums: records with required and optional fields (optional fields are normalized to `Option<T>`; a plain value is wrapped in `Some`), enums with qualified variants (`Enum::Variant(payload)`), string-literal-only fields that the host can collect at compile time.
   - Built-in `Option<T>` with `Some(x)`, `None`, `Option::Some(x)` and `Option::None`.
-  - `match` expressions with wildcard, literal (including negative integers), binding, `None`/`Some`, qualified variant, record (with `..`) and tuple patterns and `if` guards. Compilation rejects non-exhaustive matches (reporting a missing case) and unreachable arms, using Maranget's usefulness algorithm.
+  - `match ... with | pat -> body ... end` expressions with wildcard, literal (including negative integers), binding, `None`/`Some`, qualified variant, record (with `..`) and tuple patterns and `if` guards. Compilation rejects non-exhaustive matches (reporting a missing case) and unreachable arms, using Maranget's usefulness algorithm.
   - Top-level, non-recursive and non-generic `type` declarations: record aliases (with `k?: T` optional fields), enums (`type T = | A | B(integer);`) and scalar, array and tuple aliases. `type` stays usable as an identifier.
-  - New API: `milu::parser::parse_script`, `milu::script::compile_script_ast`, `Env::with_enum`, `RecordDef`/`EnumDef`, `Program::referenced_literals` and `record_sites`. `compile` accepts declarations before the expression. `match` is now a reserved word.
+  - New API: `milu::parser::parse_script`, `milu::script::compile_script_ast`, `Env::with_enum`, `RecordDef`/`EnumDef`, `Program::referenced_literals` and `record_sites`. `compile` accepts declarations before the expression. `match`, `with` and `end` are now reserved words.
   - `MILU_LANG_GUIDE.md` documents records, options, enums, `match`, `type` declarations and the redproxy host functions.
 
 ### Changed
 - `request.connector` returns the low-cardinality label for requests routed by a `targetScript` (and keeps the connector name for static targets). The detailed upstream is in `request.connector_detail`.
 - `redproxy -t` (`--config-test`) now runs the full dry-run validation of the configuration (connectors, templates, `tlsProfiles`, rules and scripts) instead of only parsing and loading it.
 - **Breaking**: `TlsClientConfig` (the `tls` blocks of connectors and `tlsProfiles`), its nested `auth`, `protocols` and `security` blocks, and `dynamicConnectors` now reject unknown keys (`deny_unknown_fields`). A misspelled or outdated key fails at load instead of being ignored. Migration: `tls.cert` / `tls.key` become `tls.auth.cert` / `tls.auth.key`; `tls.serverName` becomes `tls.security.sni_hostname`; remove any other key the sections above do not define. Run `redproxy -t` to find offending keys before upgrading.
-- **Breaking** (Milu): `match` is a reserved word; programs that used it as a variable or function name must rename it (it is still allowed as a record key and after `.`).
+- **Breaking** (Milu): `match`, `with` and `end` are reserved words; programs that used them as variable or function names must rename them (they are still allowed as explicit record keys and after `.`).
 
 ### Fixed
 - SOCKS listener: an unauthenticated connection no longer sets `extra["user"]` to an empty string. `extra(request, "user")` is `None` without authentication.

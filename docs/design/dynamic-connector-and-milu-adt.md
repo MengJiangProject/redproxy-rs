@@ -95,7 +95,7 @@ type_field   := field_key "?"? ":" type_expr                                 (* 
 
 expr         := "if" expr "then" expr "else" expr
               | "let" (assign (";" assign)*)? ";"? "in" expr
-              | "match" expr "{" (match_arm ("," match_arm)* ","?)? "}"     (* 新增，位于 expr 顶层 *)
+              | "match" expr "with" ("|"? match_arm ("|" match_arm)*)? "end" (* 新增，ML + end 风格，位于 expr 顶层 *)
               | binary ("?" expr ":" expr)?
 
 primary      := ...                                                          (原有)
@@ -108,7 +108,7 @@ record_item  := ".." expr                                                    (* 
               | IDENT                                                        (* 简写，等价于 name: name；禁止保留字 *)
 field_key    := IDENT | RESERVED_WORD                                        (* 与 `.field` 一致，允许保留字作显式键 *)
 
-match_arm    := match_pat ("if" expr)? "=>" expr
+match_arm    := match_pat ("if" expr)? "->" expr
 match_pat    := "_"
               | INTEGER | BOOLEAN | STRING
               | IDENT                                                        (* 优先按构造器命名空间解析 prelude 如 None，否则为变量绑定 *)
@@ -126,10 +126,10 @@ pat_field    := ".."                                                         (* 
 #### 词法、语法与命名空间约定（[`milu/src/parser/lexer.rs`](file:///Users/bearice/Working/github/redproxy-rs/milu/src/parser/lexer.rs)）
 1. **符号与前瞻**：
    - `{` / `}` 在独立表达式位置空闲，与 `${...}` 及三元 `? :` 无冲突；
-   - 新增 `::`、`..`、`=>`；`lookahead_assign_eq` 需将 `=>` 排除在赋值 `=` 之外，并补充专项回归测试；
-   - **明确禁止未来引入 `Name { ... }` 具名记录字面量**，避免与 `match x { ... }` 产生语法歧义。
+   - 新增 `::`、`..`、`->`；`peek_binop` 在 `->` 处停止扫描，在 `match` 分支体顶层（括号外）将单个 `|` 视为分支分隔符（`||` 仍为逻辑或，按位或写 `(a | b)`）；`lookahead_assign_eq` 排除 `=>` 以免误报赋值；
+   - **明确禁止未来引入 `Name { ... }` 具名记录字面量**，保持记录字面量语法简洁。
 2. **保留字与语法约束**：
-   - `match` 设为保留字（加到 `RESERVED_WORDS`），在 `.field` 和显式 `field_key:` 位置仍允许使用；
+   - `match`、`with`、`end` 设为保留字（加到 `RESERVED_WORDS`），在 `.field` 和显式 `field_key:` 位置仍允许使用；
    - **`type` 不设为全局保留字**（保持 100% 向后兼容，不影响 `request.target.type`、`{ type: ... }` 或变量名 `type`）：仅在 `root` 顶层（位于 `stray_assignment` 检查之前，且 `${...}` 插值内部不允许出现 `type_decl`）前瞻命中 `type <IDENT> =` 时解析为 `type_decl`；其中第三个 token 必须是单独的 `=`（排除 `==`、`=~`、`=>`）；
    - **`type_rhs` 确定性判定规则**：
      - 以 `|` 开头：解析为单变体或多变体 Enum；
@@ -154,7 +154,7 @@ pat_field    := ".."                                                         (* 
      - 宿主在编译结束时校验 `program.output_type()`（如 `Boolean` / `String` / `Connector`），确保用户类型只在脚本内部流转；同时约定带 `Any` 形参的宿主函数需容忍未知 `enum_id` 的 `Value::Variant`。
 4. **AST 命名与深度限制**：
    - 因 [`milu/src/script/ir.rs`](file:///Users/bearice/Working/github/redproxy-rs/milu/src/script/ir.rs#L95) 已有正则 `Pattern`，模式匹配 IR 命名为 `MatchPat`；
-   - `{ ... }`、`match { ... }` 与嵌套 `MatchPat` 均受 `MAX_DEPTH = 256` 和 `MAX_AST_DEPTH = 320` 约束。
+   - `{ ... }`、`match ... with ... end` 与嵌套 `MatchPat` 均受 `MAX_DEPTH = 256` 和 `MAX_AST_DEPTH = 320` 约束。
 
 ---
 
@@ -311,7 +311,7 @@ pub enum Type {
      - 全为 `Boolean` 字面量 => 按 `Boolean` 做穷尽检查；
      - 全为 `Integer` 或全为 `String` 字面量 => 要求有通配分支；
      - 只有通配/绑定 => 无约束，视为穷尽；
-     - **构造器家族混用**（如 `Some(1) => ..., "x" => ...`）=> 报编译错误 `match patterns have incompatible types`。
+     - **构造器家族混用**（如 `Some(1) -> ... | "x" -> ...`）=> 报编译错误 `match patterns have incompatible types`。
    - **运行时护栏**：对 `Any` 反推的 `match`，入口插入一次 `has_type` 校验（类型不符直接报错）；每个 `match` 末尾保留兜底错误 `no arm matched for <value>`。
 3. **`Type::Never`**：跳过穷尽性检查（不可达代码）。
 
@@ -470,19 +470,19 @@ rules:
   - name: tenant_router            # 可选，若提供需在 rules 内唯一，用作默认 metric_label
     filter: request.listener == "socks_in"
     targetScript: |
-      let pwd = match env("UPSTREAM_PROXY_PASS") {
-        Some(p) => p,
-        None => ""
-      } in
-      match extra(request, "user") {
-        Some(u) => Connector::Derive({
+      let pwd = match env("UPSTREAM_PROXY_PASS") with
+      | Some(p) -> p
+      | None -> ""
+      end in
+      match extra(request, "user") with
+      | Some(u) -> Connector::Derive({
           base: "corp_socks_tpl",
           server: `egress-${u}.internal`,
           port: 1080,
           auth: { username: u, password: pwd }
-        }),
-        None => Connector::Deny
-      }
+        })
+      | None -> Connector::Deny
+      end
 ```
 
 #### 4.4.2 规则快照绑定与热重载去重

@@ -1034,14 +1034,14 @@ rules:
   - name: per_user_egress
     filter: request.listener == "socks"
     targetScript: |
-      match extra(request, "user") {
-        Some(u) => Connector::Derive({
+      match extra(request, "user") with
+      | Some(u) -> Connector::Derive({
           base: "corp_socks_tpl",
           server: `egress-${u}.internal`,
           port: 1080
-        }),
-        None => Connector::Deny
-      }
+        })
+      | None -> Connector::Deny
+      end
   - target: direct
 ```
 
@@ -1450,7 +1450,7 @@ A `targetScript` dry run compiles the script against the **running** configurati
 curl -s -X POST http://127.0.0.1:8888/api/scripts/test \
   -H 'Content-Type: application/json' \
   -d '{"kind":"targetScript",
-       "script":"match extra(request, \"user\") { Some(u) => Connector::Derive({ base: \"corp_socks_tpl\", server: `egress-${u}.internal`, port: 1080 }), None => Connector::Deny }",
+       "script":"match extra(request, \"user\") with | Some(u) -> Connector::Derive({ base: \"corp_socks_tpl\", server: `egress-${u}.internal`, port: 1080 }) | None -> Connector::Deny end",
        "sample":{"extra":{"user":"alice"}}}'
 ```
 
@@ -1471,15 +1471,15 @@ rules:
   - name: user_egress
     filter: request.listener == "socks_in"
     targetScript: |
-      match (extra(request, "user"), env("EGRESS_PASSWORD")) {
-        (Some(u), Some(p)) => Connector::Derive({
+      match (extra(request, "user"), env("EGRESS_PASSWORD")) with
+      | (Some(u), Some(p)) -> Connector::Derive({
           base: "corp_socks_tpl",
           server: `egress-${u}.corp.internal`,
           port: 1080,
           auth: { username: u, password: p }
-        }),
-        _ => Connector::Deny
-      }
+        })
+      | _ -> Connector::Deny
+      end
   - target: direct
 ```
 
@@ -1521,11 +1521,11 @@ rules:
   - name: by_region
     targetScript: |
       let big = request.target.port == 443 in
-      match (cidr_match(request.target.host, "10.0.0.0/8"), big) {
-        (true, _) => Connector::Direct({ keepalive: true }),
-        (false, true) => Connector::Static("cn_http"),
-        (false, false) => Connector::Static("direct")
-      }
+      match (cidr_match(request.target.host, "10.0.0.0/8"), big) with
+      | (true, _) -> Connector::Direct({ keepalive: true })
+      | (false, true) -> Connector::Static("cn_http")
+      | (false, false) -> Connector::Static("direct")
+      end
 ```
 
 A rule without `filter` matches every request, so a final `target:` rule would never run; the script covers every case (the compiler checks that `match` is exhaustive).

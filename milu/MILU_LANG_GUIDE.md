@@ -98,7 +98,7 @@ Identifiers start with a letter or `_` and continue with letters, digits or `_` 
 
 The following words are reserved and cannot be used as variable, function or parameter names:
 
--   `if`, `then`, `else`, `let`, `in`, `match`, `true`, `false` (case-sensitive: `True` is an ordinary identifier)
+-   `if`, `then`, `else`, `let`, `in`, `match`, `with`, `end`, `true`, `false` (case-sensitive: `True` is an ordinary identifier)
 -   `and`, `or`, `xor` in **any** letter case (`AND`, `Or`, ...), because the operator words are matched case-insensitively
 
 Keywords only match as whole words, so identifiers that merely *start* with a keyword are fine: `true_flag`, `iffy`, `letter`, `index`, `order`, `android`, `inside` are all valid names. Reserved words are allowed after `.` in member access (e.g. `obj.in`) and as explicit record keys (`{in: 1}`, §1.10). `type` is **not** reserved: it starts a type declaration only at the very start of a program, where it reads `type NAME =` (§1.14). Names such as `Some`, `None`, `Option` and the enum names registered by the host are constructors, not reserved words (§1.11, §1.12).
@@ -340,50 +340,50 @@ An enum (algebraic data type) is a value that is exactly one of several named va
 ### 1.13. Pattern matching: `match`
 
 ```text
-match scrutinee {
-    pattern => expression,
-    pattern if guard => expression,
-    ...
-}
+match scrutinee with
+| pattern -> expression
+| pattern if guard -> expression
+...
+end
 ```
 
-`match` evaluates the scrutinee, takes the first arm whose pattern fits (and whose optional guard is true) and evaluates its expression. Like `if` and `let`, `match` is an expression of its own: as an operand it needs parentheses (it can also stand inside brackets, call arguments and templates), e.g. `1 + (match 2 { x => x }) * 3` evaluates to `7`. Commas separate the arms and a trailing comma is allowed. `match` is a reserved word (still allowed as a record key and after `.`).
+`match` evaluates the scrutinee, takes the first arm whose pattern fits (and whose optional guard is true) and evaluates its expression. Like `if` and `let`, `match` is an expression of its own: as an operand it needs parentheses (it can also stand inside brackets, call arguments and templates), e.g. `1 + (match 2 with | x -> x end) * 3` evaluates to `7`. Arms are separated by `|` (a leading `|` before the first arm is optional, just like in `type` declarations) and closed by `end`, so nested `match` expressions need no extra parentheses. Inside an arm body, a bare top-level `|` starts the next arm (`||` is still logical OR); wrap a bitwise OR in parentheses, e.g. `(a | b)`. `match`, `with` and `end` are reserved words (still allowed as explicit record keys and after `.`).
 
 **Patterns**
 
 | Pattern | Matches | Example |
 | :------ | :------ | :------ |
-| `_` | anything, binds nothing | `_ => 0` |
-| literal | an equal integer (negative numbers included), boolean or string | `-1 => "minus one"`, `true => 1`, `"a" => 2` |
-| name | anything, and binds the value to the name in the arm | `x => x + 1` |
-| `None`, `Some(p)` | an option; `p` matches the value inside (`Option::None` and `Option::Some(p)` also work) | `Some(n) => n`, `None => 0` |
-| `Enum::Variant`, `Enum::Variant(p)` | that variant of the enum; `p` matches the payload | `Shape::Circle(r) => r` |
-| `{ key: p, key, .. }` | a record; each listed key must match its pattern; `key` alone binds a variable of that name; `..` allows other keys | `{a, ..} => a`, `{b: Some(y), ..} => y` |
-| `(p1, p2, ...)` | a tuple of the same length | `(a, _) => a`, `(x,) => x` |
+| `_` | anything, binds nothing | `\| _ -> 0` |
+| literal | an equal integer (negative numbers included), boolean or string | `\| -1 -> "minus one"`, `\| true -> 1`, `\| "a" -> 2` |
+| name | anything, and binds the value to the name in the arm | `\| x -> x + 1` |
+| `None`, `Some(p)` | an option; `p` matches the value inside (`Option::None` and `Option::Some(p)` also work) | `\| Some(n) -> n`, `\| None -> 0` |
+| `Enum::Variant`, `Enum::Variant(p)` | that variant of the enum; `p` matches the payload | `\| Shape::Circle(r) -> r` |
+| `{ key: p, key, .. }` | a record; each listed key must match its pattern; `key` alone binds a variable of that name; `..` allows other keys | `\| {a, ..} -> a`, `\| {b: Some(y), ..} -> y` |
+| `(p1, p2, ...)` | a tuple of the same length | `\| (a, _) -> a`, `\| (x,) -> x` |
 
 -   A bare `None` is always the constructor, never a variable; any other bare name is a binding. A name may be bound only once per arm (a pattern such as `(a, a)` is a compile error, ``variable `a` is bound more than once``), different arms may reuse names, and bindings are visible in the guard and the arm's expression only. Binding shorthand in a record pattern (`{a}`) cannot be a reserved word; explicit keys (`{in: x}`) can.
 -   A record pattern without `..` has to list every field of the record type.
--   **Guards**: `pattern if cond => body` takes the arm only when `cond` (a boolean that may use the bound names) is true; it is evaluated only after the pattern matched. A guarded arm does not count for exhaustiveness.
+-   **Guards**: `pattern if cond -> body` takes the arm only when `cond` (a boolean that may use the bound names) is true; it is evaluated only after the pattern matched. A guarded arm does not count for exhaustiveness.
 -   All arms must produce the same type, like the branches of an `if`.
 
 ```milu
-let describe(o) = match o {
-  Some(n) if n > 100 => "big",
-  Some(0) => "zero",
-  Some(-1) => "minus one",
-  Some(_) => "some",
-  None => "none"
-} in describe(Some(500))
+let describe(o) = match o with
+| Some(n) if n > 100 -> "big"
+| Some(0) -> "zero"
+| Some(-1) -> "minus one"
+| Some(_) -> "some"
+| None -> "none"
+end in describe(Some(500))
 # Evaluates to "big"
 ```
 
-Examples: `match 5 { x => x + 1 }` evaluates to `6`, `match Some(4) { Some(x) => x, None => 0 }` evaluates to `4`, `match (1, 2) { (a, b) => a * 10 + b }` evaluates to `12`, `match {a: 1, b: "x"} { {a: 1, b} => b, _ => "other" }` evaluates to `"x"`, `match -1 { -1 => "neg", _ => "other" }` evaluates to `"neg"`, `match Some(5) { Some(x) if x > 9 => 1, Some(x) if x > 3 => 2, Some(_) => 3, None => 4 }` evaluates to `2`, and `match Some(Some(1)) { Some(Some(x)) => x, Some(None) => -1, None => -2 }` evaluates to `1`.
+Examples: `match 5 with | x -> x + 1 end` evaluates to `6`, `match Some(4) with Some(x) -> x | None -> 0 end` evaluates to `4`, `match (1, 2) with | (a, b) -> a * 10 + b end` evaluates to `12`, `match {a: 1, b: "x"} with | {a: 1, b} -> b | _ -> "other" end` evaluates to `"x"`, `match -1 with | -1 -> "neg" | _ -> "other" end` evaluates to `"neg"`, `match Some(5) with | Some(x) if x > 9 -> 1 | Some(x) if x > 3 -> 2 | Some(_) -> 3 | None -> 4 end` evaluates to `2`, and `match Some(Some(1)) with | Some(Some(x)) -> x | Some(None) -> -1 | None -> -2 end` evaluates to `1`.
 
 **Exhaustiveness and unreachable arms** are checked when the program is compiled (a Maranget-style usefulness analysis over enums, options, booleans, tuples and records):
 
--   A match that can miss a value is rejected with a witness of what is missing: `match Some(1) { Some(_) => 1 }` fails with `non-exhaustive match, missing: None`, `match true { true => 1 }` fails with `missing: false`, `match 1 { 1 => 1 }` fails with `missing: _` (an integer or string match needs a catch-all arm), and `match (true, Some(1)) { (true, Some(_)) => 1, (false, _) => 2 }` fails with `missing: (true, None)`.
--   An arm that can never be reached is rejected: `match 1 { _ => 1, 2 => 3 }` fails with `unreachable match arm`, and so does a repeated pattern. An arm after a guarded arm is reachable. `match 1 { x if x > 0 => 1 }` fails with `non-exhaustive match`.
--   When the scrutinee's type is only known at run time (`any`), the patterns decide the type to check: a value of another type is a runtime error (`match scrutinee is ..., but its patterns need a value of type ...`), and patterns of different families (`Some(1) => ..., "x" => ...`) are a compile error (`match patterns have incompatible types`). An arm list that cannot match at run time ends with the error `no arm matched`.
+-   A match that can miss a value is rejected with a witness of what is missing: `match Some(1) with | Some(_) -> 1 end` fails with `non-exhaustive match, missing: None`, `match true with | true -> 1 end` fails with `missing: false`, `match 1 with | 1 -> 1 end` fails with `missing: _` (an integer or string match needs a catch-all arm), and `match (true, Some(1)) with | (true, Some(_)) -> 1 | (false, _) -> 2 end` fails with `missing: (true, None)`.
+-   An arm that can never be reached is rejected: `match 1 with | _ -> 1 | 2 -> 3 end` fails with `unreachable match arm`, and so does a repeated pattern. An arm after a guarded arm is reachable. `match 1 with | x if x > 0 -> 1 end` fails with `non-exhaustive match`.
+-   When the scrutinee's type is only known at run time (`any`), the patterns decide the type to check: a value of another type is a runtime error (`match scrutinee is ..., but its patterns need a value of type ...`), and patterns of different families (`Some(1) -> ... | "x" -> ...`) are a compile error (`match patterns have incompatible types`). An arm list that cannot match at run time ends with the error `no arm matched`.
 -   Analysis of very wide patterns is bounded: a too complex match is rejected rather than slowing compilation.
 
 ### 1.14. Type declarations: `type`
@@ -419,11 +419,11 @@ Example with a user enum and a record whose optional field is left out:
 ```milu
 type Proxy = { host: string, port?: integer };
 type Route = | Direct | Via(Proxy);
-match Route::Via({host: "a.example"}) {
-  Route::Direct => 0,
-  Route::Via({port: Some(p), ..}) => p,
-  Route::Via({port: None, ..}) => 3128
-}
+match Route::Via({host: "a.example"}) with
+| Route::Direct -> 0
+| Route::Via({port: Some(p), ..}) -> p
+| Route::Via({port: None, ..}) -> 3128
+end
 # Evaluates to 3128
 ```
 
@@ -433,7 +433,7 @@ A host can declare records and enums with a schema: named record types with requ
 
 -   **Normalization of optional fields**: a record that is passed to a variant constructor, a host function or returned as the program result is normalized against the declared type, recursively through options, arrays, tuples and nested records. A left-out optional field becomes `None`; a plain value `x` for an optional field of type `T` becomes `Some(x)`; an explicit `Option<T>` is kept. So the host (and `match` patterns over the value) always see every declared field, and reading it gives an `Option<T>`.
 -   **No unknown fields**, and every required field must be present: the errors read ``missing field 'host' `` and ``unknown field 'extra' `` with the path of the field (for example `auth.username`) for nested records.
--   **Literal-only fields**: some fields (such as `base` or `tag` of `Connector::Derive`, `tlsProfile` or the name in `Connector::Static`) must be a string literal written in the constructor itself, because the host checks them when the configuration is loaded. A string literal, an `if`/`match` whose branches are all literals and a `let` binding of such a value (also directly in the constructor, as in `Connector::Static(let x = "a" in x)`) qualify; a function parameter, a call, a template or a value taken from a variable that is not a literal does not (``field 'base' of Connector::Derive must be a string literal written in the constructor``). The record has to be written inline in the constructor, or in the branches of an `if`/`let`/`match` that sits there, for the same reason: not bound earlier, not coming from a spread, and not taken out of another variant (``match c { C::A(cfg) => C::B(cfg), _ => ... }`` is rejected even if both variants carry the same record type).
+-   **Literal-only fields**: some fields (such as `base` or `tag` of `Connector::Derive`, `tlsProfile` or the name in `Connector::Static`) must be a string literal written in the constructor itself, because the host checks them when the configuration is loaded. A string literal, an `if`/`match` whose branches are all literals and a `let` binding of such a value (also directly in the constructor, as in `Connector::Static(let x = "a" in x)`) qualify; a function parameter, a call, a template or a value taken from a variable that is not a literal does not (``field 'base' of Connector::Derive must be a string literal written in the constructor``). The record has to be written inline in the constructor, or in the branches of an `if`/`let`/`match` that sits there, for the same reason: not bound earlier, not coming from a spread, and not taken out of another variant (``match c with | C::A(cfg) -> C::B(cfg) | _ -> ... end`` is rejected even if both variants carry the same record type).
 -   Records declared by the host cannot be spread (`..`).
 
 ## Part 2: Standard Library and Operators
@@ -796,12 +796,12 @@ These are not Milu builtins: the host program declares them, so they exist only 
 
 -   **`extra(request: request, key: string) => Option<string>`**
     -   The request metadata `key`, or `None` when the request has none. The SOCKS listener sets `user` to the name the client authenticated with (an unauthenticated SOCKS connection has no `user`, not an empty one). Other metadata keys are set by listeners and connectors for their own use; use only keys you know exist.
-    -   `match extra(request, "user") { Some(u) => u, None => "anonymous" }` gives the SOCKS user name, or `"anonymous"`.
+    -   `match extra(request, "user") with | Some(u) -> u | None -> "anonymous" end` gives the SOCKS user name, or `"anonymous"`.
     -   The first argument has to be `request` itself.
 
 -   **`env(key: string) => Option<string>`**
     -   The value of the environment variable `key` of the redproxy process, or `None` when it is not set (or not valid text). Meant for credentials that should not sit in the configuration file, e.g. `env("EGRESS_PASSWORD")`. The value is read when the script runs.
-    -   `match env("EGRESS_PASSWORD") { Some(p) => p, None => "" }`
+    -   `match env("EGRESS_PASSWORD") with | Some(p) -> p | None -> "" end`
 
 Both functions can be used in every script kind: filters, access-log formats, `hashBy` and `targetScript`.
 
@@ -826,15 +826,15 @@ A rule's `targetScript` is compiled with two more enums and must return a `Conne
 
 ```milu
 # the user comes from the SOCKS client; everyone else goes through "direct"
-match extra(request, "user") {
-  Some(u) => Connector::Derive({
+match extra(request, "user") with
+| Some(u) -> Connector::Derive({
     base: "corp_socks",
     server: `egress-${u}.internal`,
     port: 1080,
-    auth: { username: u, password: match env("EGRESS_PASSWORD") { Some(p) => p, None => "" } }
-  }),
-  None => Connector::Static("direct")
-}
+    auth: { username: u, password: match env("EGRESS_PASSWORD") with | Some(p) -> p | None -> "" end }
+  })
+| None -> Connector::Static("direct")
+end
 ```
 
 ```milu
