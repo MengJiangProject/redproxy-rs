@@ -1387,3 +1387,3984 @@ async fn opaque_objects_compare_by_identity() {
         assert_eq!(eval_in(src, &env, &globals).await, Ok(want.into()), "{src}");
     }
 }
+
+// ---- records, enums and options ----
+
+mod adt {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct Show;
+
+    #[async_trait]
+    impl HostFunction for Show {
+        async fn call(&self, args: Vec<Value>) -> Result<Value> {
+            Ok(Value::string(args[0].to_string()))
+        }
+    }
+
+    fn auth_def() -> Arc<RecordDef> {
+        Arc::new(
+            RecordDef::new("Auth")
+                .with_field("username", Type::String)
+                .with_field("password", Type::String),
+        )
+    }
+
+    fn socks_def() -> Arc<RecordDef> {
+        Arc::new(
+            RecordDef::new("SocksConfig")
+                .with_field("server", Type::String)
+                .with_field("port", Type::Integer)
+                .with_optional_field("auth", Type::Record(auth_def())),
+        )
+    }
+
+    fn derive_def() -> Arc<RecordDef> {
+        Arc::new(
+            RecordDef::new("DeriveConfig")
+                .with_literal_field("base")
+                .with_optional_literal_field("tag")
+                .with_optional_field("server", Type::String),
+        )
+    }
+
+    fn connector() -> Arc<EnumDef> {
+        static C: std::sync::OnceLock<Arc<EnumDef>> = std::sync::OnceLock::new();
+        C.get_or_init(connector_new).clone()
+    }
+
+    fn connector_new() -> Arc<EnumDef> {
+        Arc::new(
+            EnumDef::new("Connector")
+                .with_unit_variant("Deny")
+                .with_literal_variant("Static", Type::String)
+                .with_literal_variant("Derive", Type::Record(derive_def()))
+                .with_variant("Socks", Type::Record(socks_def()))
+                .with_variant("Pair", Type::tuple_of(vec![Type::String, Type::Integer])),
+        )
+    }
+
+    fn env() -> Env {
+        Env::new()
+            .with_enum(connector())
+            .with_global("s", Type::String)
+            .with_global("n", Type::Integer)
+            .with_function("show", vec![Type::Any], Type::String, Show)
+            .with_function(
+                "show_socks",
+                vec![Type::Record(socks_def())],
+                Type::String,
+                Show,
+            )
+            .with_function(
+                "show_opt",
+                vec![Type::option_of(Type::Integer)],
+                Type::String,
+                Show,
+            )
+    }
+
+    fn globals() -> Vec<Value> {
+        vec!["host".into(), 7.into()]
+    }
+
+    async fn run(src: &str) -> StdResult<Value, String> {
+        eval_in(src, &env(), &globals()).await
+    }
+
+    async fn show(src: &str) -> String {
+        match run(src).await {
+            Ok(v) => v.to_string(),
+            Err(e) => panic!("`{src}` failed: {e}"),
+        }
+    }
+
+    async fn fails(src: &str, want: &str) {
+        match run(src).await {
+            Ok(v) => panic!("`{src}`: expected an error containing {want:?}, got {v}"),
+            Err(e) => assert!(
+                e.contains(want),
+                "`{src}`: error {e:?} does not contain {want:?}"
+            ),
+        }
+    }
+
+    fn compile_in(src: &str) -> StdResult<Program, String> {
+        compile(src, &env()).map_err(|e| e.to_string())
+    }
+
+    fn type_in(src: &str) -> Type {
+        compile_in(src)
+            .unwrap_or_else(|e| panic!("`{src}` failed to compile: {e}"))
+            .output_type()
+            .clone()
+    }
+
+    fn set(items: &[&str]) -> BTreeSet<Arc<str>> {
+        items.iter().map(|s| Arc::<str>::from(*s)).collect()
+    }
+
+    // ---- record literals ----
+
+    #[tokio::test]
+    async fn record_values() {
+        assert_eq!(show("{}").await, "{}");
+        assert_eq!(show(r#"{a: 1, b: "x"}"#).await, r#"{a: 1, b: "x"}"#);
+        // fields are kept sorted
+        assert_eq!(show(r#"{b: "x", a: 1}"#).await, r#"{a: 1, b: "x"}"#);
+        assert_eq!(show("{a: 1,}").await, "{a: 1}");
+        assert_eq!(
+            show("{a: {b: [1, 2], c: (1, true)}}").await,
+            "{a: {b: [1,2], c: (1,true)}}"
+        );
+        assert_eq!(
+            show("let a = 1; b = true in {a, b}").await,
+            "{a: 1, b: true}"
+        );
+        assert_eq!(show("{a: 1}.a + {a: 2}.a").await, "3");
+        assert_eq!(show("{a: {b: 5}}.a.b").await, "5");
+        assert_eq!(show("{a: 1} == {a: 1}").await, "true");
+        assert_eq!(show("{a: 1} == {a: 2}").await, "false");
+        assert_eq!(show("{a: 1} == {b: 1}").await, "false");
+        assert_eq!(show("{a: 1} != {a: 1, b: 2}").await, "true");
+        assert_eq!(show("{} == {}").await, "true");
+        assert_eq!(show("[{a: 1}, {a: 2}][1].a").await, "2");
+        assert_eq!(show("{a: 1} _: [{a: 1}, {a: 2}]").await, "true");
+        assert_eq!(
+            show("let a(r) = r.a in map([{a: 1}, {a: 2}], a)").await,
+            "[1,2]"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_keys_can_be_reserved_words() {
+        assert_eq!(show("{in: 1, if: 2, and: 3}.if").await, "2");
+        assert_eq!(
+            show("{in: 1, if: 2, and: 3}").await,
+            "{and: 3, if: 2, in: 1}"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_types() {
+        assert_eq!(ty("{}").to_string(), "{}");
+        assert_eq!(
+            ty(r#"{a: 1, b: "x"}"#).to_string(),
+            "{a: integer, b: string}"
+        );
+        assert_eq!(
+            ty("{a: [1], b: {c: true}}").to_string(),
+            "{a: [integer], b: {c: boolean}}"
+        );
+        assert_eq!(ty("{a: 1} == {a: 1}"), Type::Boolean);
+    }
+
+    #[tokio::test]
+    async fn record_errors() {
+        err("{a: 1, a: 2}", "duplicate field `a`").await;
+        err("{a: 1, b: 2, a: 3}", "duplicate field `a`").await;
+        err("{a, a}", "duplicate field").await;
+        err("let a = 1 in {a, a: 2}", "duplicate field").await;
+        err("{a: 1}.b", "has no field `b`").await;
+        err("{a: 1}.0", "Can not access").await;
+        err("{a: 1}[0]", "does not implement Indexable").await;
+        err("{a: 1} + 1", "operand of `+`").await;
+        err("{x}", "\"x\" is undefined").await;
+        err("`${ {a: 1} }`", "cannot interpolate").await;
+        // shorthand with a reserved word is a syntax error
+        let e = compile_err("{ if }");
+        assert!(e.is_syntax_error(), "{e}");
+        assert!(e.message().contains("reserved word 'if'"), "{e}");
+        let e = compile_err("{ AND }");
+        assert!(e.message().contains("reserved word 'AND'"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn record_spread() {
+        assert_eq!(show("{..{a: 1}, b: 2}").await, "{a: 1, b: 2}");
+        assert_eq!(show("{a: 0, ..{a: 1, b: 2}}").await, "{a: 1, b: 2}");
+        assert_eq!(show("{..{a: 1, b: 2}, a: 9}").await, "{a: 9, b: 2}");
+        assert_eq!(show("{..{a: 1}, ..{a: 2, c: 3}}").await, "{a: 2, c: 3}");
+        assert_eq!(
+            show("let r = {a: 1, b: 2} in {..r, b: 3}").await,
+            "{a: 1, b: 3}"
+        );
+        assert_eq!(show("{..{}}").await, "{}");
+        // an override may change the type of the field
+        assert_eq!(ty(r#"{..{a: 1}, a: "x"}"#).to_string(), "{a: string}");
+        assert_eq!(
+            ty("{..{a: 1}, b: 2}").to_string(),
+            "{a: integer, b: integer}"
+        );
+        err("{..1}", "cannot spread integer").await;
+        err("{..[1]}", "cannot spread").await;
+        fails("{..s}", "cannot spread string").await;
+        // a duplicate explicit key is an error even beside a spread
+        err("{..{a: 1}, a: 1, a: 2}", "duplicate field").await;
+        // only anonymous records, in this version
+        let r = run("{..Connector::Socks({server: \"a\", port: 1}).x}").await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn spread_of_schema_records_is_rejected() {
+        let env = env().with_global("cfg", Type::Record(socks_def()));
+        let g = [globals(), vec![Value::Integer(0)]].concat();
+        let e = eval_in("{..cfg}", &env, &g).await.unwrap_err();
+        assert!(e.contains("cannot spread SocksConfig"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn record_in_collections_and_functions() {
+        assert_eq!(show("let f(r) = r.a * 2 in f({a: 21})").await, "42");
+        assert_eq!(
+            show("let f(a) = {a, b: a + 1} in f(1)").await,
+            "{a: 1, b: 2}"
+        );
+        assert_eq!(show("[{a: 1}, {a: 2}]").await, "[{a: 1},{a: 2}]");
+        assert_eq!(
+            show("let add(acc, x) = {sum: acc.sum + x} in reduce([1, 2, 3], {sum: 0}, add).sum")
+                .await,
+            "6"
+        );
+        assert_eq!(
+            show("let big(r) = r.a > 1 in filter([{a: 1}, {a: 2}], big)").await,
+            "[{a: 2}]"
+        );
+        assert_eq!(
+            show("to_string({a: \"x\", b: [1]})").await,
+            r#""{a: \"x\", b: [1]}""#
+        );
+        assert_eq!(
+            show("join([{a: 1}, {a: 2}], \";\")").await,
+            r#""{a: 1};{a: 2}""#
+        );
+        // arrays of records with different keys do not join
+        err("[{a: 1}, {b: 1}]", "array member must have same type").await;
+        assert_eq!(ty("[{a: 1}, {a: 2}]").to_string(), "[{a: integer}]");
+        assert_eq!(
+            ty_of("if s == \"a\" then {a: 1} else {a: 2}"),
+            "{a: integer}"
+        );
+        fails(
+            "if s == \"a\" then {a: 1} else {b: 2}",
+            "Condition return type must be same",
+        )
+        .await;
+        fails(
+            "if s == \"a\" then {a: 1} else {a: \"x\"}",
+            "Condition return type must be same",
+        )
+        .await;
+    }
+
+    // ---- options ----
+
+    #[tokio::test]
+    async fn options() {
+        assert_eq!(show("None").await, "None");
+        assert_eq!(show("Some(1)").await, "Some(1)");
+        assert_eq!(show("Option::None").await, "None");
+        assert_eq!(show("Option::Some(42)").await, "Some(42)");
+        assert_eq!(show("Some(Some(\"x\"))").await, "Some(Some(\"x\"))");
+        assert_eq!(show("Some({a: Some(1)})").await, "Some({a: Some(1)})");
+        assert_eq!(show("Some(1) == Option::Some(1)").await, "true");
+        assert_eq!(show("None == Option::None").await, "true");
+        assert_eq!(show("Some(1) == Some(2)").await, "false");
+        assert_eq!(show("Some(1) == None").await, "false");
+        assert_eq!(show("None != Some(1)").await, "true");
+        assert_eq!(show("[None, Some(1)] == [None, Some(1)]").await, "true");
+        assert_eq!(show("Some(1) _: [None, Some(1)]").await, "true");
+        assert_eq!(
+            show("array_includes([Some(1), None], None, 0)").await,
+            "true"
+        );
+        assert_eq!(
+            show("array_index_of([Some(1), None], Some(1), 0)").await,
+            "0"
+        );
+        assert_eq!(
+            show("to_string([Some(1), None])").await,
+            r#""[Some(1),None]""#
+        );
+        assert_eq!(ty("None").to_string(), "Option<never>");
+        assert_eq!(ty("Some(1)").to_string(), "Option<integer>");
+        assert_eq!(ty("Option::Some(\"x\")"), Type::option_of(Type::String));
+        assert_eq!(
+            ty("[None, Some(1)]"),
+            Type::array_of(Type::option_of(Type::Integer))
+        );
+        assert_eq!(
+            type_in("if s == \"a\" then None else Some(1)"),
+            Type::option_of(Type::Integer)
+        );
+        assert_eq!(
+            type_in("if s == \"a\" then Some(1) else None"),
+            Type::option_of(Type::Integer)
+        );
+        err("[Some(1), Some(\"x\")]", "array member must have same type").await;
+        err("[Some(1), 1]", "array member must have same type").await;
+        fails(
+            "if s == \"a\" then Some(1) else 1",
+            "Condition return type must be same",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn option_errors() {
+        err("Some", "needs an argument").await;
+        err("Some()", "exactly one argument").await;
+        err("Some(1, 2)", "exactly one argument").await;
+        err("Option::Some", "needs an argument").await;
+        err("Option::None(1)", "takes no argument").await;
+        err("Option::Maybe", "no variant `Maybe`").await;
+        err("None(1)", "not callable").await;
+        err("`${None}`", "cannot interpolate Option<never>").await;
+        err("`${Some(1)}`", "use to_string").await;
+        err("Some(1) + 1", "operand of `+`").await;
+        err("Some(1).x", "not Tuple nor Accessible").await;
+        err("Some(1) > Some(2)", "Comparison not implemented").await;
+    }
+
+    #[tokio::test]
+    async fn prelude_names_can_be_shadowed_but_option_cannot() {
+        assert_eq!(show("let None = 5 in None + 1").await, "6");
+        assert_eq!(show("let Some(x) = x * 2 in Some(4)").await, "8");
+        assert_eq!(show("let Some = 1 in Option::Some(Some)").await, "Some(1)");
+        assert_eq!(show("let None = 5 in Option::None").await, "None");
+        assert_eq!(
+            show("let Option = 1 in Option::Some(Option)").await,
+            "Some(1)"
+        );
+        assert_eq!(show("let f(None) = None in f(3)").await, "3");
+        // a global of the same name also shadows the prelude
+        let env = Env::new().with_global("None", Type::Integer);
+        assert_eq!(eval_in("None + 1", &env, &[1.into()]).await, Ok(2.into()));
+    }
+
+    // ---- host enums ----
+
+    #[tokio::test]
+    async fn enum_values() {
+        assert_eq!(show("Connector::Deny").await, "Connector::Deny");
+        assert_eq!(
+            show("Connector::Static(\"a\")").await,
+            "Connector::Static(\"a\")"
+        );
+        assert_eq!(
+            show("Connector::Pair((\"a\", 1))").await,
+            "Connector::Pair((\"a\",1))"
+        );
+        assert_eq!(show("Connector::Deny == Connector::Deny").await, "true");
+        assert_eq!(
+            show("Connector::Deny != Connector::Static(\"a\")").await,
+            "true"
+        );
+        assert_eq!(
+            show("Connector::Static(\"a\") == Connector::Static(\"a\")").await,
+            "true"
+        );
+        assert_eq!(
+            show("Connector::Static(\"a\") == Connector::Static(\"b\")").await,
+            "false"
+        );
+        assert_eq!(ty_of("Connector::Deny"), "Connector");
+        assert_eq!(
+            ty_of("[Connector::Deny, Connector::Static(\"a\")]"),
+            "[Connector]"
+        );
+        assert_eq!(
+            ty_of("if s == \"a\" then Connector::Deny else Connector::Static(\"x\")"),
+            "Connector"
+        );
+        let v = run("Connector::Static(\"x\")").await.unwrap();
+        let var = v.as_variant().unwrap();
+        assert_eq!(var.enum_name(), "Connector");
+        assert_eq!(var.tag_name(), "Static");
+        assert_eq!(var.tag(), 1);
+        assert_eq!(var.payload(), Some(&Value::from("x")));
+        assert_eq!(var.enum_id(), connector_id());
+        assert!(!var.is_option());
+    }
+
+    fn ty_of(src: &str) -> String {
+        type_in(src).to_string()
+    }
+
+    fn connector_id() -> u64 {
+        env().enum_def("Connector").unwrap().id
+    }
+
+    #[tokio::test]
+    async fn enum_errors() {
+        fails("Nope::X", "unknown enum `Nope`").await;
+        fails(
+            "Connector::Nope",
+            "has no variant `Nope` (variants: Deny, Static, Derive, Socks, Pair)",
+        )
+        .await;
+        fails("Connector::Deny(1)", "takes no argument").await;
+        fails(
+            "Connector::Pair",
+            "needs an argument of type (string,integer)",
+        )
+        .await;
+        fails(
+            "Connector::Pair(1)",
+            "argument of Connector::Pair: expected (string,integer), got integer",
+        )
+        .await;
+        fails(
+            "Connector::Pair((\"a\", \"b\"))",
+            "expected (string,integer)",
+        )
+        .await;
+        fails("`${Connector::Deny}`", "cannot interpolate Connector").await;
+        fails("Connector::Deny + 1", "operand of `+`").await;
+        fails(
+            "[Connector::Deny, Option::None]",
+            "array member must have same type",
+        )
+        .await;
+        fails("Connector::Deny.x", "not Tuple nor Accessible").await;
+        fails(
+            "Connector::Deny > Connector::Deny",
+            "Comparison not implemented",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn enum_names_are_not_shadowed_by_bindings() {
+        assert_eq!(
+            show("let Connector = 1 in Connector::Deny").await,
+            "Connector::Deny"
+        );
+        assert_eq!(
+            show("let f(Connector) = Connector::Deny in f(1)").await,
+            "Connector::Deny"
+        );
+        assert_eq!(
+            show("let Deny = 1 in Connector::Deny").await,
+            "Connector::Deny"
+        );
+    }
+
+    #[tokio::test]
+    async fn enums_with_the_same_name_are_different_types() {
+        let other = Arc::new(EnumDef::new("Connector").with_unit_variant("Deny"));
+        let env = Env::new().with_enum(connector()).with_function(
+            "take",
+            vec![Type::Enum(other.clone())],
+            Type::Boolean,
+            Show,
+        );
+        let e = eval_in("take(Connector::Deny)", &env, &[])
+            .await
+            .unwrap_err();
+        assert!(e.contains("argument 1 type mismatch"), "{e}");
+        // a later registration of the same name replaces the earlier
+        let env = Env::new().with_enum(connector()).with_enum(other.clone());
+        let v = eval_in("Connector::Deny", &env, &[]).await.unwrap();
+        assert_eq!(v.as_variant().unwrap().enum_id(), other.id);
+        assert_ne!(other.id, connector_id());
+        assert!(other.id >= 1);
+    }
+
+    // ---- schemas, optional fields and conform ----
+
+    #[tokio::test]
+    async fn schema_records_in_variants() {
+        assert_eq!(
+            show(r#"Connector::Socks({server: "a", port: 1})"#).await,
+            r#"Connector::Socks({auth: None, port: 1, server: "a"})"#
+        );
+        assert_eq!(
+            show(r#"Connector::Socks({server: s, port: n})"#).await,
+            r#"Connector::Socks({auth: None, port: 7, server: "host"})"#
+        );
+        assert_eq!(
+            show(
+                r#"Connector::Socks({server: "a", port: 1, auth: {username: "u", password: "p"}})"#
+            )
+            .await,
+            r#"Connector::Socks({auth: Some({password: "p", username: "u"}), port: 1, server: "a"})"#
+        );
+        assert_eq!(
+            show(r#"Connector::Socks({server: "a", port: 1, auth: Some({username: "u", password: "p"})})"#)
+                .await,
+            r#"Connector::Socks({auth: Some({password: "p", username: "u"}), port: 1, server: "a"})"#
+        );
+        assert_eq!(
+            show(r#"Connector::Socks({server: "a", port: 1, auth: None})"#).await,
+            r#"Connector::Socks({auth: None, port: 1, server: "a"})"#
+        );
+        // field order and shorthand
+        assert_eq!(
+            show(r#"let server = "z"; port = 3 in Connector::Socks({port, server})"#).await,
+            r#"Connector::Socks({auth: None, port: 3, server: "z"})"#
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_record_errors() {
+        fails(r#"Connector::Socks({server: "a"})"#, "missing field 'port'").await;
+        fails(r#"Connector::Socks({port: 1})"#, "missing field 'server'").await;
+        fails(
+            r#"Connector::Socks({server: "a", port: 1, extra: 2})"#,
+            "unknown field 'extra'",
+        )
+        .await;
+        fails(
+            r#"Connector::Socks({server: 1, port: 1})"#,
+            "field 'server': expected string, got integer",
+        )
+        .await;
+        fails(
+            r#"Connector::Socks({server: "a", port: "x"})"#,
+            "field 'port': expected integer, got string",
+        )
+        .await;
+        fails(
+            r#"Connector::Socks({server: "a", port: 1, auth: {username: "u"}})"#,
+            "missing field 'auth.password'",
+        )
+        .await;
+        fails(
+            r#"Connector::Socks({server: "a", port: 1, auth: {username: "u", password: 1}})"#,
+            "field 'auth.password': expected string, got integer",
+        )
+        .await;
+        fails(
+            r#"Connector::Socks({server: "a", port: 1, auth: {username: "u", password: "p", x: 1}})"#,
+            "unknown field 'auth.x'",
+        )
+        .await;
+        fails(
+            r#"Connector::Socks({server: "a", port: 1, auth: 1})"#,
+            "field 'auth': expected",
+        )
+        .await;
+        fails(
+            r#"Connector::Socks(1)"#,
+            "argument of Connector::Socks: expected SocksConfig, got integer",
+        )
+        .await;
+        fails(r#"Connector::Socks({})"#, "missing field").await;
+        fails(
+            r#"Connector::Socks({server: Some("a"), port: 1})"#,
+            "field 'server'",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bindings_to_a_whole_record_are_checked_by_type() {
+        let ok = r#"let cfg = {server: "a", port: 1} in Connector::Socks(cfg)"#;
+        assert_eq!(
+            show(ok).await,
+            r#"Connector::Socks({auth: None, port: 1, server: "a"})"#
+        );
+        fails(
+            r#"let cfg = {server: "a"} in Connector::Socks(cfg)"#,
+            "missing field 'port'",
+        )
+        .await;
+        // `let` bindings keep their own type: the expectation is not pushed in
+        // a bare value for an optional field is compatible and wrapped
+        assert_eq!(
+            show(r#"let cfg = {server: "a", port: 1, auth: {username: "u", password: "p"}} in Connector::Socks(cfg)"#).await,
+            r#"Connector::Socks({auth: Some({password: "p", username: "u"}), port: 1, server: "a"})"#
+        );
+        fails(
+            r#"let cfg = {server: "a", port: 1, auth: {username: "u"}} in Connector::Socks(cfg)"#,
+            "field 'auth.password'",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bare_values_in_optional_fields_are_wrapped_after_a_binding() {
+        // a bound record with a bare value for the optional field is
+        // compatible, and `conform` wraps it
+        let src = r#"let auth = {username: "u", password: "p"};
+                       cfg = {server: "a", port: 1, auth} in Connector::Socks(cfg)"#;
+        assert_eq!(
+            show(src).await,
+            r#"Connector::Socks({auth: Some({password: "p", username: "u"}), port: 1, server: "a"})"#
+        );
+    }
+
+    #[tokio::test]
+    async fn expected_types_flow_down() {
+        // both branches fit the schema although they differ in the optional field
+        let src = r#"Connector::Socks(if s == "host"
+            then {server: s, port: 1, auth: {username: "u", password: "p"}}
+            else {server: s, port: 2})"#;
+        assert_eq!(
+            show(src).await,
+            r#"Connector::Socks({auth: Some({password: "p", username: "u"}), port: 1, server: "host"})"#
+        );
+        assert_eq!(
+            show(&src.replace("s == \"host\"", "s == \"other\"")).await,
+            r#"Connector::Socks({auth: None, port: 2, server: "host"})"#
+        );
+        // ternary and nested if
+        assert_eq!(
+            show(r#"Connector::Socks(s == "x" ? {server: s, port: 1} : {server: "b", port: 2, auth: None})"#)
+                .await,
+            r#"Connector::Socks({auth: None, port: 2, server: "b"})"#
+        );
+        // let body
+        assert_eq!(
+            show(r#"Connector::Socks(let p = 5 in {server: s, port: p})"#).await,
+            r#"Connector::Socks({auth: None, port: 5, server: "host"})"#
+        );
+        // nested record fields get the expectation of the field
+        assert_eq!(
+            show(
+                r#"Connector::Socks({server: s, port: 1,
+                auth: if n == 7 then {username: "a", password: "b"} else None})"#
+            )
+            .await,
+            r#"Connector::Socks({auth: Some({password: "b", username: "a"}), port: 1, server: "host"})"#
+        );
+        assert_eq!(
+            show(
+                r#"Connector::Socks({server: s, port: 1,
+                auth: if n == 1 then {username: "a", password: "b"} else None})"#
+            )
+            .await,
+            r#"Connector::Socks({auth: None, port: 1, server: "host"})"#
+        );
+        // host function arguments
+        assert_eq!(
+            show(r#"show_socks(if n == 7 then {server: s, port: 1, auth: {username: "u", password: "p"}} else {server: s, port: 2})"#)
+                .await,
+            r#""{auth: Some({password: \"p\", username: \"u\"}), port: 1, server: \"host\"}""#
+        );
+        assert_eq!(
+            show_str(r#"show_socks({server: "a", port: 3})"#).await,
+            r#"{auth: None, port: 3, server: "a"}"#
+        );
+        fails("show_opt(5)", "argument 1 type mismatch").await;
+        assert_eq!(show_str("show_opt(Some(5))").await, "Some(5)");
+        assert_eq!(show_str("show_opt(None)").await, "None");
+    }
+
+    async fn show_str(src: &str) -> String {
+        run(src).await.unwrap().as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn expected_does_not_cross_function_instantiations() {
+        // the helper is checked on its own, so its `if` cannot join
+        fails(
+            r#"let mk(a) = if a then {server: s, port: 1, auth: {username: "u", password: "p"}} else {server: s, port: 1}
+               in Connector::Socks(mk(n == 7))"#,
+            "Condition return type must be same",
+        )
+        .await;
+        // writing the constructor inside the branches works
+        assert_eq!(
+            show(r#"let mk(a) = if a then Connector::Socks({server: s, port: 1, auth: {username: "u", password: "p"}})
+                                  else Connector::Socks({server: s, port: 1})
+                    in mk(n == 7)"#)
+                .await,
+            r#"Connector::Socks({auth: Some({password: "p", username: "u"}), port: 1, server: "host"})"#
+        );
+        // so does unifying the optional fields
+        assert_eq!(
+            show(r#"let mk(a) = if a then {server: s, port: 1, auth: Some({username: "u", password: "p"})} else {server: s, port: 1, auth: None}
+               in Connector::Socks(mk(n == 9))"#)
+                .await,
+            r#"Connector::Socks({auth: None, port: 1, server: "host"})"#
+        );
+    }
+
+    #[tokio::test]
+    async fn conform_normalizes_nested_data() {
+        let nested = Arc::new(
+            RecordDef::new("Nested")
+                .with_field("name", Type::String)
+                .with_optional_field(
+                    "inner",
+                    Type::Record(Arc::new(
+                        RecordDef::new("Inner").with_optional_field("x", Type::Integer),
+                    )),
+                ),
+        );
+        let e = Enum::new(&nested);
+        // arrays and tuples of records are normalized recursively
+        let env = Env::new().with_enum(e.0.clone());
+        let src = r#"Holder::Many([{name: "a"}, {name: "b", inner: {}}, {name: "c", inner: {x: 1}},
+                                   {name: "d", inner: Some({x: Some(2)})}])"#;
+        let v = eval_in(src, &env, &[]).await.unwrap();
+        assert_eq!(
+            v.to_string(),
+            "Holder::Many([{inner: None, name: \"a\"},{inner: Some({x: None}), name: \"b\"},\
+             {inner: Some({x: Some(1)}), name: \"c\"},{inner: Some({x: Some(2)}), name: \"d\"}])"
+        );
+        let src = r#"Holder::Pair(({name: "a"}, [Some({name: "b"}), None]))"#;
+        let v = eval_in(src, &env, &[]).await.unwrap();
+        assert_eq!(
+            v.to_string(),
+            "Holder::Pair(({inner: None, name: \"a\"},[Some({inner: None, name: \"b\"}),None]))"
+        );
+        let src = r#"Holder::Opt(Some({name: "z"}))"#;
+        assert_eq!(
+            eval_in(src, &env, &[]).await.unwrap().to_string(),
+            "Holder::Opt(Some({inner: None, name: \"z\"}))"
+        );
+        // a bare value where an option is declared
+        let src = r#"Holder::Opt({name: "z"})"#;
+        let err = eval_in(src, &env, &[]).await;
+        assert!(err.is_err(), "{err:?}");
+    }
+
+    /// An enum `Holder` with variants over a nested record type.
+    struct Enum(Arc<EnumDef>);
+
+    impl Enum {
+        fn new(nested: &Arc<RecordDef>) -> Self {
+            let t = Type::Record(nested.clone());
+            Enum(Arc::new(
+                EnumDef::new("Holder")
+                    .with_variant("Many", Type::array_of(t.clone()))
+                    .with_variant(
+                        "Pair",
+                        Type::tuple_of(vec![t.clone(), Type::array_of(Type::option_of(t.clone()))]),
+                    )
+                    .with_variant("Opt", Type::option_of(t)),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn conform_directly() {
+        use super::super::eval::Cx;
+
+        async fn conform(v: Value, ty: &Type, keep_any: bool) -> anyhow::Result<Value> {
+            let mut cx = Cx::new(EvalLimits::default(), &[]);
+            super::super::eval::conform(v, ty, keep_any, &mut cx).await
+        }
+        let inner = Arc::new(
+            RecordDef::new("R")
+                .with_optional_field("x", Type::Integer)
+                .with_field("y", Type::Integer),
+        );
+        let ty = Type::Record(inner);
+        let rec = |fields: Vec<(&str, Value)>| {
+            Value::record(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (Arc::<str>::from(k), v))
+                    .collect(),
+            )
+        };
+        let v = conform(rec(vec![("y", 1.into())]), &ty, false)
+            .await
+            .unwrap();
+        assert_eq!(v, rec(vec![("x", Value::option_none()), ("y", 1.into())]));
+        let v = conform(rec(vec![("y", 1.into()), ("x", 5.into())]), &ty, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            v,
+            rec(vec![("x", Value::option_some(5.into())), ("y", 1.into())])
+        );
+        let v = conform(
+            rec(vec![("y", 1.into()), ("x", Value::option_some(5.into()))]),
+            &ty,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            v,
+            rec(vec![("x", Value::option_some(5.into())), ("y", 1.into())])
+        );
+        // idempotent
+        let again = conform(v.clone(), &ty, false).await.unwrap();
+        assert_eq!(v, again);
+        // Option<T> wraps a bare value, keeps options
+        let oty = Type::option_of(Type::Integer);
+        assert_eq!(
+            conform(3.into(), &oty, false).await.unwrap(),
+            Value::option_some(3.into())
+        );
+        assert_eq!(
+            conform(Value::option_none(), &oty, false).await.unwrap(),
+            Value::option_none()
+        );
+        assert_eq!(
+            conform(Value::option_some(3.into()), &oty, false)
+                .await
+                .unwrap(),
+            Value::option_some(3.into())
+        );
+        // through arrays and tuples
+        let aty = Type::array_of(oty.clone());
+        assert_eq!(
+            conform(arr(vec![1.into(), Value::option_none()]), &aty, false)
+                .await
+                .unwrap(),
+            arr(vec![Value::option_some(1.into()), Value::option_none()])
+        );
+        let tty = Type::tuple_of(vec![oty.clone(), Type::String]);
+        assert_eq!(
+            conform(Value::tuple(vec![1.into(), "a".into()]), &tty, false)
+                .await
+                .unwrap(),
+            Value::tuple(vec![Value::option_some(1.into()), "a".into()])
+        );
+        // values that are not of the shape are left for `has_type`
+        assert_eq!(
+            conform("x".into(), &ty, false).await.unwrap(),
+            Value::from("x")
+        );
+    }
+
+    #[test]
+    fn needs_conform_and_mentions_objects() {
+        let plain = Type::record(RecordDef::new("P").with_field("a", Type::Integer));
+        let opt = Type::record(RecordDef::new("O").with_optional_field("a", Type::Integer));
+        let obj = Type::record(RecordDef::new("Q").with_field("a", addr_type()));
+        assert!(!plain.needs_conform());
+        assert!(opt.needs_conform());
+        assert!(obj.needs_conform());
+        assert!(obj.mentions_objects());
+        assert!(!opt.mentions_objects());
+        assert!(Type::array_of(opt.clone()).needs_conform());
+        assert!(Type::option_of(opt.clone()).needs_conform());
+        assert!(Type::tuple_of(vec![Type::Integer, opt.clone()]).needs_conform());
+        assert!(!Type::option_of(Type::Integer).needs_conform());
+        assert!(!Type::Integer.needs_conform());
+        assert!(Type::Any.needs_conform());
+        let nested = Type::record(RecordDef::new("N").with_field("o", opt));
+        assert!(nested.needs_conform());
+    }
+
+    #[tokio::test]
+    async fn host_objects_inside_records_are_forced() {
+        let target = Type::record(
+            RecordDef::new("T")
+                .with_field("t", Type::String)
+                .with_optional_field("u", Type::String),
+        );
+        let env = request_env().with_function("take", vec![target], Type::String, Show);
+        let gets = Arc::new(AtomicUsize::new(0));
+        let g = [request(&gets)];
+        // `request.target` is an object whose value is the string
+        let v = eval_in("take({t: request.target})", &env, &g)
+            .await
+            .unwrap();
+        assert_eq!(v, Value::from("{t: \"example.com:443\", u: None}"));
+        let v = eval_in("take({t: request.target, u: request.target})", &env, &g)
+            .await
+            .unwrap();
+        assert_eq!(
+            v,
+            Value::from("{t: \"example.com:443\", u: Some(\"example.com:443\")}")
+        );
+        // the program result is forced deeply
+        let v = eval_in(
+            "{a: request.target, b: [request.target], c: Some(request.target)}",
+            &env,
+            &g,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            v.to_string(),
+            "{a: \"example.com:443\", b: [\"example.com:443\"], c: Some(\"example.com:443\")}"
+        );
+        let p = compile("{a: request.target}", &env).unwrap();
+        assert_eq!(p.output_type().to_string(), "{a: string}");
+        let p = compile("Some(request.target)", &env).unwrap();
+        assert_eq!(p.output_type(), &Type::option_of(Type::String));
+    }
+
+    #[tokio::test]
+    async fn records_with_host_objects_compare_by_value() {
+        let env = request_env();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let g = [request(&gets)];
+        for (src, want) in [
+            (r#"{t: request.target} == {t: "example.com:443"}"#, true),
+            (r#"{t: request.target} == {t: "other:1"}"#, false),
+            (r#"Some(request.target) == Some("example.com:443")"#, true),
+            (r#"[{t: request.target}] == [{t: "example.com:443"}]"#, true),
+            (
+                r#"{t: request.target} _: [{t: "x"}, {t: "example.com:443"}]"#,
+                true,
+            ),
+            (r#"{t: request.target} != {t: request.target}"#, false),
+        ] {
+            assert_eq!(eval_in(src, &env, &g).await, Ok(want.into()), "{src}");
+        }
+    }
+
+    #[tokio::test]
+    async fn variant_payload_objects_are_forced() {
+        let e = Arc::new(EnumDef::new("E").with_variant("V", Type::String));
+        let env = request_env().with_enum(e);
+        let gets = Arc::new(AtomicUsize::new(0));
+        let v = eval_in("E::V(request.target)", &env, &[request(&gets)])
+            .await
+            .unwrap();
+        assert_eq!(v.to_string(), "E::V(\"example.com:443\")");
+    }
+
+    // ---- literal-only places ----
+
+    #[test]
+    fn record_sites_report_written_keys() {
+        let p = compile_in(
+            r#"let mk(h) = Connector::Derive({ base: "a", server: h }) in
+               if n == 1 then mk(s)
+               else Connector::Derive({ base: if s == "x" then "b" else "c", tag: "t" })"#,
+        )
+        .unwrap();
+        let sites: Vec<_> = p.record_sites("Connector", "Derive").collect();
+        assert_eq!(sites.len(), 2);
+        assert!(sites.iter().all(|x| !x.spread));
+        let keys: Vec<Vec<&str>> = sites
+            .iter()
+            .map(|x| x.keys.iter().map(|k| &**k).collect())
+            .collect();
+        assert!(keys.contains(&vec!["base", "server"]));
+        assert!(keys.contains(&vec!["base", "tag"]));
+        let bases: Vec<_> = sites.iter().map(|x| x.literals["base"].clone()).collect();
+        assert!(bases.contains(&set(&["a"])));
+        assert!(bases.contains(&set(&["b", "c"])));
+        assert_eq!(p.record_sites("Connector", "Socks").count(), 0);
+        // an uncalled helper is reported too
+        let p = compile_in(
+            r#"let unused(h) = Connector::Derive({ base: "z", server: h }) in Connector::Deny"#,
+        )
+        .unwrap();
+        assert_eq!(p.record_sites("Connector", "Derive").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn literal_variants() {
+        let p = compile_in(r#"Connector::Static("tpl")"#).unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Static", None),
+            Some(&set(&["tpl"]))
+        );
+        assert_eq!(
+            p.referenced_literals("Connector", "Static", Some("x")),
+            None
+        );
+        assert_eq!(p.referenced_literals("Connector", "Deny", None), None);
+        assert_eq!(p.literal_slots().count(), 1);
+        // if, ternary and constant let slots
+        let p = compile_in(r#"Connector::Static(if s == "a" then "x" else "y")"#).unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Static", None),
+            Some(&set(&["x", "y"]))
+        );
+        let p = compile_in(r#"Connector::Static(s == "a" ? "x" : (n == 1 ? "y" : "z"))"#).unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Static", None),
+            Some(&set(&["x", "y", "z"]))
+        );
+        let p = compile_in(r#"let name = "bound"; other = if n == 1 then name else "o" in Connector::Static(other)"#).unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Static", None),
+            Some(&set(&["bound", "o"]))
+        );
+        // several uses are merged
+        let p = compile_in(
+            r#"[Connector::Static("a"), Connector::Static("b"), Connector::Static("a")]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Static", None),
+            Some(&set(&["a", "b"]))
+        );
+        // the value is still a normal variant
+        assert_eq!(
+            show(r#"Connector::Static("tpl")"#).await,
+            r#"Connector::Static("tpl")"#
+        );
+        assert_eq!(
+            show(r#"let a = "q" in Connector::Static(a)"#).await,
+            r#"Connector::Static("q")"#
+        );
+    }
+
+    #[tokio::test]
+    async fn literal_variants_reject_non_literals() {
+        let want = "must be a string literal written in the constructor";
+        fails("Connector::Static(s)", want).await;
+        fails("Connector::Static(s)", "a global value").await;
+        fails(
+            "let f(x) = Connector::Static(x) in f(\"a\")",
+            "a function parameter",
+        )
+        .await;
+        fails("Connector::Static(`a${s}`)", "a template").await;
+        fails("Connector::Static(`a`)", "a template").await;
+        fails("Connector::Static(to_string(1))", "a function call").await;
+        fails("Connector::Static(\"a\" + \"b\")", "operand of `+`").await;
+        fails("Connector::Static(if n == 1 then \"a\" else s)", want).await;
+        fails("let v = s in Connector::Static(v)", want).await;
+        fails("let f() = \"a\" in Connector::Static(f())", want).await;
+        fails("Connector::Static(1)", "expected string, got integer").await;
+        fails("Connector::Static({a: 1})", "expected string").await;
+        // a function whose parameter is used is rejected even if never called
+        fails("let f(x) = Connector::Static(x) in 1", want).await;
+    }
+
+    #[tokio::test]
+    async fn literal_fields_in_records() {
+        let p = compile_in(r#"Connector::Derive({base: "tpl", server: s})"#).unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Derive", Some("base")),
+            Some(&set(&["tpl"]))
+        );
+        assert_eq!(
+            p.referenced_literals("Connector", "Derive", Some("tag")),
+            None
+        );
+        let p = compile_in(
+            r#"Connector::Derive({base: if n == 1 then "a" else "b", tag: "t1", server: s})"#,
+        )
+        .unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Derive", Some("base")),
+            Some(&set(&["a", "b"]))
+        );
+        assert_eq!(
+            p.referenced_literals("Connector", "Derive", Some("tag")),
+            Some(&set(&["t1"]))
+        );
+        // optional literal fields written as options
+        let p = compile_in(r#"Connector::Derive({base: "a", tag: Some("t")})"#).unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Derive", Some("tag")),
+            Some(&set(&["t"]))
+        );
+        compile_in(r#"Connector::Derive({base: "a", tag: None})"#).unwrap();
+        // constant let slots and literals in helper functions
+        let p = compile_in(r#"let b = "viaslot" in Connector::Derive({base: b})"#).unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Derive", Some("base")),
+            Some(&set(&["viaslot"]))
+        );
+        let p = compile_in(r#"let mk(h) = Connector::Derive({base: "tpl", server: h}) in mk(s)"#)
+            .unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Derive", Some("base")),
+            Some(&set(&["tpl"]))
+        );
+        // helpers that are never called are validated and collected too
+        let p =
+            compile_in(r#"let mk(h) = Connector::Derive({base: "dead", server: h}) in 1"#).unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Derive", Some("base")),
+            Some(&set(&["dead"]))
+        );
+        // repeated instantiation of one helper adds the same literals again
+        let p = compile_in(r#"let mk(h) = Connector::Derive({base: "tpl", server: h}) in [mk("a"), mk("b"), mk("c")]"#).unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Derive", Some("base")),
+            Some(&set(&["tpl"]))
+        );
+        // a recursive helper (fixpoint rounds roll back the journal, not the literals)
+        let p = compile_in(
+            r#"let mk(k) = if k == 0 then Connector::Derive({base: "rec"}) else mk(k - 1) in mk(3)"#,
+        )
+        .unwrap();
+        assert_eq!(
+            p.referenced_literals("Connector", "Derive", Some("base")),
+            Some(&set(&["rec"]))
+        );
+        assert_eq!(
+            show(r#"Connector::Derive({base: "a", server: s})"#).await,
+            r#"Connector::Derive({base: "a", server: Some("host"), tag: None})"#
+        );
+    }
+
+    #[tokio::test]
+    async fn literal_fields_reject_non_literals() {
+        let want =
+            "field 'base' of Connector::Derive must be a string literal written in the constructor";
+        fails(r#"Connector::Derive({base: s})"#, want).await;
+        fails(r#"Connector::Derive({base: `a${s}`})"#, want).await;
+        fails(
+            r#"let mk(b) = Connector::Derive({base: b}) in mk("tpl")"#,
+            want,
+        )
+        .await;
+        fails(r#"let mk(b) = Connector::Derive({base: b}) in 1"#, want).await;
+        fails(r#"Connector::Derive({base: "a" + "b"})"#, "operand of `+`").await;
+        fails(r#"Connector::Derive({base: to_string(1)})"#, want).await;
+        fails(
+            r#"Connector::Derive({base: if n == 1 then "a" else s})"#,
+            want,
+        )
+        .await;
+        fails(
+            r#"Connector::Derive({base: "a", tag: s})"#,
+            "field 'tag' of Connector::Derive must be a string literal",
+        )
+        .await;
+        // not an inline record: a bound record, a function result, a spread
+        fails(
+            r#"let r = {base: "a"} in Connector::Derive(r)"#,
+            "can only be built by a record literal written in the constructor",
+        )
+        .await;
+        fails(
+            r#"let f() = {base: "a"} in Connector::Derive(f())"#,
+            "can only be built by a record literal written in the constructor",
+        )
+        .await;
+        fails(
+            r#"Connector::Derive({..{base: "a"}})"#,
+            "field 'base' of Connector::Derive must be a string literal written in the constructor, not copied by `..`",
+        )
+        .await;
+        fails(
+            r#"Connector::Derive({..{base: "a"}, base: "b", tag: "t"}).x"#,
+            "not Tuple nor Accessible",
+        )
+        .await;
+        fails(r#"Connector::Derive({server: s})"#, "missing field 'base'").await;
+        fails(
+            r#"Connector::Derive({base: "a", extra: 1})"#,
+            "unknown field 'extra'",
+        )
+        .await;
+        fails(
+            r#"Connector::Derive({base: 1})"#,
+            "field 'base': expected string",
+        )
+        .await;
+        fails(
+            r#"Connector::Derive(1)"#,
+            "expected DeriveConfig, got integer",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn spread_may_supply_other_fields_of_a_literal_record() {
+        assert_eq!(
+            show(r#"Connector::Derive({..{server: "x"}, base: "a"})"#).await,
+            r#"Connector::Derive({base: "a", server: Some("x"), tag: None})"#
+        );
+    }
+
+    #[tokio::test]
+    async fn literal_only_records_do_not_pass_through_types() {
+        let env = env().with_function(
+            "take_derive",
+            vec![Type::Record(derive_def())],
+            Type::String,
+            Show,
+        );
+        let g = globals();
+        // an inline literal is fine, the host function sees it normalized
+        let v = eval_in(r#"take_derive({base: "a"})"#, &env, &g)
+            .await
+            .unwrap();
+        assert_eq!(v, Value::from(r#"{base: "a", server: None, tag: None}"#));
+        // a bound record is not
+        let e = eval_in(r#"let r = {base: "a"} in take_derive(r)"#, &env, &g)
+            .await
+            .unwrap_err();
+        assert!(e.contains("argument 1 type mismatch"), "{e}");
+        assert!(
+            e.contains("record literal written in the constructor"),
+            "{e}"
+        );
+        let e = eval_in(r#"take_derive({base: s})"#, &env, &g)
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("field 'base' of DeriveConfig must be a string literal"),
+            "{e}"
+        );
+        // the places of literals outside a variant have no enum
+        let p = compile(r#"take_derive({base: "lit"})"#, &env).unwrap();
+        assert_eq!(
+            p.referenced_literals("", "DeriveConfig", Some("base")),
+            Some(&set(&["lit"]))
+        );
+    }
+
+    #[test]
+    fn literal_keys_are_nested_by_path() {
+        let inner = Arc::new(RecordDef::new("Inner").with_literal_field("name"));
+        let outer = Arc::new(
+            RecordDef::new("Outer")
+                .with_field("inner", Type::Record(inner))
+                .with_literal_field("tag"),
+        );
+        let e = Arc::new(EnumDef::new("E").with_variant("V", Type::Record(outer)));
+        let env = Env::new().with_enum(e);
+        let p = compile(r#"E::V({tag: "t", inner: {name: "n"}})"#, &env).unwrap();
+        assert_eq!(
+            p.referenced_literals("E", "V", Some("tag")),
+            Some(&set(&["t"]))
+        );
+        assert_eq!(
+            p.referenced_literals("E", "V", Some("inner.name")),
+            Some(&set(&["n"]))
+        );
+        let e = compile(r#"E::V({tag: "t", inner: {name: "n" + "m"}})"#, &env).unwrap_err();
+        assert!(e.message().contains("operand of `+`"), "{e}");
+        let s = Env::new()
+            .with_global("s", Type::String)
+            .with_enum(env.enum_def("E").unwrap().clone());
+        let e = compile(r#"E::V({tag: "t", inner: {name: s}})"#, &s).unwrap_err();
+        assert!(
+            e.message()
+                .contains("field 'name' of E::V must be a string literal"),
+            "{e}"
+        );
+    }
+
+    // ---- types ----
+
+    #[test]
+    fn compatible_records() {
+        use super::super::compile::{compatible, explain_mismatch, join};
+        let anon = |fields: &[(&str, Type)]| {
+            let mut d = RecordDef::anonymous();
+            for (k, t) in fields {
+                d = d.with_field(*k, t.clone());
+            }
+            Type::record(d)
+        };
+        let socks = Type::Record(socks_def());
+        let auth = Type::Record(auth_def());
+        let full = anon(&[("server", Type::String), ("port", Type::Integer)]);
+        assert!(compatible(&full, &socks));
+        assert!(compatible(
+            &anon(&[
+                ("server", Type::String),
+                ("port", Type::Integer),
+                ("auth", auth.clone())
+            ]),
+            &socks
+        ));
+        assert!(compatible(
+            &anon(&[
+                ("server", Type::String),
+                ("port", Type::Integer),
+                ("auth", Type::option_of(auth.clone()))
+            ]),
+            &socks
+        ));
+        assert!(compatible(
+            &anon(&[
+                ("server", Type::String),
+                ("port", Type::Integer),
+                ("auth", Type::option_of(Type::Never))
+            ]),
+            &socks
+        ));
+        assert!(compatible(
+            &anon(&[
+                ("server", Type::String),
+                ("port", Type::Integer),
+                ("auth", Type::Never)
+            ]),
+            &socks
+        ));
+        assert!(!compatible(&anon(&[("server", Type::String)]), &socks));
+        assert!(!compatible(
+            &anon(&[
+                ("server", Type::String),
+                ("port", Type::Integer),
+                ("x", Type::Integer)
+            ]),
+            &socks
+        ));
+        assert!(!compatible(
+            &anon(&[("server", Type::Integer), ("port", Type::Integer)]),
+            &socks
+        ));
+        // never and any
+        assert!(compatible(&Type::Never, &socks));
+        assert!(compatible(&Type::Any, &socks));
+        assert!(compatible(&socks, &Type::Any));
+        assert!(!compatible(&Type::Integer, &socks));
+        assert!(!compatible(&socks, &Type::Integer));
+        assert_eq!(
+            explain_mismatch(&anon(&[("server", Type::String)]), &socks),
+            "missing field 'port'"
+        );
+        assert_eq!(
+            explain_mismatch(
+                &anon(&[
+                    ("server", Type::String),
+                    ("port", Type::Integer),
+                    ("x", Type::Integer)
+                ]),
+                &socks
+            ),
+            "unknown field 'x'"
+        );
+        assert_eq!(
+            explain_mismatch(
+                &anon(&[("server", Type::Integer), ("port", Type::Integer)]),
+                &socks
+            ),
+            "field 'server': expected string, got integer"
+        );
+        assert_eq!(
+            explain_mismatch(
+                &anon(&[
+                    ("server", Type::String),
+                    ("port", Type::Integer),
+                    (
+                        "auth",
+                        anon(&[("username", Type::String), ("password", Type::Integer)])
+                    )
+                ]),
+                &socks
+            ),
+            "field 'auth.password': expected string, got integer"
+        );
+        assert_eq!(
+            explain_mismatch(&Type::Integer, &socks),
+            "expected SocksConfig, got integer"
+        );
+        assert_eq!(explain_mismatch(&socks, &socks), "");
+        // allow_unknown
+        let open = Type::record(
+            RecordDef::new("Open")
+                .with_field("a", Type::Integer)
+                .with_allow_unknown(true),
+        );
+        assert!(compatible(
+            &anon(&[("a", Type::Integer), ("b", Type::String)]),
+            &open
+        ));
+        assert!(!compatible(&anon(&[("b", Type::String)]), &open));
+        // literal-only targets reject every pure type
+        let derive = Type::Record(derive_def());
+        assert!(!compatible(&anon(&[("base", Type::String)]), &derive));
+        // not even the same type: it may have been copied out of a variant
+        assert!(!compatible(&derive, &derive));
+        assert!(
+            explain_mismatch(&anon(&[("base", Type::String)]), &derive)
+                .contains("record literal written")
+        );
+        // options and enums
+        assert!(compatible(
+            &Type::option_of(Type::Never),
+            &Type::option_of(Type::Integer)
+        ));
+        assert!(compatible(
+            &Type::option_of(Type::Integer),
+            &Type::option_of(Type::Integer)
+        ));
+        assert!(!compatible(
+            &Type::option_of(Type::Integer),
+            &Type::option_of(Type::String)
+        ));
+        assert!(!compatible(&Type::Integer, &Type::option_of(Type::Integer)));
+        assert!(!compatible(&Type::option_of(Type::Integer), &Type::Integer));
+        let c = Type::Enum(connector());
+        assert!(compatible(&c, &c));
+        assert!(!compatible(
+            &c,
+            &Type::Enum(Arc::new(EnumDef::new("Connector")))
+        ));
+        // join
+        assert_eq!(join(&socks, &socks), Some(socks.clone()));
+        let Some(Type::Record(j)) = join(&socks, &socks) else {
+            panic!()
+        };
+        assert_eq!(j.name.as_deref(), Some("SocksConfig"));
+        assert!(j.fields["auth"].optional);
+        assert_eq!(join(&full, &full), Some(full.clone()));
+        let other = anon(&[("server", Type::Never), ("port", Type::Integer)]);
+        assert_eq!(join(&full, &other), Some(full.clone()));
+        assert_eq!(join(&full, &anon(&[("server", Type::String)])), None);
+        assert_eq!(join(&full, &socks), None);
+        assert_eq!(join(&c, &c), Some(c.clone()));
+        assert_eq!(join(&c, &socks), None);
+        assert_eq!(
+            join(
+                &Type::option_of(Type::Never),
+                &Type::option_of(Type::Integer)
+            ),
+            Some(Type::option_of(Type::Integer))
+        );
+        assert_eq!(join(&Type::option_of(Type::Integer), &Type::Integer), None);
+    }
+
+    #[test]
+    fn record_def_equality_and_fingerprint() {
+        let a = RecordDef::new("A")
+            .with_field("x", Type::Integer)
+            .with_optional_field("y", Type::String);
+        let b = RecordDef::new("A")
+            .with_field("x", Type::Integer)
+            .with_optional_field("y", Type::String);
+        assert_eq!(a, b);
+        assert_eq!(a.fingerprint, b.fingerprint);
+        let c = RecordDef::new("A")
+            .with_field("x", Type::Integer)
+            .with_field("y", Type::String);
+        assert_ne!(a, c);
+        assert_ne!(a.fingerprint, c.fingerprint);
+        let d = RecordDef::new("D")
+            .with_field("x", Type::Integer)
+            .with_optional_field("y", Type::String);
+        assert_ne!(a, d);
+        assert_ne!(
+            RecordDef::anonymous().fingerprint,
+            RecordDef::anonymous()
+                .with_field("a", Type::Integer)
+                .fingerprint
+        );
+        // optional builder wraps once
+        let e = RecordDef::new("E").with_optional_field("o", Type::option_of(Type::Integer));
+        assert_eq!(e.fields["o"].ty, Type::option_of(Type::Integer));
+        assert!(e.fields["o"].optional && !e.fields["o"].literal_only);
+        let l = RecordDef::new("L")
+            .with_literal_field("l")
+            .with_optional_literal_field("m");
+        assert!(l.fields["l"].literal_only && !l.fields["l"].optional);
+        assert_eq!(l.fields["m"].ty, Type::option_of(Type::String));
+        assert!(l.fields["m"].optional && l.fields["m"].literal_only);
+        // a nested record enters the parent through its fingerprint
+        let mut ty = Type::record(RecordDef::anonymous().with_field("v", Type::Integer));
+        for _ in 0..200 {
+            ty = Type::record(
+                RecordDef::anonymous()
+                    .with_field("l", ty.clone())
+                    .with_field("r", ty),
+            );
+        }
+        // 2^200 nodes if expanded
+        assert!(ty.exceeds_size(MAX_TYPE_SIZE));
+        let again = ty.clone();
+        assert_eq!(ty, again);
+    }
+
+    #[test]
+    fn enum_defs() {
+        let a = EnumDef::new("A")
+            .with_unit_variant("X")
+            .with_variant("Y", Type::Integer);
+        let b = EnumDef::new("A")
+            .with_unit_variant("X")
+            .with_variant("Y", Type::Integer);
+        assert_ne!(a.id, b.id);
+        assert!(a.id >= 1 && b.id >= 1);
+        assert_ne!(a, b);
+        assert_eq!(a, a.clone());
+        assert_eq!(a.variant_index("Y"), Some(1));
+        assert_eq!(a.variant_index("Z"), None);
+        assert!(!a.variants[1].literal_only);
+        let c = EnumDef::new("C").with_literal_variant("L", Type::String);
+        assert!(c.variants[0].literal_only);
+        assert_eq!(OPTION_ENUM_ID, 0);
+        assert_eq!(Type::enum_of(a.clone()), Type::enum_of(a.clone()));
+        assert_ne!(Type::enum_of(a), Type::enum_of(b));
+        assert_eq!(Type::enum_of(c.clone()).to_string(), "C");
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate variant")]
+    fn duplicate_variants_are_rejected() {
+        let _ = EnumDef::new("A")
+            .with_unit_variant("X")
+            .with_unit_variant("X");
+    }
+
+    #[test]
+    fn type_display() {
+        assert_eq!(
+            Type::option_of(Type::option_of(Type::String)).to_string(),
+            "Option<Option<string>>"
+        );
+        assert_eq!(
+            Type::record(
+                RecordDef::anonymous()
+                    .with_field("a", Type::Integer)
+                    .with_optional_field("b", Type::String)
+            )
+            .to_string(),
+            "{a: integer, b?: string}"
+        );
+        assert_eq!(Type::Record(socks_def()).to_string(), "SocksConfig");
+        assert_eq!(Type::Enum(connector()).to_string(), "Connector");
+        assert_eq!(
+            Type::array_of(Type::option_of(Type::Integer)).to_string(),
+            "[Option<integer>]"
+        );
+    }
+
+    #[test]
+    fn type_size_limits() {
+        // options and records count
+        let mut t = Type::Integer;
+        for _ in 0..MAX_TYPE_SIZE {
+            t = Type::option_of(t);
+        }
+        assert!(t.exceeds_size(MAX_TYPE_SIZE));
+        assert!(!Type::option_of(Type::Integer).exceeds_size(2));
+        assert!(Type::option_of(Type::Integer).exceeds_size(1));
+        let r = Type::record(
+            RecordDef::anonymous()
+                .with_field("a", Type::Integer)
+                .with_field("b", Type::Integer),
+        );
+        assert!(!r.exceeds_size(3));
+        assert!(r.exceeds_size(2));
+        assert!(!Type::Enum(connector()).exceeds_size(1));
+        // a program building a large type of records is rejected
+        let mut src = String::from("{a: 1}");
+        for _ in 0..40 {
+            src = format!("let r = {src} in {{x: r, y: r}}");
+        }
+        let e = compile_err(&src);
+        assert!(e.message().contains("type too large"), "{e}");
+    }
+
+    // ---- values ----
+
+    #[test]
+    fn value_api() {
+        let r = Value::record(vec![
+            ("b".into(), 2.into()),
+            ("a".into(), 1.into()),
+            ("b".into(), 3.into()),
+        ]);
+        let rec = r.as_record().unwrap();
+        assert_eq!(rec.len(), 2);
+        assert_eq!(rec.fields()[0].0.as_ref(), "a");
+        assert_eq!(rec.get("b"), Some(&Value::Integer(3)));
+        assert_eq!(rec.get("z"), None);
+        assert!(!rec.is_empty());
+        assert_eq!(r.kind(), "record");
+        assert!(Value::Integer(1).as_record().is_err());
+        assert_eq!(r.to_string(), "{a: 1, b: 3}");
+        assert_eq!(Value::record(vec![]).to_string(), "{}");
+        assert_eq!(Value::option_none().to_string(), "None");
+        assert_eq!(Value::option_some("x".into()).to_string(), "Some(\"x\")");
+        assert_eq!(
+            Value::option_some(Value::option_none()).to_string(),
+            "Some(None)"
+        );
+        assert_eq!(Value::option_none().as_option().unwrap(), None);
+        assert_eq!(
+            Value::option_some(1.into()).as_option().unwrap(),
+            Some(&Value::Integer(1))
+        );
+        assert!(Value::Integer(1).as_option().is_err());
+        assert!(Value::option_none().as_variant().unwrap().is_option());
+        assert_eq!(Value::option_none().kind(), "option");
+        assert_eq!(
+            Value::option_some(1.into()).as_variant().unwrap().tag(),
+            OPTION_SOME_TAG
+        );
+        assert_eq!(
+            Value::option_none().as_variant().unwrap().tag(),
+            OPTION_NONE_TAG
+        );
+        assert_eq!(
+            Value::option_none().as_variant().unwrap().enum_id(),
+            OPTION_ENUM_ID
+        );
+        assert!(Value::Integer(1).as_variant().is_err());
+        let c = connector();
+        let v = Value::variant_of(&c, "Static", Some("x".into())).unwrap();
+        assert_eq!(v.to_string(), "Connector::Static(\"x\")");
+        assert_eq!(v.kind(), "enum");
+        assert_eq!(
+            Value::variant_of(&c, "Deny", None).unwrap().to_string(),
+            "Connector::Deny"
+        );
+        assert!(Value::variant_of(&c, "Nope", None).is_err());
+        assert!(Value::variant_of(&c, "Deny", Some(1.into())).is_err());
+        assert!(Value::variant_of(&c, "Static", None).is_err());
+        // eq and hash
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let h = |v: &Value| {
+            let mut s = DefaultHasher::new();
+            v.hash(&mut s);
+            s.finish()
+        };
+        let a = Value::record(vec![("a".into(), 1.into()), ("b".into(), "x".into())]);
+        let b = Value::record(vec![("b".into(), "x".into()), ("a".into(), 1.into())]);
+        assert_eq!(a, b);
+        assert_eq!(h(&a), h(&b));
+        assert_ne!(a, Value::record(vec![("a".into(), 1.into())]));
+        assert_ne!(
+            h(&a),
+            h(&Value::record(vec![
+                ("a".into(), 2.into()),
+                ("b".into(), "x".into())
+            ]))
+        );
+        assert_eq!(Value::option_some(1.into()), Value::option_some(1.into()));
+        assert_eq!(
+            h(&Value::option_some(1.into())),
+            h(&Value::option_some(1.into()))
+        );
+        assert_ne!(Value::option_some(1.into()), Value::option_none());
+        assert_ne!(Value::option_some(1.into()), Value::option_some(2.into()));
+        assert_ne!(h(&Value::option_some(1.into())), h(&Value::option_none()));
+        assert_ne!(
+            Value::option_none(),
+            Value::variant_of(&c, "Deny", None).unwrap()
+        );
+        assert_eq!(
+            Value::variant_of(&c, "Deny", None).unwrap(),
+            Value::variant_of(&c, "Deny", None).unwrap()
+        );
+        assert_ne!(
+            Value::variant_of(&c, "Deny", None).unwrap(),
+            Value::variant_of(
+                &EnumDef::new("Connector").with_unit_variant("Deny"),
+                "Deny",
+                None
+            )
+            .unwrap(),
+            "different enum definitions"
+        );
+        // depth and size
+        let nested = Value::record(vec![(
+            "a".into(),
+            Value::option_some(Value::array(vec![1.into(), 2.into()])),
+        )]);
+        assert_eq!(nested.depth(), 3);
+        assert_eq!(nested.size(), 1 + (1 + 3));
+    }
+
+    #[tokio::test]
+    async fn value_limits() {
+        // depth
+        let src = format!("{}1{}", "{a: ".repeat(200), "}".repeat(200));
+        assert!(run(&src).await.is_ok());
+        // `find` returns `any`, so the type does not grow while the value
+        // nests 7 levels deeper on each call
+        let build = "let yes(x) = true; f(n, a) = if n == 0 then a else f(n - 1, find(";
+        let deep =
+            format!("{build}[{{a: {{a: {{a: {{a: {{a: {{a: a}}}}}}}}}}}}], yes)) in f(100, 1)");
+        let e = run(&deep).await.unwrap_err();
+        assert!(e.contains("value nested too deeply"), "{e}");
+        let deep = format!("{build}[Some(Some(Some(Some(Some(Some(a))))))], yes)) in f(100, 1)");
+        let e = run(&deep).await.unwrap_err();
+        assert!(e.contains("value nested too deeply"), "{e}");
+        // size: doubling shares parts, so the size grows exponentially
+        let double = |n: usize, w: &str| {
+            format!(
+                "let yes(x) = true; f(n, a) = if n == 0 then a else f(n - 1, find([{w}], yes)) in f({n}, 1)"
+            )
+        };
+        let e = run(&double(30, "{l: a, r: a}")).await.unwrap_err();
+        assert!(e.contains("value too large"), "{e}");
+        let e = run(&double(30, "Some({l: a, r: a})")).await.unwrap_err();
+        assert!(e.contains("value too large"), "{e}");
+        let e = run(&double(30, "Connector::Pair((to_string(1), 1))")).await;
+        assert!(e.is_ok());
+        assert!(run(&double(10, "Some({l: a, r: a})")).await.is_ok());
+        // a spread is charged
+        let p = compile("let r = {a: 1, b: 2, c: 3} in {..r}", &Env::new()).unwrap();
+        let limits = EvalLimits {
+            max_depth: 256,
+            max_steps: 4,
+        };
+        assert!(p.eval_with_limits(&[], limits).await.is_err());
+        assert!(p.eval(&[]).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn deep_records_are_stack_safe() {
+        on_small_stack(|| {
+            rt().block_on(async {
+                let k = 120;
+                let src = format!("{}1{}", "{a: ".repeat(k), "}".repeat(k));
+                let v = eval(&src).await.unwrap();
+                assert!(v.to_string().len() > k);
+                let src = format!("{}1{}", "Some(".repeat(k), ")".repeat(k));
+                let v = eval(&src).await.unwrap();
+                assert!(v.to_string().len() > k);
+                drop(v);
+            });
+        });
+    }
+
+    #[tokio::test]
+    async fn has_type_checks_variants_and_objects() {
+        use super::super::eval::has_type;
+        let c = connector();
+        let deny = Value::variant_of(&c, "Deny", None).unwrap();
+        assert!(has_type(&deny, &Type::Enum(c.clone())));
+        assert!(!has_type(
+            &deny,
+            &Type::Enum(Arc::new(EnumDef::new("Connector")))
+        ));
+        assert!(!has_type(&Value::Integer(1), &Type::Enum(c.clone())));
+        let st = Value::variant_of(&c, "Static", Some("x".into())).unwrap();
+        assert!(has_type(&st, &Type::Enum(c.clone())));
+        // a payload that does not match its declaration
+        let bad = Value::variant(c.id, "Connector".into(), 1, "Static".into(), Some(1.into()));
+        assert!(!has_type(&bad, &Type::Enum(c.clone())));
+        let bad = Value::variant(c.id, "Connector".into(), 1, "Static".into(), None);
+        assert!(!has_type(&bad, &Type::Enum(c.clone())));
+        let oi = Type::option_of(Type::Integer);
+        assert!(has_type(&Value::option_none(), &oi));
+        assert!(has_type(&Value::option_some(1.into()), &oi));
+        assert!(!has_type(&Value::option_some("x".into()), &oi));
+        assert!(!has_type(&Value::Integer(1), &oi));
+        assert!(!has_type(&deny, &oi));
+        let socks = Type::Record(socks_def());
+        let rec = |f: Vec<(&str, Value)>| {
+            Value::record(f.into_iter().map(|(k, v)| (k.into(), v)).collect())
+        };
+        assert!(has_type(
+            &rec(vec![
+                ("server", "a".into()),
+                ("port", 1.into()),
+                ("auth", Value::option_none())
+            ]),
+            &socks
+        ));
+        // an omitted optional field is fine, a missing required one is not
+        assert!(has_type(
+            &rec(vec![("server", "a".into()), ("port", 1.into())]),
+            &socks
+        ));
+        assert!(!has_type(&rec(vec![("server", "a".into())]), &socks));
+        assert!(!has_type(
+            &rec(vec![
+                ("server", "a".into()),
+                ("port", 1.into()),
+                ("zzz", 1.into())
+            ]),
+            &socks
+        ));
+        assert!(!has_type(
+            &rec(vec![("server", 1.into()), ("port", 1.into())]),
+            &socks
+        ));
+        // objects: names are compared when the object declares one
+        #[derive(Debug)]
+        struct Named(&'static str);
+        #[async_trait]
+        impl HostObject for Named {
+            async fn get(&self, _: &str) -> Result<Value> {
+                Ok(1.into())
+            }
+            fn type_name(&self) -> Option<&str> {
+                Some(self.0)
+            }
+            fn as_any(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+                Some(self)
+            }
+        }
+        let ot = |n: &str| Type::object(ObjectType::new(n));
+        assert!(has_type(&Value::object(Named("a")), &ot("a")));
+        assert!(!has_type(&Value::object(Named("a")), &ot("b")));
+        assert!(has_type(&Value::object(Opaque), &ot("anything")));
+        let o = Value::object(Named("a"));
+        let Value::Object(o) = o else { panic!() };
+        assert!(o.as_any().unwrap().downcast_ref::<Named>().is_some());
+        assert!(Opaque.as_any().is_none());
+        assert!(Opaque.type_name().is_none());
+    }
+
+    #[tokio::test]
+    async fn host_function_arguments_are_checked_through_any() {
+        // a call through an `any` value is checked when it runs
+        let env = env().with_global("f", Type::Any);
+        let f = Value::Function(Function::Host(
+            env.functions[env
+                .functions
+                .iter()
+                .position(|f| f.imp.name == "show_opt")
+                .unwrap()]
+            .imp
+            .clone(),
+        ));
+        let g = [globals(), vec![f]].concat();
+        assert_eq!(eval_in("f(5)", &env, &g).await, Ok(Value::from("Some(5)")));
+        let e = eval_in("f(\"x\")", &env, &g).await.unwrap_err();
+        assert!(e.contains("argument 1 of `show_opt`"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn builtins_with_adt_values() {
+        assert_eq!(
+            show("let two(r) = r.a == 2 in find([{a: 1}, {a: 2}], two)").await,
+            "{a: 2}"
+        );
+        assert_eq!(
+            show("let two(r) = r.a == 2 in find([{a: 1}], two)").await,
+            "false"
+        );
+        assert_eq!(
+            show("let none(o) = o == None in find_index([Some(1), None], none)").await,
+            "1"
+        );
+        assert_eq!(
+            show("let none(o) = o == None in map([Some(1), None], none)").await,
+            "[false,true]"
+        );
+        assert_eq!(
+            show("let some(o) = o != None in filter([Some(1), None, Some(3)], some)").await,
+            "[Some(1),Some(3)]"
+        );
+        assert_eq!(
+            show("let one(r) = r.a == 1 in for_each([{a: 1}], one)").await,
+            "true"
+        );
+        assert_eq!(
+            show("array_slice([Some(1), None, Some(3)], 1, 3)").await,
+            "[None,Some(3)]"
+        );
+        assert_eq!(show("let pick(acc, o) = if o == None then acc else o in reduce([Some(1), None], None, pick)").await, "Some(1)");
+        assert_eq!(ty_of("let a(r) = r.a in map([{a: 1}], a)"), "[integer]");
+        assert_eq!(
+            ty_of("let w(r) = Some(r) in map([1], w)"),
+            "[Option<integer>]"
+        );
+        assert_eq!(
+            ty_of("let w(acc, x) = Some(x) in reduce([1], None, w)"),
+            "Option<integer>"
+        );
+        fails("strcat([Some(1)])", "type mismatch").await;
+        fails("join([1], 1)", "type mismatch").await;
+        fails("to_integer(Some(1))", "type mismatch").await;
+        fails("split({a: 1}, \",\")", "type mismatch").await;
+        fails("array_includes({a: 1}, 1, 0)", "type mismatch").await;
+        fails("let id(x) = x in map({a: 1}, id)", "type mismatch").await;
+        assert_eq!(
+            show("to_string(Connector::Deny)").await,
+            r#""Connector::Deny""#
+        );
+        assert_eq!(
+            show("to_string(Connector::Static(\"a\"))").await,
+            r#""Connector::Static(\"a\")""#
+        );
+    }
+
+    #[tokio::test]
+    async fn unused_helpers_with_any_arguments() {
+        // never-called helpers are checked with `any`
+        assert_eq!(show("let f(x) = {a: x}.a in 1").await, "1");
+        assert_eq!(show("let f(x) = Some(x) in 1").await, "1");
+        assert_eq!(show("let f(x) = Connector::Pair((x, 1)) in 2").await, "2");
+        fails(
+            "let f(x) = Connector::Socks({server: x}) in 2",
+            "missing field 'port'",
+        )
+        .await;
+        // `any` where a record is expected is accepted and checked at run time
+        let env = env().with_global("a", Type::Any);
+        let g = [globals(), vec![Value::Integer(0)]].concat();
+        let e = eval_in("show_socks(a)", &env, &g).await.unwrap_err();
+        assert!(
+            e.contains("argument 1 of `show_socks`: expected SocksConfig"),
+            "{e}"
+        );
+        let rec = Value::record(vec![
+            ("server".into(), "x".into()),
+            ("port".into(), 1.into()),
+        ]);
+        let g = [globals(), vec![rec]].concat();
+        let v = eval_in("show_socks(a)", &env, &g).await.unwrap();
+        assert_eq!(v, Value::from(r#"{auth: None, port: 1, server: "x"}"#));
+        assert_eq!(eval_in("a.port", &env, &g).await, Ok(1.into()));
+        assert!(
+            eval_in("a.nope", &env, &g)
+                .await
+                .unwrap_err()
+                .contains("no field `nope`")
+        );
+    }
+
+    #[tokio::test]
+    async fn record_field_access_on_schemas() {
+        let env = Env::new().with_global("cfg", Type::Record(socks_def()));
+        let rec = Value::record(vec![
+            ("server".into(), "x".into()),
+            ("port".into(), 1.into()),
+            ("auth".into(), Value::option_none()),
+        ]);
+        assert_eq!(
+            eval_in("cfg.server", &env, std::slice::from_ref(&rec)).await,
+            Ok("x".into())
+        );
+        assert_eq!(
+            eval_in("cfg.auth", &env, std::slice::from_ref(&rec)).await,
+            Ok(Value::option_none())
+        );
+        let t = compile("cfg.auth", &env).unwrap();
+        assert_eq!(t.output_type().to_string(), "Option<Auth>");
+        let e = compile("cfg.nope", &env).unwrap_err();
+        assert!(
+            e.message()
+                .contains("SocksConfig has no field `nope` (fields: auth, port, server)"),
+            "{e}"
+        );
+        let open = Env::new().with_global(
+            "o",
+            Type::record(
+                RecordDef::new("Open")
+                    .with_field("a", Type::Integer)
+                    .with_allow_unknown(true),
+            ),
+        );
+        assert_eq!(compile("o.zzz", &open).unwrap().output_type(), &Type::Any);
+    }
+
+    #[tokio::test]
+    async fn const_types_are_exhaustive() {
+        // Const nodes only come from literals; each literal has its own type
+        assert_eq!(ty("1"), Type::Integer);
+        assert_eq!(ty("true"), Type::Boolean);
+        assert_eq!(ty("\"x\""), Type::String);
+        assert_eq!(ty("`x`"), Type::String);
+    }
+}
+
+// ---- match, exhaustiveness and top-level types ----
+
+mod matching {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn conn() -> Arc<EnumDef> {
+        static C: std::sync::OnceLock<Arc<EnumDef>> = std::sync::OnceLock::new();
+        C.get_or_init(|| {
+            Arc::new(
+                EnumDef::new("Connector")
+                    .with_unit_variant("Deny")
+                    .with_variant("Static", Type::String)
+                    .with_variant("Pair", Type::tuple_of(vec![Type::String, Type::Integer])),
+            )
+        })
+        .clone()
+    }
+
+    fn lit_enum() -> Arc<EnumDef> {
+        static C: std::sync::OnceLock<Arc<EnumDef>> = std::sync::OnceLock::new();
+        C.get_or_init(|| Arc::new(EnumDef::new("L").with_literal_variant("Static", Type::String)))
+            .clone()
+    }
+
+    fn env() -> Env {
+        Env::new()
+            .with_enum(conn())
+            .with_enum(lit_enum())
+            .with_global("s", Type::String)
+            .with_global("n", Type::Integer)
+            .with_global("any", Type::Any)
+            .with_global("never", Type::Never)
+            .with_global("opt", Type::option_of(Type::Integer))
+    }
+
+    fn globals() -> Vec<Value> {
+        vec![
+            "host".into(),
+            7.into(),
+            Value::Integer(5),
+            Value::Integer(5),
+            Value::option_some(3.into()),
+        ]
+    }
+
+    fn globals_with_any(v: Value) -> Vec<Value> {
+        let mut g = globals();
+        g[2] = v;
+        g
+    }
+
+    async fn run(src: &str) -> StdResult<Value, String> {
+        eval_in(src, &env(), &globals()).await
+    }
+
+    async fn show(src: &str) -> String {
+        match run(src).await {
+            Ok(v) => v.to_string(),
+            Err(e) => panic!("`{src}` failed: {e}"),
+        }
+    }
+
+    async fn fails(src: &str, want: &str) {
+        match run(src).await {
+            Ok(v) => panic!("`{src}`: expected an error containing {want:?}, got {v}"),
+            Err(e) => assert!(
+                e.contains(want),
+                "`{src}`: error {e:?} does not contain {want:?}"
+            ),
+        }
+    }
+
+    fn type_of(src: &str) -> String {
+        compile(src, &env())
+            .unwrap_or_else(|e| panic!("`{src}` failed to compile: {e}"))
+            .output_type()
+            .to_string()
+    }
+
+    // ---- patterns and evaluation ----
+
+    #[tokio::test]
+    async fn literal_patterns() {
+        assert_eq!(
+            show("match 2 { 1 => \"a\", 2 => \"b\", _ => \"c\" }").await,
+            "\"b\""
+        );
+        assert_eq!(
+            show("match 9 { 1 => \"a\", 2 => \"b\", _ => \"c\" }").await,
+            "\"c\""
+        );
+        assert_eq!(show("match -1 { -1 => 1, _ => 0 }").await, "1");
+        assert_eq!(
+            show("match 0 { -1 => 1, 0 => 2, 1 => 3, _ => 4 }").await,
+            "2"
+        );
+        assert_eq!(show("match n - 8 { -1 => 1, _ => 0 }").await, "1");
+        assert_eq!(show("match 0xff { 255 => 1, _ => 0 }").await, "1");
+        assert_eq!(show("match true { true => 1, false => 0 }").await, "1");
+        assert_eq!(show("match n == 8 { true => 1, false => 0 }").await, "0");
+        assert_eq!(
+            show("match \"x\" { \"x\" => 1, \"y\" => 2, _ => 3 }").await,
+            "1"
+        );
+        assert_eq!(show("match \"\" { \"\" => 1, _ => 2 }").await, "1");
+        assert_eq!(show("match \"é\" { \"é\" => 1, _ => 2 }").await, "1");
+        // a host global
+        assert_eq!(show("match s { \"host\" => 1, _ => 2 }").await, "1");
+        assert_eq!(show("match n { 7 => 1, _ => 2 }").await, "1");
+        // empty arms at the end are allowed with a trailing comma
+        assert_eq!(show("match 1 { _ => 2, }").await, "2");
+    }
+
+    #[tokio::test]
+    async fn binding_and_wildcard_patterns() {
+        assert_eq!(show("match 5 { x => x + 1 }").await, "6");
+        assert_eq!(show("match 5 { _ => 1 }").await, "1");
+        assert_eq!(show("match (1, 2) { (a, b) => a * 10 + b }").await, "12");
+        assert_eq!(show("match (1, 2) { (_, b) => b }").await, "2");
+        assert_eq!(
+            show("match (1, (2, 3)) { (a, (b, c)) => a + b + c }").await,
+            "6"
+        );
+        // bindings keep the value as it is
+        assert_eq!(show("match [1, 2] { a => a[1] }").await, "2");
+        assert_eq!(show("match {a: 1} { r => r.a }").await, "1");
+        // binding names shadow outer ones and the prelude (but None stays a constructor)
+        assert_eq!(show("let x = 100 in match 5 { x => x }").await, "5");
+        assert_eq!(show("match 5 { Some_ => Some_ }").await, "5");
+        assert_eq!(show("match None { None => 1, Some(_) => 2 }").await, "1");
+        assert_eq!(
+            show("let None = 5 in match Some(1) { None => 1, Some(_) => 2 }").await,
+            "2"
+        );
+        assert_eq!(show("match 5 { _x => _x }").await, "5");
+    }
+
+    #[tokio::test]
+    async fn option_patterns() {
+        assert_eq!(show("match Some(4) { Some(x) => x, None => 0 }").await, "4");
+        assert_eq!(show("match None { Some(x) => x, None => 0 }").await, "0");
+        assert_eq!(
+            show("match Some(4) { Option::Some(x) => x, Option::None => 0 }").await,
+            "4"
+        );
+        assert_eq!(
+            show("match opt { Some(3) => \"three\", Some(_) => \"other\", None => \"none\" }")
+                .await,
+            "\"three\""
+        );
+        assert_eq!(
+            show("match Some(Some(1)) { Some(Some(x)) => x, Some(None) => -1, None => -2 }").await,
+            "1"
+        );
+        assert_eq!(
+            show("match Some(None) { Some(Some(x)) => x, Some(None) => -1, None => -2 }").await,
+            "-1"
+        );
+        assert_eq!(
+            show("match Some(Some(Some(7))) { Some(Some(Some(x))) => x, _ => 0 }").await,
+            "7"
+        );
+        assert_eq!(
+            show("match Some((1, \"a\")) { Some((n, s)) => s, None => \"\" }").await,
+            "\"a\""
+        );
+        assert_eq!(
+            type_of("match opt { Some(x) => Some(x + 1), None => None }"),
+            "Option<integer>"
+        );
+        assert_eq!(type_of("match opt { Some(x) => x, None => 0 }"), "integer");
+    }
+
+    #[tokio::test]
+    async fn tuple_patterns() {
+        assert_eq!(show("match () { () => 1 }").await, "1");
+        assert_eq!(show("match (1,) { (x,) => x }").await, "1");
+        assert_eq!(show("match (1) { x => x }").await, "1");
+        assert_eq!(show("match (true, Some(1)) { (true, Some(x)) => x, (true, None) => 0, (false, _) => -1 }").await, "1");
+        assert_eq!(
+            show(
+                "match (false, None) { (true, Some(x)) => x, (true, None) => 0, (false, _) => -1 }"
+            )
+            .await,
+            "-1"
+        );
+        assert_eq!(
+            show("match (1, \"b\") { (1, \"a\") => 1, (1, \"b\") => 2, (_, _) => 3 }").await,
+            "2"
+        );
+        assert_eq!(
+            show("match ((1, 2), 3) { ((a, _), c) => a + c }").await,
+            "4"
+        );
+        assert_eq!(
+            show("match (1, 2, 3) { (a, b, c,) => a + b + c }").await,
+            "6"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_patterns() {
+        assert_eq!(
+            show("match {a: 1, b: \"x\"} { {a, b} => b }").await,
+            "\"x\""
+        );
+        assert_eq!(show("match {a: 1, b: \"x\"} { {a, ..} => a }").await, "1");
+        assert_eq!(
+            show("match {a: 1, b: \"x\"} { {b: y, ..} => y }").await,
+            "\"x\""
+        );
+        assert_eq!(
+            show("match {a: 1, b: \"x\"} { {a: 2, ..} => 0, {a: 1, b} => 10, _ => 20 }").await,
+            "10"
+        );
+        assert_eq!(show("match {a: 1, b: \"x\"} { {..} => 0 }").await, "0");
+        assert_eq!(show("match {} { {} => 1 }").await, "1");
+        assert_eq!(
+            show("match {a: {b: Some(2)}} { {a: {b: Some(x)}} => x, {a: {b: None}} => 0 }").await,
+            "2"
+        );
+        assert_eq!(
+            show("match {a: (1, 2)} { {a: (x, y)} => x + y }").await,
+            "3"
+        );
+        assert_eq!(show("match {a: 1} { {a: x} => x }").await, "1");
+        // keys that are reserved words
+        assert_eq!(
+            show("match {in: 1, match: 2} { {in: a, match: b} => a + b }").await,
+            "3"
+        );
+        assert_eq!(type_of("match {a: 1, b: \"x\"} { {a, b} => b }"), "string");
+    }
+
+    #[tokio::test]
+    async fn enum_patterns() {
+        let src = |v: &str| {
+            format!(
+                "match {v} {{ Connector::Deny => \"deny\", Connector::Static(s) => s, \
+                 Connector::Pair((h, p)) => h }}"
+            )
+        };
+        assert_eq!(show(&src("Connector::Deny")).await, "\"deny\"");
+        assert_eq!(show(&src("Connector::Static(\"a\")")).await, "\"a\"");
+        assert_eq!(show(&src("Connector::Pair((\"h\", 1))")).await, "\"h\"");
+        assert_eq!(
+            show("match Connector::Static(\"x\") { Connector::Static(\"y\") => 1, Connector::Static(_) => 2, _ => 3 }").await,
+            "2"
+        );
+        assert_eq!(
+            show("match Connector::Pair((\"h\", 9)) { Connector::Pair((_, 9)) => 1, _ => 2 }")
+                .await,
+            "1"
+        );
+        assert_eq!(
+            show("match Some(Connector::Deny) { Some(Connector::Deny) => 1, Some(_) => 2, None => 3 }").await,
+            "1"
+        );
+        assert_eq!(
+            show("match (Connector::Deny, 1) { (Connector::Deny, 1) => 1, (Connector::Deny, _) => 2, (_, _) => 3 }").await,
+            "1"
+        );
+        // enum names are in their own namespace
+        assert_eq!(
+            show("let Connector = 1 in match Connector::Deny { Connector::Deny => 5, _ => 6 }")
+                .await,
+            "5"
+        );
+    }
+
+    #[tokio::test]
+    async fn guards() {
+        let size = |n: i64| {
+            format!(
+                "match {n} {{ x if x > 100 => \"big\", x if x > 10 => \"mid\", 0 => \"zero\", _ => \"small\" }}"
+            )
+        };
+        assert_eq!(show(&size(500)).await, "\"big\"");
+        assert_eq!(show(&size(50)).await, "\"mid\"");
+        assert_eq!(show(&size(0)).await, "\"zero\"");
+        assert_eq!(show(&size(5)).await, "\"small\"");
+        // the guard may use outer and bound names
+        assert_eq!(
+            show("let k = 3 in match (1, 5) { (a, b) if a + b > k => a * b, _ => 0 }").await,
+            "5"
+        );
+        assert_eq!(show("match Some(5) { Some(x) if x > 9 => 1, Some(x) if x > 3 => 2, Some(_) => 3, None => 4 }").await, "2");
+        // a guarded arm does not make the match exhaustive
+        fails("match 1 { x if x > 0 => 1 }", "non-exhaustive match").await;
+        fails(
+            "match Some(1) { Some(x) if x > 0 => 1, None => 2 }",
+            "missing: Some(_)",
+        )
+        .await;
+        fails(
+            "match 1 { x if 1 => 1, _ => 2 }",
+            "match guard type integer is not a Boolean",
+        )
+        .await;
+        // guards are evaluated only when the pattern matched
+        assert_eq!(
+            show("match None { Some(x) if x / 0 > 1 => 1, _ => 2 }").await,
+            "2"
+        );
+        fails(
+            "match Some(1) { Some(x) if x / 0 > 1 => 1, _ => 2 }",
+            "division by zero",
+        )
+        .await;
+        // a guarded arm can still be unreachable
+        fails(
+            "match 1 { _ => 1, 2 if true => 2 }",
+            "unreachable match arm",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn arm_bodies_and_scopes() {
+        assert_eq!(show("match 1 { x => match 2 { y => x + y } }").await, "3");
+        assert_eq!(show("match 1 { x => match 2 { x => x } }").await, "2");
+        assert_eq!(
+            show("match (1, 2) { (a, b) => let c = a + b in c * 2 }").await,
+            "6"
+        );
+        assert_eq!(
+            show("let k = 100; f(a) = match a { (x, y) => let z = x + y + k in z } in f((1, 2))")
+                .await,
+            "103"
+        );
+        assert_eq!(
+            show("let f(a) = match a { Some(x) => x, None => 0 } in f(Some(4)) + f(None)").await,
+            "4"
+        );
+        // match inside arguments, templates and operators
+        assert_eq!(show("1 + (match 2 { x => x }) * 3").await, "7");
+        assert_eq!(show("`v=${match 2 { x => x }}`").await, "\"v=2\"");
+        assert_eq!(
+            show("[match 1 { x => x }, match 2 { x => x }]").await,
+            "[1,2]"
+        );
+        assert_eq!(
+            show("if match true { true => false, false => true } then 1 else 2").await,
+            "2"
+        );
+        // patterns of one arm do not leak into the next
+        fails("match 1 { x => 1, y => x }", "\"x\" is undefined").await;
+        // a function of the let in a guard and body
+        assert_eq!(
+            show("let dbl(x) = x * 2 in match 3 { x if dbl(x) > 5 => dbl(x), _ => 0 }").await,
+            "6"
+        );
+        // several variables in one arm
+        assert_eq!(
+            show("match (1, (2, Some(3))) { (a, (b, Some(c))) => a * 100 + b * 10 + c, _ => 0 }")
+                .await,
+            "123"
+        );
+    }
+
+    #[tokio::test]
+    async fn closures_capture_pattern_variables() {
+        assert_eq!(
+            show("(match (10, 1) { (x, y) => (let add(z) = x + y + z in add) })(5)").await,
+            "16"
+        );
+        assert_eq!(
+            show("let f = match (10, 2) { (x, y) => (let add(z) = x + y + z in add) } in f(5)")
+                .await,
+            "17"
+        );
+        assert_eq!(
+            show("match 3 { x => (let sq() = x * x in sq()) }").await,
+            "9"
+        );
+        assert_eq!(
+            show("let mk(o) = match o { Some(x) => (let add(y) = x + y in add), None => (let loop(y) = loop(y) in loop(0)) } in mk(Some(10))(5)").await,
+            "15"
+        );
+        // the escaped closure still sees its variables after the match is done
+        assert_eq!(
+            show("let adders = map([1, 2, 3], (let mk(k) = match k { x => (let f(y) = x * 10 + y in f) } in mk)) in map(adders, (let ap(f) = f(1) in ap))").await,
+            "[11,21,31]"
+        );
+        // closure created in a guard
+        assert_eq!(
+            show("match 4 { x if (let big(y) = y > 3 in big)(x) => 1, _ => 0 }").await,
+            "1"
+        );
+        // a closure over a variable of an outer arm
+        assert_eq!(
+            show("match 1 { a => match 2 { b => (let f(c) = a * 100 + b * 10 + c in f)(3) } }")
+                .await,
+            "123"
+        );
+    }
+
+    #[test]
+    fn arm_attempts_cost_steps() {
+        let prog = |src: &str| compile(src, &env()).unwrap();
+        let steps = |src: &str| {
+            let p = prog(src);
+            let (v, steps) = futures_block(p.eval_counting(&globals(), EvalLimits::default()));
+            v.unwrap();
+            steps
+        };
+        let first = steps("match 1 { 1 => 0, 2 => 0, 3 => 0, 4 => 0, 5 => 0, _ => 0 }");
+        let last = steps("match 9 { 1 => 0, 2 => 0, 3 => 0, 4 => 0, 5 => 0, _ => 0 }");
+        assert_eq!(last - first, 5, "{first} {last}");
+        // a budget error inside the arms
+        let p = prog("match 9 { 1 => 0, 2 => 0, 3 => 0, 4 => 0, 5 => 0, _ => 0 }");
+        let e = futures_block(p.eval_with_limits(
+            &globals(),
+            EvalLimits {
+                max_depth: 256,
+                max_steps: 3,
+            },
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("step budget exceeded"), "{e}");
+    }
+
+    fn futures_block<F: std::future::Future>(f: F) -> F::Output {
+        rt().block_on(f)
+    }
+
+    // ---- type checking ----
+
+    #[tokio::test]
+    async fn result_types() {
+        assert_eq!(type_of("match 1 { _ => 1 }"), "integer");
+        assert_eq!(type_of("match 1 { 1 => 1, _ => 2 }"), "integer");
+        assert_eq!(
+            type_of("match 1 { 1 => Some(1), _ => None }"),
+            "Option<integer>"
+        );
+        assert_eq!(
+            type_of("match 1 { 1 => None, _ => Some(1) }"),
+            "Option<integer>"
+        );
+        assert_eq!(type_of("match 1 { 1 => [], _ => [1] }"), "[integer]");
+        assert_eq!(
+            type_of("match 1 { 1 => {a: 1}, _ => {a: 2} }"),
+            "{a: integer}"
+        );
+        assert_eq!(
+            type_of("match Some(1) { Some(x) => (x, \"a\"), None => (0, \"b\") }"),
+            "(integer,string)"
+        );
+        assert_eq!(
+            type_of("match n { 1 => Connector::Deny, _ => Connector::Static(\"x\") }"),
+            "Connector"
+        );
+        assert_eq!(type_of("match opt { Some(x) => x, None => 0 }"), "integer");
+        // bindings keep their type, including host objects through `any`
+        assert_eq!(type_of("match (1, \"a\") { (x, y) => y }"), "string");
+        fails(
+            "match 1 { 1 => 1, _ => \"a\" }",
+            "match arms must have the same type: integer and string",
+        )
+        .await;
+        fails(
+            "match 1 { 1 => [1], _ => [\"a\"] }",
+            "match arms must have the same type",
+        )
+        .await;
+        fails("match 1 { x => x, } + 1 + match", "expected").await;
+    }
+
+    #[tokio::test]
+    async fn pattern_type_errors() {
+        fails(
+            "match 1 { \"a\" => 1, _ => 2 }",
+            "a string pattern cannot match a value of type integer",
+        )
+        .await;
+        fails(
+            "match 1 { true => 1, _ => 2 }",
+            "a boolean pattern cannot match a value of type integer",
+        )
+        .await;
+        fails(
+            "match \"a\" { 1 => 1, _ => 2 }",
+            "an integer pattern cannot match a value of type string",
+        )
+        .await;
+        fails(
+            "match 1 { None => 1, _ => 2 }",
+            "`None` cannot match a value of type integer",
+        )
+        .await;
+        fails(
+            "match 1 { Some(x) => 1, _ => 2 }",
+            "`Some(..)` cannot match a value of type integer",
+        )
+        .await;
+        fails(
+            "match 1 { (a, b) => 1 }",
+            "a tuple pattern of 2 elements cannot match a value of type integer",
+        )
+        .await;
+        fails(
+            "match (1, 2) { (a, b, c) => 1 }",
+            "a tuple pattern of 3 elements cannot match",
+        )
+        .await;
+        fails(
+            "match (1, 2) { (a, 1) => 1, (a, \"x\") => 2, _ => 3 }",
+            "a string pattern cannot match a value of type integer",
+        )
+        .await;
+        fails(
+            "match 1 { {a} => 1 }",
+            "a record pattern cannot match a value of type integer",
+        )
+        .await;
+        fails(
+            "match {a: 1} { {b, ..} => 1 }",
+            "has no field `b` (fields: a)",
+        )
+        .await;
+        fails(
+            "match {a: 1, b: 2} { {a} => 1 }",
+            "does not list the fields b",
+        )
+        .await;
+        fails(
+            "match {a: 1, b: 2, c: 3} { {a} => 1 }",
+            "does not list the fields b, c",
+        )
+        .await;
+        fails(
+            "match Connector::Deny { L::Static(x) => 1, _ => 2 }",
+            "a pattern of enum `L` cannot match a value of type Connector",
+        )
+        .await;
+        fails(
+            "match 1 { Connector::Deny => 1, _ => 2 }",
+            "pattern of enum `Connector` cannot match a value of type integer",
+        )
+        .await;
+        fails(
+            "match Connector::Deny { Connector::Nope => 1, _ => 2 }",
+            "enum `Connector` has no variant `Nope`",
+        )
+        .await;
+        fails(
+            "match Connector::Deny { Connector::Deny(x) => 1, _ => 2 }",
+            "`Connector::Deny` takes no payload",
+        )
+        .await;
+        fails(
+            "match Connector::Deny { Connector::Static => 1, _ => 2 }",
+            "has a payload of type string; write `Connector::Static(p)`",
+        )
+        .await;
+        fails(
+            "match Connector::Deny { Nope::X => 1, _ => 2 }",
+            "unknown enum `Nope`",
+        )
+        .await;
+        fails(
+            "match Connector::Static(\"a\") { Connector::Static(1) => 1, _ => 2 }",
+            "an integer pattern cannot match a value of type string",
+        )
+        .await;
+        fails(
+            "match Some(1) { Some => 1, _ => 2 }",
+            "`Some` is a constructor and needs an argument",
+        )
+        .await;
+        fails(
+            "match Some(1) { None(x) => 1, _ => 2 }",
+            "`None` takes no argument",
+        )
+        .await;
+        fails(
+            "match Some(1) { Option::None(x) => 1, _ => 2 }",
+            "`Option::None` takes no argument",
+        )
+        .await;
+        fails(
+            "match Some(1) { Option::Some => 1, _ => 2 }",
+            "`Option::Some` needs an argument",
+        )
+        .await;
+        fails(
+            "match Some(1) { Option::Other => 1, _ => 2 }",
+            "enum `Option` has no variant `Other`",
+        )
+        .await;
+        fails(
+            "match Some(1) { Foo(x) => 1, _ => 2 }",
+            "unknown constructor `Foo`",
+        )
+        .await;
+        fails(
+            "match (1, 2) { (x, x) => 1 }",
+            "variable `x` is bound more than once",
+        )
+        .await;
+        fails(
+            "match Some((1, 2)) { Some((a, (b, a))) => 1, _ => 2 }",
+            "variable `a` is bound more than once",
+        )
+        .await;
+        fails(
+            "match {a: 1, b: 2} { {a: x, b: x} => 1 }",
+            "variable `x` is bound more than once",
+        )
+        .await;
+        fails("match request { r => 1 }", "\"request\" is undefined").await;
+        // the same name in different arms is fine
+        assert_eq!(show("match 1 { 1 => 0, x => x }").await, "0");
+        assert_eq!(
+            show("match (Some(1), None) { (Some(x), None) => x, (None, Some(x)) => x, _ => 0 }")
+                .await,
+            "1"
+        );
+    }
+
+    // ---- exhaustiveness ----
+
+    #[tokio::test]
+    async fn non_exhaustive_matches_report_a_witness() {
+        fails(
+            "match Connector::Deny { Connector::Deny => 1, Connector::Static(_) => 2 }",
+            "non-exhaustive match, missing: Connector::Pair(_)",
+        )
+        .await;
+        fails(
+            "match Connector::Deny { Connector::Static(_) => 2, Connector::Pair(_) => 3 }",
+            "missing: Connector::Deny",
+        )
+        .await;
+        fails("match Some(1) { Some(_) => 1 }", "missing: None").await;
+        fails("match Some(1) { None => 1 }", "missing: Some(_)").await;
+        fails(
+            "match Some(Some(1)) { Some(Some(_)) => 1, None => 2 }",
+            "missing: Some(None)",
+        )
+        .await;
+        fails("match true { true => 1 }", "missing: false").await;
+        fails("match true { false => 1 }", "missing: true").await;
+        fails("match 1 { 1 => 1 }", "missing: _").await;
+        fails("match 1 { 1 => 1, 2 => 2 }", "non-exhaustive match").await;
+        fails("match \"a\" { \"a\" => 1 }", "missing: _").await;
+        fails("match 1 {}", "non-exhaustive match, missing: _").await;
+        fails(
+            "match (true, Some(1)) { (true, Some(_)) => 1, (false, _) => 2 }",
+            "missing: (true, None)",
+        )
+        .await;
+        fails(
+            "match (true, true) { (true, true) => 1, (false, false) => 2 }",
+            "missing: (true, false)",
+        )
+        .await;
+        fails(
+            "match (true, true) { (true, _) => 1 }",
+            "missing: (false, _)",
+        )
+        .await;
+        fails(
+            "match (Some(1), Some(2)) { (Some(_), None) => 1, (None, _) => 2 }",
+            "missing: (Some(_), Some(_))",
+        )
+        .await;
+        fails("match {a: true, b: 1} { {a: true, ..} => 1 }", "a: false").await;
+        fails("match {a: Some(1)} { {a: Some(_)} => 1 }", "{ a: None }").await;
+        fails("match (1, true) { (_, true) => 1 }", "missing: (_, false)").await;
+        fails("match [1] { x if true => 1 }", "missing: _").await;
+        // exhaustive
+        assert_eq!(
+            show(
+                "match (true, Some(1)) { (true, Some(_)) => 1, (true, None) => 2, (false, _) => 3 }"
+            )
+            .await,
+            "1"
+        );
+        assert_eq!(
+            show("match (true, false) { (true, true) => 1, (true, false) => 2, (false, _) => 3 }")
+                .await,
+            "2"
+        );
+        assert_eq!(
+            show("match Some(Some(1)) { Some(Some(_)) => 1, Some(None) => 2, None => 3 }").await,
+            "1"
+        );
+        assert_eq!(
+            show("match {a: true, b: false} { {a: true, b} => 1, {a: false, ..} => 2 }").await,
+            "1"
+        );
+        assert_eq!(show("match () { _ => 1 }").await, "1");
+        assert_eq!(show("match (1, 2) { (_, _) => 1 }").await, "1");
+    }
+
+    #[tokio::test]
+    async fn unreachable_arms_are_errors() {
+        let unreachable = "unreachable match arm";
+        fails(
+            "match None { None => 1, None => 2, Some(_) => 3 }",
+            unreachable,
+        )
+        .await;
+        fails(
+            "match Some(1) { Some(_) => 1, Some(1) => 2, None => 3 }",
+            unreachable,
+        )
+        .await;
+        fails(
+            "match (true, true) { (true, _) => 1, (true, false) => 2, (false, _) => 3 }",
+            unreachable,
+        )
+        .await;
+        fails(
+            "match (true, Some(1)) { (true, Some(_)) => 1, (true, Some(5)) => 2, _ => 3 }",
+            unreachable,
+        )
+        .await;
+        fails("match 1 { _ => 1, 2 => 3 }", unreachable).await;
+        fails("match 1 { x => 1, 2 => 3 }", unreachable).await;
+        fails("match 1 { 1 => 1, 1 => 2, _ => 3 }", unreachable).await;
+        fails(
+            "match \"a\" { \"a\" => 1, \"a\" => 2, _ => 3 }",
+            unreachable,
+        )
+        .await;
+        fails("match true { true => 1, false => 2, _ => 3 }", unreachable).await;
+        fails(
+            "match Some(1) { Some(_) => 1, None => 2, _ => 3 }",
+            unreachable,
+        )
+        .await;
+        fails(
+            "match Connector::Deny { Connector::Deny => 1, Connector::Deny => 2, _ => 3 }",
+            unreachable,
+        )
+        .await;
+        fails("match Connector::Static(\"a\") { Connector::Static(_) => 1, Connector::Static(\"a\") => 2, _ => 3 }", unreachable).await;
+        fails(
+            "match {a: 1, b: 2} { {a, ..} => 1, {a, b} => 2 }",
+            unreachable,
+        )
+        .await;
+        fails(
+            "match {a: 1, b: 2} { {..} => 1, {a: 1, ..} => 2 }",
+            unreachable,
+        )
+        .await;
+        fails("match (1, 2) { (_, _) => 1, (1, _) => 2 }", unreachable).await;
+        fails(
+            "match Some(Some(1)) { Some(_) => 1, Some(Some(_)) => 2, None => 3 }",
+            unreachable,
+        )
+        .await;
+        fails("match Some(Some(1)) { Some(Some(_)) => 1, Some(None) => 2, None => 3, Some(Some(1)) => 4 }", unreachable).await;
+        // a guard before makes the later arm reachable
+        assert_eq!(
+            show("match Some(1) { Some(x) if x > 5 => 1, Some(_) => 2, None => 3 }").await,
+            "2"
+        );
+        assert_eq!(
+            show("match 1 { 1 if false => 1, 1 => 2, _ => 3 }").await,
+            "2"
+        );
+        // the position of the error is the pattern
+        let e = compile("match 1 {\n  _ => 1,\n  2 => 3\n}", &env()).unwrap_err();
+        assert_eq!((e.line(), e.column()), (3, 3), "{e}");
+    }
+
+    #[tokio::test]
+    async fn exhaustiveness_work_is_bounded() {
+        // many unguarded tuple arms over booleans: each row is cheap
+        let cols = 16;
+        let mut arms = Vec::new();
+        for i in 0..cols {
+            let mut t = vec!["_"; cols];
+            t[i] = "true";
+            arms.push(format!("({}) => {i}", t.join(", ")));
+        }
+        arms.push(format!("({}) => 99", vec!["_"; cols].join(", ")));
+        let src = format!(
+            "match ({}) {{ {} }}",
+            vec!["true"; cols].join(", "),
+            arms.join(", ")
+        );
+        // exhaustive thanks to the catch-all; the analysis stays tractable
+        let r = run(&src).await;
+        assert!(r.is_ok() || r.unwrap_err().contains("too complex"));
+        // a very wide tuple is rejected, not a stack overflow
+        let wide = 3000;
+        let src = format!(
+            "match ({}) {{ ({}) => 1 }}",
+            vec!["1"; wide].join(", "),
+            vec!["_"; wide].join(", ")
+        );
+        let r = run(&src).await;
+        let msg = r.err().unwrap_or_default();
+        assert!(
+            msg.is_empty() || msg.contains("too complex") || msg.contains("type too large"),
+            "{msg}"
+        );
+    }
+
+    // ---- any and never ----
+
+    #[tokio::test]
+    async fn uncalled_functions_with_any_arguments() {
+        assert_eq!(
+            show("let f(o) = match o { Some(v) => v, None => 0 } in 1").await,
+            "1"
+        );
+        assert_eq!(show("let f(o) = match o { Connector::Deny => 1, Connector::Static(_) => 2, Connector::Pair(_) => 3 } in 1").await, "1");
+        assert_eq!(
+            show("let f(o) = match o { true => 1, false => 2 } in 1").await,
+            "1"
+        );
+        assert_eq!(
+            show("let f(o) = match o { 1 => 1, _ => 2 } in 1").await,
+            "1"
+        );
+        assert_eq!(
+            show("let f(o) = match o { \"a\" => 1, x => 2 } in 1").await,
+            "1"
+        );
+        assert_eq!(show("let f(o) = match o { x => 1 } in 1").await, "1");
+        assert_eq!(show("let f(o) = match o { _ => 1 } in 1").await, "1");
+        assert_eq!(show("let f(o) = match o { (a, b) => a } in 1").await, "1");
+        assert_eq!(show("let f(o) = match o { {a, ..} => a } in 1").await, "1");
+        assert_eq!(show("let f(o) = match o { Some(Some(1)) => 1, Some(Some(_)) => 2, Some(None) => 3, None => 4 } in 1").await, "1");
+        assert_eq!(
+            show("let f(o) = match o { Option::Some(x) => x, Option::None => 0 } in 1").await,
+            "1"
+        );
+        // exhaustiveness and reachability apply to `any` too
+        fails("let f(o) = match o { Some(_) => 1 } in 1", "missing: None").await;
+        fails(
+            "let f(o) = match o { Connector::Deny => 1 } in 1",
+            "missing: Connector::Static(_)",
+        )
+        .await;
+        fails("let f(o) = match o { true => 1 } in 1", "missing: false").await;
+        fails("let f(o) = match o { 1 => 1 } in 1", "missing: _").await;
+        fails("let f(o) = match o { \"a\" => 1 } in 1", "missing: _").await;
+        fails(
+            "let f(o) = match o { None => 1, None => 2, Some(_) => 3 } in 1",
+            "unreachable match arm",
+        )
+        .await;
+        fails(
+            "let f(o) = match o { x => 1, 2 => 2 } in 1",
+            "unreachable match arm",
+        )
+        .await;
+        fails("let f(o) = match o {} in 1", "non-exhaustive match").await;
+        // a function that is called is checked with its real argument types
+        assert_eq!(
+            show("let f(o) = match o { Some(v) => v, None => 0 } in f(Some(4))").await,
+            "4"
+        );
+        fails(
+            "let f(o) = match o { Some(v) => v, None => 0 } in f(5)",
+            "`Some(..)` cannot match a value of type integer",
+        )
+        .await;
+        fails(
+            "let f(o) = match o { 1 => 1, _ => 2 } in f(\"a\")",
+            "an integer pattern cannot match a value of type string",
+        )
+        .await;
+        // and a function used with several argument types
+        assert_eq!(
+            show("let f(o) = match o { Some(v) => v, None => 0 } in f(Some(1)) + f(None)").await,
+            "1"
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_constructor_families_are_errors() {
+        let inc = "match patterns have incompatible types";
+        fails(
+            "let f(o) = match o { Some(1) => 1, \"x\" => 2, _ => 3 } in 1",
+            inc,
+        )
+        .await;
+        fails(
+            "let f(o) = match o { Some(1) => 1, 5 => 2, _ => 3 } in 1",
+            inc,
+        )
+        .await;
+        fails("let f(o) = match o { true => 1, 5 => 2, _ => 3 } in 1", inc).await;
+        fails(
+            "let f(o) = match o { None => 1, Connector::Deny => 2, _ => 3 } in 1",
+            inc,
+        )
+        .await;
+        fails(
+            "let f(o) = match o { Connector::Deny => 1, L::Static(_) => 2, _ => 3 } in 1",
+            inc,
+        )
+        .await;
+        fails(
+            "let f(o) = match o { (a, b) => 1, (a, b, c) => 2, _ => 3 } in 1",
+            inc,
+        )
+        .await;
+        fails(
+            "let f(o) = match o { (a, b) => 1, {a, ..} => 2, _ => 3 } in 1",
+            inc,
+        )
+        .await;
+        fails(
+            "let f(o) = match o { (Some(1), true) => 1, (\"a\", false) => 2, _ => 3 } in 1",
+            inc,
+        )
+        .await;
+        // mixed even when guarded
+        fails(
+            "let f(o) = match o { 1 if true => 1, \"a\" if true => 2, _ => 3 } in 1",
+            inc,
+        )
+        .await;
+        // the wildcard is compatible with everything
+        assert_eq!(
+            show("let f(o) = match o { 1 => 1, x => 2 } in 1").await,
+            "1"
+        );
+    }
+
+    #[tokio::test]
+    async fn any_scrutinee_is_checked_at_run_time() {
+        let env = env();
+        let run_any = |src: &'static str, v: Value| {
+            let env = env.clone();
+            async move { eval_in(src, &env, &globals_with_any(v)).await }
+        };
+        let some = "match any { Some(x) => 1, None => 2 }";
+        assert_eq!(
+            run_any(some, Value::option_some(1.into())).await,
+            Ok(1.into())
+        );
+        assert_eq!(run_any(some, Value::option_none()).await, Ok(2.into()));
+        let e = run_any(some, 5.into()).await.unwrap_err();
+        assert!(
+            e.contains("match scrutinee is 5, but its patterns need a value of type Option<any>"),
+            "{e}"
+        );
+        let e = run_any(some, "x".into()).await.unwrap_err();
+        assert!(
+            e.contains("patterns need a value of type Option<any>"),
+            "{e}"
+        );
+        let ints = "match any { 1 => \"one\", _ => \"other\" }";
+        assert_eq!(run_any(ints, 1.into()).await, Ok("one".into()));
+        assert_eq!(run_any(ints, 2.into()).await, Ok("other".into()));
+        // the wildcard arm takes a value of another type
+        assert_eq!(run_any(ints, "x".into()).await, Ok("other".into()));
+        let bools = "match any { true => 1, false => 2 }";
+        assert_eq!(run_any(bools, true.into()).await, Ok(1.into()));
+        assert!(
+            run_any(bools, 1.into())
+                .await
+                .unwrap_err()
+                .contains("type boolean")
+        );
+        let en = "match any { Connector::Deny => 1, Connector::Static(s) => 2, Connector::Pair(_) => 3 }";
+        assert!(
+            run_any(en, 1.into())
+                .await
+                .unwrap_err()
+                .contains("type Connector")
+        );
+        let deny = Value::variant_of(&conn(), "Deny", None).unwrap();
+        assert_eq!(run_any(en, deny).await, Ok(1.into()));
+        let pair = Value::variant_of(
+            &conn(),
+            "Pair",
+            Some(Value::tuple(vec!["a".into(), 1.into()])),
+        )
+        .unwrap();
+        assert_eq!(run_any(en, pair).await, Ok(3.into()));
+        let tup = "match any { (a, b) => a }";
+        assert_eq!(
+            run_any(tup, Value::tuple(vec![1.into(), 2.into()])).await,
+            Ok(1.into())
+        );
+        assert!(
+            run_any(tup, Value::tuple(vec![1.into()]))
+                .await
+                .unwrap_err()
+                .contains("type (any,any)")
+        );
+        let rec = "match any { {a, ..} => a }";
+        let r = Value::record(vec![("a".into(), 7.into())]);
+        assert_eq!(run_any(rec, r).await, Ok(7.into()));
+        let r = Value::record(vec![("b".into(), 7.into())]);
+        assert!(run_any(rec, r).await.is_err());
+        // only wildcards and bindings: no constraint
+        assert_eq!(
+            run_any("match any { x => 1 }", 5.into()).await,
+            Ok(1.into())
+        );
+        // a nested position that is `any` is checked as it is matched
+        let nested = "match any { Some(Some(1)) => 1, Some(_) => 2, None => 3 }";
+        assert_eq!(
+            run_any(nested, Value::option_some(Value::option_some(1.into()))).await,
+            Ok(1.into())
+        );
+        assert!(
+            run_any(nested, Value::option_some(5.into()))
+                .await
+                .unwrap_err()
+                .contains("cannot match 5 against an option pattern")
+        );
+        // a function through `any` arguments (checked with the actual type per call)
+        let f = "let f(o) = match o { Some(v) => v, None => 0 } in f(any)";
+        assert_eq!(run_any(f, Value::option_some(9.into())).await, Ok(9.into()));
+        assert!(run_any(f, 9.into()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn never_scrutinee() {
+        // an expression that never produces a value: no exhaustiveness check
+        assert!(compile("let f(x) = f(x) in match f(1) {}", &env()).is_ok());
+        assert!(compile("let f(x) = f(x) in match f(1) { 1 => 1 }", &env()).is_ok());
+        assert!(compile("let f(x) = f(x) in match f(1) { Some(x) => x }", &env()).is_ok());
+        assert_eq!(
+            compile("let f(x) = f(x) in match f(1) {}", &env())
+                .unwrap()
+                .output_type(),
+            &Type::Never
+        );
+        // arms of a `never` scrutinee are still checked inside
+        fails(
+            "let f(x) = f(x) in match f(1) { x => y }",
+            "\"y\" is undefined",
+        )
+        .await;
+        // at run time no arm matches
+        let e = run("match never {}").await.unwrap_err();
+        assert!(e.contains("no arm matched for 5"), "{e}");
+        let e = run("match never { 1 => 1 }").await.unwrap_err();
+        assert!(e.contains("no arm matched for 5"), "{e}");
+        assert_eq!(run("match never { 5 => 1 }").await, Ok(1.into()));
+        // an arm whose body never returns joins with any type
+        assert_eq!(
+            type_of("let f(x) = f(x) in match 1 { 1 => f(1), _ => 2 }"),
+            "integer"
+        );
+    }
+
+    #[tokio::test]
+    async fn pattern_errors_are_runtime_errors_on_any() {
+        let env = env();
+        let run_any = |src: &'static str, v: Value| {
+            let env = env.clone();
+            async move { eval_in(src, &env, &globals_with_any(v)).await }
+        };
+        // record without the field
+        let e = run_any(
+            "match any { {a: 1, b: _} => 1, _ => 2 }",
+            Value::record(vec![("a".into(), 1.into())]),
+        )
+        .await;
+        assert!(e.unwrap_err().contains("record has no field `b`"));
+        let e = run_any(
+            "match any { (1, x) => 1, _ => 2 }",
+            Value::tuple(vec!["s".into(), 1.into()]),
+        )
+        .await;
+        assert!(
+            e.unwrap_err()
+                .contains("cannot match \"s\" against an integer pattern")
+        );
+    }
+
+    #[tokio::test]
+    async fn host_objects_as_scrutinees() {
+        let env = request_env();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let g = [request(&gets)];
+        let run = |src: &'static str| {
+            let env = env.clone();
+            let g = g.clone();
+            async move { eval_in(src, &env, &g).await }
+        };
+        // an object with a value matches like its value
+        assert_eq!(
+            run("match request.target { \"example.com:443\" => 1, _ => 2 }").await,
+            Ok(1.into())
+        );
+        assert_eq!(
+            run("match request.target { \"x:1\" => 1, _ => 2 }").await,
+            Ok(2.into())
+        );
+        assert_eq!(
+            run("match (request.target, 1) { (\"example.com:443\", 1) => 1, _ => 2 }").await,
+            Ok(1.into())
+        );
+        assert_eq!(run("match Some(request.target) { Some(\"example.com:443\") => 1, Some(_) => 2, None => 3 }").await, Ok(1.into()));
+        // a binding keeps the object, so its fields can be read
+        assert_eq!(
+            run("match request.target { t => t.port }").await,
+            Ok(443.into())
+        );
+        assert_eq!(
+            run("match request.target { \"example.com:443\" => 0, t => t.port }").await,
+            Ok(0.into())
+        );
+        assert_eq!(
+            run("match (request.target, 1) { (t, _) => t.host }").await,
+            Ok("example.com".into())
+        );
+        assert_eq!(
+            run("match request { r => r.listener }").await,
+            Ok("http".into())
+        );
+        assert_eq!(
+            run("match request { r if r.listener == \"http\" => 1, _ => 2 }").await,
+            Ok(1.into())
+        );
+        // an object without a value cannot be matched by a literal
+        let e = compile("match request { \"x\" => 1, _ => 2 }", &env).unwrap_err();
+        assert!(
+            e.message()
+                .contains("a string pattern cannot match a value of type request"),
+            "{e}"
+        );
+        let e = compile("match request.target { 1 => 1, _ => 2 }", &env).unwrap_err();
+        assert!(
+            e.message()
+                .contains("an integer pattern cannot match a value of type string"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn deep_patterns_are_stack_safe_at_run_time() {
+        on_small_stack(|| {
+            rt().block_on(async {
+                let k = 200;
+                let value = format!("{}1{}", "Some(".repeat(k), ")".repeat(k));
+                let pat = format!("{}x{}", "Some(".repeat(k), ")".repeat(k));
+                let src = format!("match {value} {{ {pat} => x, _ => 0 }}");
+                assert_eq!(eval(&src).await, Ok(1.into()));
+                // nested matches in the arms use as many eval frames as `if`
+                let nested = format!(
+                    "{}1{}",
+                    "match 1 { x => ".repeat(MAX_EVAL_DEPTH / 2 - 10),
+                    " }".repeat(MAX_EVAL_DEPTH / 2 - 10)
+                );
+                assert_eq!(eval(&nested).await, Ok(1.into()));
+                let too_deep = format!(
+                    "{}1{}",
+                    "match 1 { x => ".repeat(MAX_EVAL_DEPTH + 10),
+                    " }".repeat(MAX_EVAL_DEPTH + 10)
+                );
+                assert!(eval(&too_deep).await.is_err());
+                // a long list of arms
+                let arms: Vec<String> = (0..2000).map(|i| format!("{i} => {i}")).collect();
+                let src = format!("match 1999 {{ {}, _ => -1 }}", arms.join(", "));
+                assert_eq!(eval(&src).await, Ok(1999.into()));
+            })
+        });
+    }
+
+    // ---- reserved word and compatibility ----
+
+    #[tokio::test]
+    async fn match_as_a_field_name() {
+        assert_eq!(show("{match: 1}.match").await, "1");
+        assert_eq!(show("match {match: 1} { {match: m} => m }").await, "1");
+        let e = compile("{match}", &env()).unwrap_err();
+        assert!(
+            e.is_syntax_error() && e.message().contains("reserved word 'match'"),
+            "{e}"
+        );
+        assert!(compile("let match = 1 in match", &env()).is_err());
+    }
+
+    // ---- literal_only through match ----
+
+    #[tokio::test]
+    async fn literal_slots_see_through_match() {
+        let p = compile(
+            "L::Static(match n { 1 => \"a\", 2 => (if s == \"x\" then \"b\" else \"c\"), _ => \"d\" })",
+            &env(),
+        )
+        .unwrap();
+        let lits = p.referenced_literals("L", "Static", None).unwrap();
+        let want: BTreeSet<Arc<str>> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|s| Arc::<str>::from(*s))
+            .collect();
+        assert_eq!(lits, &want);
+        // through a let binding and with bindings in the arms
+        let p = compile(
+            "let v = match (n, 1) { (1, _) => \"a\", (_, y) => \"b\" } in L::Static(v)",
+            &env(),
+        )
+        .unwrap();
+        assert_eq!(p.referenced_literals("L", "Static", None).unwrap().len(), 2);
+        // an arm that is not a literal is rejected
+        fails(
+            "L::Static(match n { 1 => \"a\", _ => s })",
+            "must be a string literal",
+        )
+        .await;
+        fails(
+            "L::Static(match n { 1 => \"a\", _ => `x${s}` })",
+            "must be a string literal",
+        )
+        .await;
+        fails(
+            "L::Static(match Some(\"q\") { Some(v) => v, None => \"b\" })",
+            "must be a string literal",
+        )
+        .await;
+        // an arm may use an outer let slot that is a literal
+        let p = compile(
+            "let k = \"z\" in L::Static(match n { 1 => k, _ => \"b\" })",
+            &env(),
+        )
+        .unwrap();
+        assert_eq!(p.referenced_literals("L", "Static", None).unwrap().len(), 2);
+        // an arm that binds variables
+        let p = compile("L::Static(match n { x => \"deep\" })", &env()).unwrap();
+        assert!(
+            p.referenced_literals("L", "Static", None)
+                .unwrap()
+                .contains("deep")
+        );
+        // a never-called function with a match is checked for literals too
+        let p = compile(
+            "let f(o) = L::Static(match o { true => \"t\", false => \"f\" }) in 1",
+            &env(),
+        )
+        .unwrap();
+        assert_eq!(p.referenced_literals("L", "Static", None).unwrap().len(), 2);
+    }
+}
+
+// ---- top-level type declarations ----
+
+mod typedecl {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Show;
+
+    #[async_trait]
+    impl HostFunction for Show {
+        async fn call(&self, args: Vec<Value>) -> Result<Value> {
+            Ok(Value::string(args[0].to_string()))
+        }
+    }
+
+    fn conn() -> Arc<EnumDef> {
+        static C: std::sync::OnceLock<Arc<EnumDef>> = std::sync::OnceLock::new();
+        C.get_or_init(|| {
+            Arc::new(
+                EnumDef::new("Connector")
+                    .with_unit_variant("Deny")
+                    .with_variant("Static", Type::String),
+            )
+        })
+        .clone()
+    }
+
+    fn env() -> Env {
+        Env::new()
+            .with_enum(conn())
+            .with_global("h", Type::String)
+            .with_global("p", Type::Integer)
+    }
+
+    fn globals() -> Vec<Value> {
+        vec!["example.com".into(), 8080.into()]
+    }
+
+    async fn run(src: &str) -> StdResult<Value, String> {
+        eval_in(src, &env(), &globals()).await
+    }
+
+    async fn show(src: &str) -> String {
+        match run(src).await {
+            Ok(v) => v.to_string(),
+            Err(e) => panic!("`{src}` failed: {e}"),
+        }
+    }
+
+    async fn fails(src: &str, want: &str) {
+        match run(src).await {
+            Ok(v) => panic!("`{src}`: expected an error containing {want:?}, got {v}"),
+            Err(e) => assert!(
+                e.contains(want),
+                "`{src}`: error {e:?} does not contain {want:?}"
+            ),
+        }
+    }
+
+    const ROUTE: &str = "type Proxy = { host: string, port?: integer };\n\
+                         type Route = | Direct | Via(Proxy) | Both((Proxy, Proxy));\n";
+
+    #[tokio::test]
+    async fn declarations_are_optional_and_do_not_change_the_result() {
+        assert_eq!(show("type A = integer; 1 + 2").await, "3");
+        assert_eq!(show("type A = integer; type B = [A]; type C = | X(B); match C::X([1]) { C::X(l) => l[0] }").await, "1");
+        assert_eq!(show("type A = | X; 1 ;;").await, "1");
+    }
+
+    #[tokio::test]
+    async fn optional_fields_are_normalized_in_user_variants() {
+        // an omitted optional field becomes None, a bare value is wrapped
+        let src = |arg: &str| {
+            format!(
+                "{ROUTE}match Route::Via({arg}) {{ Route::Via({{ host, port }}) => port, _ => None }}"
+            )
+        };
+        assert_eq!(show(&src("{ host: h }")).await, "None");
+        assert_eq!(show(&src("{ host: h, port: 8080 }")).await, "Some(8080)");
+        assert_eq!(show(&src("{ host: h, port: p }")).await, "Some(8080)");
+        assert_eq!(show(&src("{ host: h, port: Some(1) }")).await, "Some(1)");
+        assert_eq!(show(&src("{ host: h, port: None }")).await, "None");
+        // the stored value has every declared field
+        assert_eq!(
+            show(&format!("{ROUTE}Route::Via({{ host: \"a\" }})")).await,
+            "Route::Via({host: \"a\", port: None})"
+        );
+        assert_eq!(
+            show(&format!("{ROUTE}Route::Via({{ host: \"a\", port: 1 }})")).await,
+            "Route::Via({host: \"a\", port: Some(1)})"
+        );
+        // the type of the field read through `match` is Option<integer>
+        let p = compile(&src("{ host: h }"), &env()).unwrap();
+        assert_eq!(p.output_type().to_string(), "Option<integer>");
+        // `..` is optional when every field is listed
+        assert_eq!(
+            show(&format!("{ROUTE}match Route::Via({{ host: h }}) {{ Route::Via({{ host: x, port: y }}) => x, _ => \"\" }}")).await,
+            "\"example.com\""
+        );
+        // tuples of records are normalized as well
+        assert_eq!(
+            show(&format!("{ROUTE}match Route::Both(({{ host: \"a\" }}, {{ host: \"b\", port: 2 }})) {{ Route::Both((_, {{ port, .. }})) => port, _ => None }}")).await,
+            "Some(2)"
+        );
+        // a required field cannot be omitted, and no unknown fields
+        fails(
+            &format!("{ROUTE}Route::Via({{ port: 1 }})"),
+            "missing field 'host'",
+        )
+        .await;
+        fails(
+            &format!("{ROUTE}Route::Via({{ host: h, extra: 1 }})"),
+            "unknown field 'extra'",
+        )
+        .await;
+        fails(
+            &format!("{ROUTE}Route::Via({{ host: h, port: \"x\" }})"),
+            "port",
+        )
+        .await;
+        // optional records nested in a declared type
+        let nested =
+            "type In = { v?: integer }; type Out = { i?: In, n: integer }; type W = | W(Out);\n";
+        assert_eq!(
+            show(&format!(
+                "{nested}match W::W({{ n: 1 }}) {{ W::W({{ i, n }}) => i, }}"
+            ))
+            .await,
+            "None"
+        );
+        assert_eq!(
+            show(&format!("{nested}match W::W({{ n: 1, i: {{}} }}) {{ W::W({{ i: Some({{ v }}), .. }}) => v, W::W(_) => Some(0) }}")).await,
+            "None"
+        );
+        assert_eq!(
+            show(&format!("{nested}match W::W({{ n: 1, i: {{ v: 4 }} }}) {{ W::W({{ i: Some({{ v }}), .. }}) => v, W::W(_) => Some(0) }}")).await,
+            "Some(4)"
+        );
+    }
+
+    #[tokio::test]
+    async fn required_option_fields_and_optional_fields_differ() {
+        // `k: Option<T>` is required but may be None; `k?: T` may be omitted
+        let t = "type R = { a: Option<integer>, b?: integer }; type W = | W(R);\n";
+        assert_eq!(
+            show(&format!("{t}W::W({{ a: None }})")).await,
+            "W::W({a: None, b: None})"
+        );
+        assert_eq!(
+            show(&format!("{t}W::W({{ a: Some(1), b: 2 }})")).await,
+            "W::W({a: Some(1), b: Some(2)})"
+        );
+        fails(&format!("{t}W::W({{ b: 2 }})"), "missing field 'a'").await;
+        // a bare value is not accepted for a required Option field
+        fails(&format!("{t}W::W({{ a: 1 }})"), "a").await;
+        // Option<Option<T>> stays two levels
+        let t = "type R = | X(Option<Option<string>>);\n";
+        assert_eq!(show(&format!("{t}match R::X(Some(None)) {{ R::X(Some(None)) => 1, R::X(Some(Some(_))) => 2, R::X(None) => 3 }}")).await, "1");
+        assert_eq!(show(&format!("{t}match R::X(Some(Some(\"a\"))) {{ R::X(Some(None)) => 1, R::X(Some(Some(s))) => 2, R::X(None) => 3 }}")).await, "2");
+        let t = "type R = | X(Option<Option<Option<integer>>>);\n";
+        assert_eq!(show(&format!("{t}match R::X(Some(Some(Some(1)))) {{ R::X(Some(Some(Some(n)))) => n, R::X(_) => 0 }}")).await, "1");
+    }
+
+    #[tokio::test]
+    async fn optional_field_errors() {
+        fails(
+            "type R = { a?: Option<integer> }; 1",
+            "field is already optional",
+        )
+        .await;
+        // also through an alias
+        fails(
+            "type O = Option<integer>; type R = { a?: O }; 1",
+            "field is already optional",
+        )
+        .await;
+        fails(
+            "type R = { a: integer, a: string }; 1",
+            "duplicate field `a`",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn enum_declarations_work_like_host_enums() {
+        let src = "type Shape = | Dot | Circle(integer) | Rect((integer, integer));\n";
+        let area = |v: &str| {
+            format!(
+                "{src}match {v} {{ Shape::Dot => 0, Shape::Circle(r) => 3 * r * r, Shape::Rect((w, h)) => w * h }}"
+            )
+        };
+        assert_eq!(show(&area("Shape::Dot")).await, "0");
+        assert_eq!(show(&area("Shape::Circle(2)")).await, "12");
+        assert_eq!(show(&area("Shape::Rect((3, 4))")).await, "12");
+        assert_eq!(
+            show(&format!("{src}Shape::Circle(1) == Shape::Circle(1)")).await,
+            "true"
+        );
+        assert_eq!(
+            show(&format!("{src}Shape::Circle(1) == Shape::Circle(2)")).await,
+            "false"
+        );
+        assert_eq!(
+            show(&format!("{src}Shape::Dot != Shape::Circle(1)")).await,
+            "true"
+        );
+        assert_eq!(
+            show(&format!("{src}to_string(Shape::Rect((1, 2)))")).await,
+            "\"Shape::Rect((1,2))\""
+        );
+        assert_eq!(
+            show(&format!("{src}[Shape::Dot, Shape::Circle(1)]")).await,
+            "[Shape::Dot,Shape::Circle(1)]"
+        );
+        assert_eq!(
+            show(&format!(
+                "{src}(match 1 {{ 1 => Shape::Dot, _ => Shape::Circle(1) }})"
+            ))
+            .await,
+            "Shape::Dot"
+        );
+        // errors read like the ones of host enums
+        fails(
+            &format!("{src}Shape::Nope"),
+            "enum `Shape` has no variant `Nope` (variants: Dot, Circle, Rect)",
+        )
+        .await;
+        fails(
+            &format!("{src}Shape::Circle(\"a\")"),
+            "argument of Shape::Circle: expected integer, got string",
+        )
+        .await;
+        fails(&format!("{src}Shape::Dot(1)"), "takes no argument").await;
+        fails(
+            &format!("{src}Shape::Circle"),
+            "needs an argument of type integer",
+        )
+        .await;
+        fails(
+            &format!("{src}match Shape::Dot {{ Shape::Dot => 1 }}"),
+            "missing: Shape::Circle(_)",
+        )
+        .await;
+        // single variant needs the bar, and then works
+        assert_eq!(
+            show("type W = | Wrap(integer); match W::Wrap(3) { W::Wrap(x) => x }").await,
+            "3"
+        );
+        assert_eq!(
+            show("type U = | Unit; match U::Unit { U::Unit => 1 }").await,
+            "1"
+        );
+        fails(
+            "type W = Wrap(integer); 1",
+            "single-variant enum needs a leading '|'",
+        )
+        .await;
+        // multi-variant without leading bar
+        assert_eq!(
+            show("type E = A | B(integer); match E::B(2) { E::A => 0, E::B(x) => x }").await,
+            "2"
+        );
+        // user enums are different types from each other and from host enums
+        fails(
+            "type A = | X; type B = | X; match A::X { B::X => 1 }",
+            "cannot match a value of type A",
+        )
+        .await;
+        // the output type may be a user enum
+        assert_eq!(
+            compile("type A = | X; A::X", &env())
+                .unwrap()
+                .output_type()
+                .to_string(),
+            "A"
+        );
+        // user enum nested in another user type and in host function results
+        assert_eq!(
+            show("type A = | X(integer); type B = | Y(A) | Z((A, A)); match B::Z((A::X(1), A::X(2))) { B::Z((A::X(a), A::X(b))) => a + b, B::Y(_) => 0 }").await,
+            "3"
+        );
+        // a user type may refer to a host enum
+        assert_eq!(
+            show("type W = | Hold(Connector); match W::Hold(Connector::Static(\"s\")) { W::Hold(Connector::Static(s)) => s, W::Hold(Connector::Deny) => \"\" }").await,
+            "\"s\""
+        );
+    }
+
+    #[tokio::test]
+    async fn variant_names_cannot_be_type_names() {
+        for name in ["string", "integer", "boolean", "Option"] {
+            fails(&format!("type T = | {name}; 1"), "variant name").await;
+            fails(
+                &format!("type T = | A | {name}(integer); 1"),
+                "variant name",
+            )
+            .await;
+        }
+        fails(
+            "type T = string | integer; 1",
+            "`string` cannot be used as a variant name",
+        )
+        .await;
+        fails("type T = | A(string, integer); 1", "A((a, b))").await;
+        assert_eq!(
+            show("type T = | A((string, integer)); match T::A((\"a\", 1)) { T::A((s, n)) => n }")
+                .await,
+            "1"
+        );
+    }
+
+    #[tokio::test]
+    async fn names_cannot_clash() {
+        fails("type string = integer; 1", "builtin type").await;
+        fails("type integer = integer; 1", "builtin type").await;
+        fails("type boolean = integer; 1", "builtin type").await;
+        fails("type Option = integer; 1", "builtin type").await;
+        fails(
+            "type Connector = | X; 1",
+            "host already registers a type of that name",
+        )
+        .await;
+        fails(
+            "type A = | X; type A = | Y; 1",
+            "type `A` is declared twice",
+        )
+        .await;
+        fails(
+            "type A = integer; type A = string; 1",
+            "type `A` is declared twice",
+        )
+        .await;
+        fails(
+            "type A = integer; type A = | Y; 1",
+            "type `A` is declared twice",
+        )
+        .await;
+        fails(
+            "type T = | X | Y | X; 1",
+            "duplicate variant `X` in enum `T`",
+        )
+        .await;
+        // the same variant name in different enums is fine
+        assert_eq!(
+            show("type A = | X; type B = | X; (A::X, B::X) == (A::X, B::X)").await,
+            "true"
+        );
+    }
+
+    #[tokio::test]
+    async fn enums_cannot_be_aliased() {
+        fails("type C = Connector; 1", "alias an enum").await;
+        fails("type C = (Connector); 1", "alias an enum").await;
+        fails("type A = | X; type B = A; 1", "alias an enum").await;
+        // but they can be used inside other types
+        assert_eq!(
+            show("type A = | X; type B = [A]; type C = { a: A, b?: B }; type D = | D(C); 1").await,
+            "1"
+        );
+        assert_eq!(
+            show("type B = (Connector, Connector); type D = | D(B); 1").await,
+            "1"
+        );
+        // a record alias of a record is allowed (same type)
+        assert_eq!(show("type A = { x: integer }; type B = A; type W = | W(B); match W::W({ x: 1 }) { W::W({ x }) => x }").await, "1");
+        // scalar aliases
+        assert_eq!(
+            show("type Port = integer; type W = | W(Port); match W::W(80) { W::W(x) => x }").await,
+            "80"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_recursion_and_no_forward_references() {
+        fails(
+            "type L = | Nil | Cons((integer, L)); 1",
+            "type `L` refers to itself",
+        )
+        .await;
+        fails(
+            "type R = { next: Option<R> }; 1",
+            "type `R` refers to itself",
+        )
+        .await;
+        fails("type A = [A]; 1", "type `A` refers to itself").await;
+        fails(
+            "type A = | X(B); type B = | Y(A); 1",
+            "type `B` is declared later",
+        )
+        .await;
+        fails(
+            "type A = { b: B }; type B = integer; 1",
+            "type `B` is declared later",
+        )
+        .await;
+        fails("type A = Nope; 1", "unknown type `Nope`").await;
+        fails("type A = | X(Nope); 1", "unknown type `Nope`").await;
+        fails("type A = [Option<Nope>]; 1", "unknown type `Nope`").await;
+        // the names of user types are not values
+        fails("type A = integer; A", "\"A\" is undefined").await;
+        fails("type A = | X; A", "\"A\" is undefined").await;
+        // after the declaration it is fine
+        assert_eq!(show("type A = integer; type B = (A, A); type C = | C(B); match C::C((1, 2)) { C::C((a, b)) => a + b }").await, "3");
+    }
+
+    #[tokio::test]
+    async fn type_size_is_bounded() {
+        // each declaration doubles the type: a DAG that would be exponential
+        let mut src = String::from("type T0 = (integer, integer); ");
+        for i in 1..=12 {
+            src.push_str(&format!("type T{i} = (T{}, T{}); ", i - 1, i - 1));
+        }
+        src.push('1');
+        let e = compile(&src, &Env::new()).unwrap_err();
+        assert!(
+            e.message()
+                .contains("type `T10` too large (more than 1024 parts)")
+                || e.message().contains("too large"),
+            "{e}"
+        );
+        // the same through arrays of tuples and enums
+        let mut src = String::from("type T0 = | A((integer, integer)); ");
+        src.push_str("type U0 = (T0, T0); ");
+        for i in 1..=12 {
+            src.push_str(&format!("type U{i} = (U{}, U{}); ", i - 1, i - 1));
+        }
+        src.push('1');
+        assert!(
+            compile(&src, &Env::new())
+                .unwrap_err()
+                .message()
+                .contains("too large")
+        );
+        // a deep chain below the limit is fine
+        let mut src = String::from("type T0 = (integer, integer); ");
+        for i in 1..=8 {
+            src.push_str(&format!("type T{i} = (T{}, T{}); ", i - 1, i - 1));
+        }
+        src.push('1');
+        assert!(compile(&src, &Env::new()).is_ok());
+        // records are shared, not expanded: a long chain of records is fine
+        let mut src = String::from("type R0 = { a: integer, b: integer }; ");
+        for i in 1..=200 {
+            src.push_str(&format!("type R{i} = {{ x: R{}, y: R{} }}; ", i - 1, i - 1));
+        }
+        src.push_str("type W = | W(R200); 1");
+        let p = compile(&src, &Env::new());
+        assert!(p.is_ok() || p.unwrap_err().message().contains("too large"));
+        // a very large flat tuple
+        let big = format!("type T = ({}); 1", vec!["integer"; 1100].join(", "));
+        assert!(
+            compile(&big, &Env::new())
+                .unwrap_err()
+                .message()
+                .contains("too large")
+        );
+    }
+
+    #[tokio::test]
+    async fn parenthesized_types_in_declarations() {
+        let t = "type A = | U(()) | G((integer)) | One((integer,)) | Two((integer, string,));\n";
+        assert_eq!(
+            show(&format!("{t}match A::U(()) {{ A::U(()) => 0, _ => 1 }}")).await,
+            "0"
+        );
+        assert_eq!(
+            show(&format!("{t}match A::G(5) {{ A::G(n) => n, _ => 0 }}")).await,
+            "5"
+        );
+        assert_eq!(
+            show(&format!(
+                "{t}match A::One((5,)) {{ A::One((n,)) => n, _ => 0 }}"
+            ))
+            .await,
+            "5"
+        );
+        assert_eq!(
+            show(&format!(
+                "{t}match A::Two((5, \"a\")) {{ A::Two((n, s)) => s, _ => \"\" }}"
+            ))
+            .await,
+            "\"a\""
+        );
+        fails(&format!("{t}A::One(5)"), "expected (integer), got integer").await;
+        fails(&format!("{t}A::G((5,))"), "expected integer").await;
+    }
+
+    #[tokio::test]
+    async fn type_stays_usable_as_a_name() {
+        let env = Env::new().with_global("type", Type::Integer);
+        let g = [Value::Integer(4)];
+        assert_eq!(eval_in("type + 1", &env, &g).await, Ok(5.into()));
+        assert_eq!(eval_in("type == 4", &env, &g).await, Ok(true.into()));
+        assert_eq!(
+            eval_in("let type = 2 in type * 3", &env, &g).await,
+            Ok(6.into())
+        );
+        assert_eq!(eval_in("{type: 1}.type", &env, &g).await, Ok(1.into()));
+        assert_eq!(eval_in("{type}.type", &env, &g).await, Ok(4.into()));
+        // a script can still start with a declaration, and then use `type`
+        assert_eq!(
+            eval_in("type A = integer; type + 1", &env, &g).await,
+            Ok(5.into())
+        );
+        // request.target.type style access on host objects
+        let o = Type::object(ObjectType::new("t").with_field("type", Type::String));
+        let env = Env::new().with_global("t", o);
+        let _ = compile("t.type", &env).unwrap();
+    }
+
+    #[tokio::test]
+    async fn declarations_are_not_expressions() {
+        fails("1; type A = integer; 2", "expected").await;
+        fails("let x = 1 in type A = integer; x", "expected").await;
+        fails("`${type A = integer; 1}`", "expected").await;
+        fails("type A = integer", "';' after type declaration").await;
+    }
+
+    #[tokio::test]
+    async fn script_apis() {
+        let src = "type A = | X(integer); match A::X(2) { A::X(n) => n }";
+        let script = crate::parser::parse_script(src).unwrap();
+        assert_eq!(script.types.len(), 1);
+        let p = compile_script_ast(&script, src, &Env::new()).unwrap();
+        assert_eq!(p.eval(&[]).await.unwrap(), 2.into());
+        // `compile_expr` still compiles an expression without declarations
+        let e = crate::parser::parse("match 1 { x => x }").unwrap();
+        let p = compile_expr(&e, "match 1 { x => x }", &Env::new()).unwrap();
+        assert_eq!(p.eval(&[]).await.unwrap(), 1.into());
+        // each compilation of the same declarations makes new types
+        let a = compile("type A = | X; A::X", &Env::new()).unwrap();
+        let b = compile("type A = | X; A::X", &Env::new()).unwrap();
+        assert_ne!(a.output_type(), b.output_type());
+        // errors in declarations are located
+        let e = compile("type A = integer;\ntype B = Nope;\n1", &Env::new()).unwrap_err();
+        assert_eq!((e.line(), e.column()), (2, 10), "{e}");
+        assert!(!e.is_syntax_error());
+        let e = compile("type A = integer\n1", &Env::new()).unwrap_err();
+        assert!(e.is_syntax_error());
+        let e = compile("type A = integer;\ntype A = string;\n1", &Env::new()).unwrap_err();
+        assert_eq!((e.line(), e.column()), (2, 6), "{e}");
+    }
+
+    #[tokio::test]
+    async fn user_types_with_host_functions_and_any() {
+        // a user enum passes through functions and `any` parameters
+        let env = Env::new().with_function("show", vec![Type::Any], Type::String, Show);
+        let src = "type A = | X(integer); show(A::X(1))";
+        assert_eq!(eval_in(src, &env, &[]).await, Ok("A::X(1)".into()));
+        // a function over a user enum, called and uncalled
+        assert_eq!(
+            show("type A = | X(integer) | Y; let f(a) = match a { A::X(n) => n, A::Y => 0 } in f(A::X(3)) + f(A::Y)").await,
+            "3"
+        );
+        assert_eq!(
+            show("type A = | X(integer) | Y; let f(a) = match a { A::X(n) => n, A::Y => 0 } in 7")
+                .await,
+            "7"
+        );
+        fails(
+            "type A = | X(integer) | Y; let f(a) = match a { A::X(n) => n } in 7",
+            "missing: A::Y",
+        )
+        .await;
+    }
+}
+
+// ---- regressions from the review of the script engine ----
+
+mod review {
+    use super::*;
+
+    fn cfg() -> Arc<RecordDef> {
+        Arc::new(RecordDef::new("Cfg").with_literal_field("base"))
+    }
+
+    fn enum_c() -> Arc<EnumDef> {
+        Arc::new(
+            EnumDef::new("C")
+                .with_literal_variant("A", Type::Record(cfg()))
+                .with_variant("B", Type::Record(cfg())),
+        )
+    }
+
+    fn big_def() -> Arc<RecordDef> {
+        let mut d = RecordDef::new("Big");
+        for i in 0..40 {
+            d = d.with_optional_field(format!("f{i}"), Type::Integer);
+        }
+        Arc::new(d)
+    }
+
+    fn env() -> Env {
+        Env::new()
+            .with_enum(Arc::new(
+                EnumDef::new("L").with_literal_variant("Static", Type::String),
+            ))
+            .with_enum(enum_c())
+            .with_enum(Arc::new(
+                EnumDef::new("V").with_variant("Many", Type::array_of(Type::Record(big_def()))),
+            ))
+            .with_global("any", Type::Any)
+    }
+
+    async fn run_with(src: &str, any: Value) -> StdResult<Value, String> {
+        eval_in(src, &env(), &[any]).await
+    }
+
+    async fn run(src: &str) -> StdResult<Value, String> {
+        run_with(src, Value::Integer(0)).await
+    }
+
+    fn compile_err(src: &str) -> String {
+        match compile(src, &env()) {
+            Ok(_) => panic!("`{src}` compiled"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    // C1
+
+    #[test]
+    fn long_let_chains_of_literals_compile_at_once() {
+        let n = 40;
+        let mut binds = vec![r#"a0 = "x""#.to_string()];
+        for i in 1..=n {
+            binds.push(format!("a{i} = if true then a{} else a{}", i - 1, i - 1));
+        }
+        let src = format!("L::Static(let {} in a{n})", binds.join("; "));
+        let t = Instant::now();
+        let p = compile(&src, &env()).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        let lits = p.referenced_literals("L", "Static", None).unwrap();
+        assert_eq!(lits.len(), 1);
+        assert!(lits.contains("x"));
+        // the same through a record field of a literal record
+        let src = format!(
+            "match 1 {{ _ => L::Static(let {} in a{n}) }}",
+            binds.join("; ")
+        );
+        assert!(compile(&src, &env()).is_ok());
+    }
+
+    // I6
+
+    #[test]
+    fn let_in_a_literal_place() {
+        let p = compile(r#"L::Static(let x = "a" in x)"#, &env()).unwrap();
+        let lits = p.referenced_literals("L", "Static", None).unwrap();
+        assert!(lits.contains("a"));
+        let p = compile(
+            r#"L::Static(let x = "a"; y = if true then "b" else x in y)"#,
+            &env(),
+        )
+        .unwrap();
+        assert_eq!(p.referenced_literals("L", "Static", None).unwrap().len(), 2);
+        let e = compile_err(r#"L::Static(let x = "a" in any)"#);
+        assert!(e.contains("string literal"), "{e}");
+    }
+
+    // C2, I1, M11
+
+    fn stack_safe(src: String, want: &'static str) {
+        on_small_stack(move || {
+            let t = Instant::now();
+            let e = compile_err(&src);
+            assert!(e.contains(want), "{e}");
+            assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        });
+    }
+
+    fn wide(k: usize, f: impl Fn(usize) -> String) -> String {
+        (0..k).map(f).collect::<Vec<_>>().join(", ")
+    }
+
+    #[test]
+    fn wide_tuple_patterns_fail_cleanly_on_a_small_stack() {
+        let want = "too deeply nested or too wide";
+        let k = 800;
+        let ints = wide(k, |_| "1".into());
+        let wild = wide(k, |_| "_".into());
+        // exhaustive
+        stack_safe(format!("match ({ints}) {{ ({wild}) => 1 }}"), want);
+        // `any` scrutinee
+        stack_safe(format!("match any {{ ({wild}) => 1 }}"), want);
+        // witness path: not exhaustive
+        let bools = wide(k, |_| "true".into());
+        let first = wide(k, |i| if i == 0 { "true".into() } else { "_".into() });
+        stack_safe(format!("match ({bools}) {{ ({first}) => 1 }}"), want);
+        stack_safe(format!("match any {{ ({first}) => 1 }}"), want);
+    }
+
+    #[test]
+    fn one_hot_tuple_patterns_hit_the_work_budget() {
+        for k in [250usize, 500] {
+            let scrut = wide(k, |_| "true".into());
+            let arms: Vec<String> = (0..k)
+                .map(|i| {
+                    let p = wide(k, |j| if i == j { "true".into() } else { "_".into() });
+                    format!("({p}) => {i}")
+                })
+                .collect();
+            let src = format!("match ({scrut}) {{ {} }}", arms.join(", "));
+            let t = Instant::now();
+            let e = compile_err(&src);
+            assert!(e.contains("too deeply nested or too wide"), "{e}");
+            assert!(
+                t.elapsed() < Duration::from_secs(3),
+                "{k}: {:?}",
+                t.elapsed()
+            );
+        }
+    }
+
+    // I2
+
+    #[tokio::test]
+    async fn wildcard_arms_take_values_of_another_type_from_any() {
+        let src = r#"let f(x) = x == 2 in match find([1, 2, 3], f) { false => "none", v => to_string(v) }"#;
+        assert_eq!(run(src).await, Ok("2".into()));
+        let src = r#"let f(x) = x == 9 in match find([1, 2, 3], f) { false => "none", v => to_string(v) }"#;
+        assert_eq!(run(src).await, Ok("none".into()));
+        let src =
+            r#"let f(x) = x == 2 in match find([1, 2, 3], f) { false => "none", _ => "some" }"#;
+        assert_eq!(run(src).await, Ok("some".into()));
+        // without a wildcard or binding arm the type is still checked
+        let src = "let f(x) = x == 2 in match find([1, 2], f) { false => 0, true => 1 }";
+        let e = run(src).await.unwrap_err();
+        assert!(e.contains("patterns need a value of type boolean"), "{e}");
+    }
+
+    // I3, M5
+
+    #[test]
+    fn literal_only_records_cannot_be_copied_between_variants() {
+        assert!(compile(r#"C::B({base: "ok"})"#, &env()).is_ok());
+        assert!(compile(r#"C::A({base: "ok"})"#, &env()).is_ok());
+        assert!(compile(r#"C::B(if true then {base: "a"} else {base: "b"})"#, &env()).is_ok());
+        let e = compile_err(
+            r#"match C::A({base: "x"}) { C::A(cfg) => C::B(cfg), _ => C::A({base: "y"}) }"#,
+        );
+        assert!(e.contains("written in the constructor"), "{e}");
+        let e = compile_err(
+            r#"let c = C::A({base: "x"});
+                   inner = match c { C::A(cfg) => cfg, C::B(cfg) => cfg }
+               in C::B(if true then inner else {base: "r"})"#,
+        );
+        assert!(
+            e.contains("written in the constructor") || e.contains("in place"),
+            "{e}"
+        );
+        // the type alone is not proof
+        let t = Type::Record(cfg());
+        assert!(!super::super::compile::compatible(&t, &t));
+    }
+
+    // I4, I5
+
+    #[tokio::test]
+    async fn conform_stops_before_building_a_huge_value() {
+        let items: Vec<Value> = (0..100_000).map(|_| Value::record(Vec::new())).collect();
+        let big = Value::array(items);
+        let t = Instant::now();
+        let e = run_with("V::Many(any)", big).await.unwrap_err();
+        assert!(
+            e.contains("value too large") || e.contains("step budget exceeded"),
+            "{e}"
+        );
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        // a small one conforms
+        let few = Value::array(vec![Value::record(Vec::new()); 3]);
+        let v = run_with("V::Many(any)", few).await.unwrap();
+        assert!(v.to_string().contains("f39: None"), "{v}");
+    }
+
+    #[test]
+    fn option_names_are_shared() {
+        let (a, b) = (Value::option_none(), Value::option_none());
+        let (Value::Variant(a), Value::Variant(b)) = (a, b) else {
+            panic!()
+        };
+        assert!(std::ptr::eq(a.enum_name().as_ptr(), b.enum_name().as_ptr()));
+    }
+}

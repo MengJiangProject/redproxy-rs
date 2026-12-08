@@ -17,20 +17,25 @@ mod builtins;
 mod compile;
 mod env;
 mod eval;
+mod exhaustiveness;
 mod ir;
+mod typedecl;
 mod types;
 mod value;
 
 pub use compile::{
-    CompileError, MAX_CHECK_DEPTH, MAX_INSTANTIATIONS, MAX_TYPE_SIZE, Program, compile,
-    compile_expr,
+    CompileError, LiteralSlotKey, MAX_CHECK_DEPTH, MAX_INSTANTIATIONS, MAX_TYPE_SIZE, Program,
+    RecordSite, compile, compile_expr, compile_script_ast,
 };
 pub use env::Env;
 pub use eval::{DEFAULT_EVAL_STEP_BUDGET, EvalLimits, MAX_EVAL_DEPTH, MAX_STRING_LEN};
-pub use types::{FunctionType, ObjectType, Type};
+pub use types::{
+    EnumDef, FieldDef, FunctionType, OPTION_ENUM_ID, OPTION_NONE_TAG, OPTION_SOME_TAG, ObjectType,
+    RecordDef, Type, VariantDef,
+};
 pub use value::{
     Closure, Function, HostFn, HostFunction, HostObject, MAX_VALUE_DEPTH, MAX_VALUE_SIZE, NoValue,
-    STRING_SIZE_UNIT, Seq, Value,
+    RecordVal, STRING_SIZE_UNIT, Seq, Value, VariantVal,
 };
 
 /// Names of the builtin functions, which every program can use.

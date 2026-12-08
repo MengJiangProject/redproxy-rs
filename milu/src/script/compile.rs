@@ -17,9 +17,10 @@
 //!    arguments. The type of the whole program is known afterwards
 //!    ([`Program::output_type`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,11 +30,18 @@ use regex::Regex;
 use super::builtins::{self, Builtin};
 use super::env::Env;
 use super::eval::{self, Code, Cx, EvalLimits, RegexCache};
-use super::ir::{FnDef, LetDef, Node, NodeKind, Pattern};
-use super::types::{FnKind, FunctionType, Type};
+use super::exhaustiveness::{self, Outcome};
+use super::ir::{
+    FnDef, LetDef, MatchArm, MatchInfo, MatchPat, Node, NodeKind, PatKind, Pattern, RecItem,
+};
+use super::typedecl;
+use super::types::{EnumDef, FieldDef, FnKind, FunctionType, RecordDef, Type};
 use super::value::Value;
+use crate::parser::MatchArm as AstArm;
+use crate::parser::MatchPat as AstPat;
 use crate::parser::{
-    AccessKey, BinOp, Binding, Expr, ExprKind, Span, SyntaxError, UnOp, line_col, parse,
+    AccessKey, BinOp, Binding, Expr, ExprKind, MatchPatKind, RecordItem, Script, Span, SyntaxError,
+    UnOp, line_col, parse_script,
 };
 
 /// Maximum nesting of the type checker's recursion (expression nesting
@@ -72,7 +80,7 @@ pub struct CompileError {
 }
 
 impl CompileError {
-    fn at(src: &str, span: Span, msg: impl Into<String>) -> Self {
+    pub(super) fn at(src: &str, span: Span, msg: impl Into<String>) -> Self {
         let (line, column) = line_col(src, span.start);
         CompileError {
             line,
@@ -136,6 +144,47 @@ pub struct Program {
     code: Arc<Code>,
     output_type: Type,
     globals: usize,
+    literals: BTreeMap<LiteralSlotKey, BTreeSet<Arc<str>>>,
+    sites: BTreeSet<RecordSite>,
+}
+
+/// One place where a record with literal-only fields is written as the
+/// argument of a variant (e.g. `Connector::Derive({ base: "t", port: 1 })`):
+/// the keys written in the literal, whether it contains a `..` spread, and
+/// the string literals of its literal-only fields.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RecordSite {
+    pub enum_name: Arc<str>,
+    pub variant: Arc<str>,
+    /// Keys written out in the literal (not those a spread might add).
+    pub keys: BTreeSet<Arc<str>>,
+    /// The literal contains a `..` spread, so `keys` may be incomplete.
+    pub spread: bool,
+    /// The possible string literals of each literal-only field written.
+    pub literals: BTreeMap<Arc<str>, BTreeSet<Arc<str>>>,
+}
+
+/// Identifies a place that takes a string literal written in the program
+/// (see [`FieldDef::literal_only`] and [`VariantDef::literal_only`]): a
+/// variant argument (`field` is `None`) or a field of a record argument.
+/// A field of a record nested in the argument is `outer.inner`. A record
+/// that is not the argument of a variant (e.g. a host function parameter)
+/// has the empty `enum_name` and its type name as `variant`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LiteralSlotKey {
+    pub enum_name: Arc<str>,
+    pub variant: Arc<str>,
+    pub field: Option<Arc<str>>,
+}
+
+impl LiteralSlotKey {
+    pub fn new(enum_name: &str, variant: &str, field: Option<&str>) -> Self {
+        LiteralSlotKey {
+            enum_name: enum_name.into(),
+            variant: variant.into(),
+            field: field.map(Into::into),
+        }
+    }
 }
 
 impl fmt::Debug for Program {
@@ -152,6 +201,47 @@ impl Program {
     /// such an object type.
     pub fn output_type(&self) -> &Type {
         &self.output_type
+    }
+
+    /// The string literals the program writes at a literal-only place, from
+    /// every constructor in the program, including those in functions that
+    /// are never called. `None` if there are none.
+    ///
+    /// ```
+    /// use milu::script::{Env, EnumDef, Type, compile};
+    ///
+    /// let c = EnumDef::new("C").with_literal_variant("Static", Type::String);
+    /// let env = Env::new().with_enum(c);
+    /// let p = compile(r#"C::Static("a")"#, &env).unwrap();
+    /// let lits = p.referenced_literals("C", "Static", None).unwrap();
+    /// assert!(lits.contains("a"));
+    /// ```
+    pub fn referenced_literals(
+        &self,
+        enum_name: &str,
+        variant: &str,
+        field: Option<&str>,
+    ) -> Option<&BTreeSet<Arc<str>>> {
+        self.literals
+            .get(&LiteralSlotKey::new(enum_name, variant, field))
+    }
+
+    /// The record literals written as the argument of `enum_name::variant`
+    /// whose type has literal-only fields, with the keys each one writes.
+    /// Includes functions that are never called.
+    pub fn record_sites<'a>(
+        &'a self,
+        enum_name: &'a str,
+        variant: &'a str,
+    ) -> impl Iterator<Item = &'a RecordSite> + 'a {
+        self.sites
+            .iter()
+            .filter(move |s| &*s.enum_name == enum_name && &*s.variant == variant)
+    }
+
+    /// All literal-only places the program fills, with their literals.
+    pub fn literal_slots(&self) -> impl Iterator<Item = (&LiteralSlotKey, &BTreeSet<Arc<str>>)> {
+        self.literals.iter()
     }
 
     /// Evaluates the program with the default [`EvalLimits`]. `globals`
@@ -172,7 +262,7 @@ impl Program {
         }
         let mut cx = Cx::new(limits, globals);
         let v = eval::eval_root(&self.code, &mut cx).await?;
-        eval::conform(v, &self.output_type, false).await
+        eval::conform(v, &self.code.output_type, false, &mut cx).await
     }
 
     /// Like [`Program::eval_with_limits`], also returning the number of
@@ -195,10 +285,21 @@ impl Program {
     }
 }
 
-/// Compiles `src` against the host declarations in `env`.
+/// Compiles `src` against the host declarations in `env`. The source is
+/// zero or more top-level `type` declarations followed by an expression.
 pub fn compile(src: &str, env: &Env) -> Result<Program, CompileError> {
-    let expr = parse(src)?;
-    compile_expr(&expr, src, env)
+    let script = parse_script(src)?;
+    compile_script_ast(&script, src, env)
+}
+
+/// Compiles an already parsed script (declarations and expression); `src`
+/// is the text it was parsed from (used for error positions).
+pub fn compile_script_ast(script: &Script, src: &str, env: &Env) -> Result<Program, CompileError> {
+    if script.types.is_empty() {
+        return compile_expr(&script.body, src, env);
+    }
+    let env = typedecl::lower_types(&script.types, src, env)?;
+    compile_expr(&script.body, src, &env)
 }
 
 /// Compiles an already parsed expression; `src` is the text it was parsed
@@ -216,6 +317,7 @@ pub fn compile_expr(expr: &Expr, src: &str, env: &Env) -> Result<Program, Compil
         fn_stack: Vec::new(),
         edges: HashMap::new(),
         owners: Vec::new(),
+        arms: 0,
     };
     let root = lw.lower(expr)?;
     lw.check_cycles()?;
@@ -228,6 +330,11 @@ pub fn compile_expr(expr: &Expr, src: &str, env: &Env) -> Result<Program, Compil
         env,
         fns: &fns,
         lets: &lets,
+        literals: BTreeMap::new(),
+        sites: BTreeSet::new(),
+        lit_ctx: None,
+        lit_path: Vec::new(),
+        bare_ok: false,
         slot_types: HashMap::new(),
         insts: HashMap::new(),
         journal: Vec::new(),
@@ -240,6 +347,8 @@ pub fn compile_expr(expr: &Expr, src: &str, env: &Env) -> Result<Program, Compil
     let ty = ck.check(&root, &None)?;
     ck.check_uncalled()?;
 
+    let literals = mem::take(&mut ck.literals);
+    let sites = mem::take(&mut ck.sites);
     let output_type = ty.coerced();
     let code = Code {
         fns,
@@ -247,11 +356,14 @@ pub fn compile_expr(expr: &Expr, src: &str, env: &Env) -> Result<Program, Compil
         root,
         host_fns: env.functions.iter().map(|f| f.imp.clone()).collect(),
         regex_cache: RegexCache::default(),
+        output_type: output_type.clone(),
     };
     Ok(Program {
         code: Arc::new(code),
         output_type,
         globals: env.globals.len(),
+        literals,
+        sites,
     })
 }
 
@@ -279,15 +391,35 @@ enum Scope {
     Fn {
         params: Vec<String>,
     },
+    /// The variables bound by the pattern of a `match` arm.
+    Arm {
+        names: Vec<String>,
+    },
 }
 
 enum Resolved {
-    Arg { up: u32, idx: u32 },
-    Slot { up: u32, idx: u32 },
-    LocalFn { up: u32, fn_id: usize },
+    Arg {
+        up: u32,
+        idx: u32,
+    },
+    Bind {
+        up: u32,
+        idx: u32,
+    },
+    Slot {
+        up: u32,
+        idx: u32,
+    },
+    LocalFn {
+        up: u32,
+        fn_id: usize,
+    },
     Global(u32),
     HostFn(u32),
     Builtin(Builtin),
+    /// The prelude constructors `None` and `Some`.
+    OptionNone,
+    OptionSome,
 }
 
 struct Lowerer<'a> {
@@ -309,6 +441,8 @@ struct Lowerer<'a> {
     edges: HashMap<GNode, Vec<GNode>>,
     /// The bindings whose definitions are being lowered, innermost last.
     owners: Vec<GNode>,
+    /// Number of `match` arms lowered so far (their ids).
+    arms: usize,
 }
 
 impl Lowerer<'_> {
@@ -330,6 +464,15 @@ impl Lowerer<'_> {
                 Scope::Fn { params } => {
                     if let Some(idx) = params.iter().rposition(|p| p == name) {
                         found = Some(Resolved::Arg {
+                            up,
+                            idx: idx as u32,
+                        });
+                        break;
+                    }
+                }
+                Scope::Arm { names } => {
+                    if let Some(idx) = names.iter().rposition(|p| p == name) {
+                        found = Some(Resolved::Bind {
                             up,
                             idx: idx as u32,
                         });
@@ -366,6 +509,11 @@ impl Lowerer<'_> {
         if let Some(b) = Builtin::lookup(name) {
             return Ok(Resolved::Builtin(b));
         }
+        match name {
+            "None" => return Ok(Resolved::OptionNone),
+            "Some" => return Ok(Resolved::OptionSome),
+            _ => {}
+        }
         Err(self.err(span, format!("\"{name}\" is undefined")))
     }
 
@@ -393,9 +541,11 @@ impl Lowerer<'_> {
     fn lower(&mut self, e: &Expr) -> Result<Node, CompileError> {
         let span = e.span;
         let kind = match &e.kind {
-            ExprKind::Integer(i) => NodeKind::Const(Value::Integer(*i)),
-            ExprKind::Boolean(b) => NodeKind::Const(Value::Boolean(*b)),
-            ExprKind::String(s) => NodeKind::Const(Value::from(s.as_str())),
+            ExprKind::Integer(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::String(_)
+            | ExprKind::Record(_)
+            | ExprKind::Variant { .. } => self.lower_adt(e)?,
             ExprKind::Ident(name) => self.lower_ident(name, span)?,
             ExprKind::Array(items) => NodeKind::Array(self.lower_all(items)?),
             ExprKind::Tuple(items) => NodeKind::Tuple(self.lower_all(items)?),
@@ -408,6 +558,7 @@ impl Lowerer<'_> {
             ExprKind::Call(f, args) => self.lower_call(f, args, span)?,
             ExprKind::If(c, a, b) => self.lower_if(c, a, b)?,
             ExprKind::Let(bindings, body) => self.lower_let(bindings, body)?,
+            ExprKind::Match(scrutinee, arms) => self.lower_match(scrutinee, arms)?,
         };
         Ok(Node::new(kind, span))
     }
@@ -434,11 +585,114 @@ impl Lowerer<'_> {
     fn lower_ident(&mut self, name: &str, span: Span) -> Result<NodeKind, CompileError> {
         Ok(match self.resolve(name, span)? {
             Resolved::Arg { up, idx } => NodeKind::Arg { up, idx },
+            Resolved::Bind { up, idx } => NodeKind::Bind { up, idx },
             Resolved::Slot { up, idx } => NodeKind::Slot { up, idx },
             Resolved::LocalFn { up, fn_id } => NodeKind::LocalFn { up, fn_id },
             Resolved::Global(i) => NodeKind::Global(i),
             Resolved::HostFn(i) => NodeKind::HostFn(i),
             Resolved::Builtin(b) => NodeKind::Builtin(b),
+            Resolved::OptionNone => NodeKind::OptionNone,
+            Resolved::OptionSome => {
+                return Err(self.err(
+                    span,
+                    "`Some` is a constructor and needs an argument: `Some(x)`",
+                ));
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn lower_adt(&mut self, e: &Expr) -> Result<NodeKind, CompileError> {
+        match &e.kind {
+            ExprKind::Integer(i) => Ok(NodeKind::Const(Value::Integer(*i))),
+            ExprKind::Boolean(b) => Ok(NodeKind::Const(Value::Boolean(*b))),
+            ExprKind::String(s) => Ok(NodeKind::Const(Value::from(s.as_str()))),
+            ExprKind::Record(items) => self.lower_record(items),
+            ExprKind::Variant {
+                enum_name,
+                variant,
+                arg,
+            } => self.lower_variant(enum_name, variant, arg.as_deref(), e.span),
+            _ => Err(self.err(e.span, "internal error: not a record or variant")),
+        }
+    }
+
+    #[inline(never)]
+    fn lower_record(&mut self, items: &[RecordItem]) -> Result<NodeKind, CompileError> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for item in items {
+            if let RecordItem::Field(k, v) = item
+                && !seen.insert(k.as_str())
+            {
+                return Err(self.err(v.span, format!("duplicate field `{k}` in record")));
+            }
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                RecordItem::Field(k, v) => {
+                    out.push(RecItem::Field(Arc::from(k.as_str()), self.lower(v)?));
+                }
+                RecordItem::Spread(v) => out.push(RecItem::Spread(self.lower(v)?)),
+            }
+        }
+        Ok(NodeKind::Record(out))
+    }
+
+    #[inline(never)]
+    fn lower_variant(
+        &mut self,
+        enum_name: &str,
+        variant: &str,
+        arg: Option<&Expr>,
+        span: Span,
+    ) -> Result<NodeKind, CompileError> {
+        if enum_name == "Option" {
+            return match (variant, arg) {
+                ("None", None) => Ok(NodeKind::OptionNone),
+                ("None", Some(_)) => Err(self.err(span, "`Option::None` takes no argument")),
+                ("Some", Some(a)) => Ok(NodeKind::OptionSome(self.boxed(a)?)),
+                ("Some", None) => {
+                    Err(self.err(span, "`Option::Some` needs an argument: `Option::Some(x)`"))
+                }
+                _ => Err(self.err(
+                    span,
+                    format!("enum `Option` has no variant `{variant}` (it has `None` and `Some`)"),
+                )),
+            };
+        }
+        let Some(def) = self.env.enum_def(enum_name) else {
+            return Err(self.err(span, format!("unknown enum `{enum_name}`")));
+        };
+        let Some(tag) = def.variant_index(variant) else {
+            let names: Vec<&str> = def.variants.iter().map(|v| &*v.name).collect();
+            return Err(self.err(
+                span,
+                format!(
+                    "enum `{enum_name}` has no variant `{variant}` (variants: {})",
+                    names.join(", ")
+                ),
+            ));
+        };
+        let def = def.clone();
+        let vd = &def.variants[tag];
+        let payload = match (&vd.payload, arg) {
+            (Some(_), Some(a)) => Some(self.boxed(a)?),
+            (None, None) => None,
+            (Some(t), None) => {
+                return Err(self.err(
+                    span,
+                    format!("`{enum_name}::{variant}` needs an argument of type {t}"),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(self.err(span, format!("`{enum_name}::{variant}` takes no argument")));
+            }
+        };
+        Ok(NodeKind::Variant {
+            enum_def: def,
+            tag: tag as u16,
+            payload,
         })
     }
 
@@ -516,8 +770,16 @@ impl Lowerer<'_> {
                 });
             }
             Resolved::Arg { up, idx } => NodeKind::Arg { up, idx },
+            Resolved::Bind { up, idx } => NodeKind::Bind { up, idx },
             Resolved::Slot { up, idx } => NodeKind::Slot { up, idx },
             Resolved::Global(i) => NodeKind::Global(i),
+            Resolved::OptionSome => {
+                if args.len() != 1 {
+                    return Err(self.err(span, "`Some` takes exactly one argument: `Some(x)`"));
+                }
+                return Ok(NodeKind::OptionSome(Box::new(self.lower(&args[0])?)));
+            }
+            Resolved::OptionNone => NodeKind::OptionNone,
         };
         Ok(NodeKind::Call(
             Box::new(Node::new(callee, f.span)),
@@ -591,6 +853,169 @@ impl Lowerer<'_> {
         Ok(NodeKind::Let {
             let_id,
             body: Box::new(body),
+        })
+    }
+
+    #[inline(never)]
+    fn lower_match(&mut self, scrutinee: &Expr, arms: &[AstArm]) -> Result<NodeKind, CompileError> {
+        let scrutinee = self.boxed(scrutinee)?;
+        let mut out = Vec::with_capacity(arms.len());
+        for arm in arms {
+            out.push(self.lower_arm(arm)?);
+        }
+        Ok(NodeKind::Match {
+            scrutinee,
+            arms: out,
+            info: Box::default(),
+        })
+    }
+
+    /// One arm: its pattern and, in a scope holding the variables the
+    /// pattern binds, the guard and the body.
+    fn lower_arm(&mut self, arm: &AstArm) -> Result<MatchArm, CompileError> {
+        let mut names = Vec::new();
+        let pat = self.lower_pat(&arm.pat, &mut names)?;
+        let id = self.arms;
+        self.arms += 1;
+        let nbinds = names.len();
+        if nbinds > 0 {
+            self.scopes.push(Scope::Arm { names });
+        }
+        let guard = arm.guard.as_ref().map(|g| self.lower(g)).transpose();
+        let body = self.lower(&arm.body);
+        if nbinds > 0 {
+            self.scopes.pop();
+        }
+        Ok(MatchArm {
+            id,
+            pat,
+            nbinds,
+            guard: guard?,
+            body: body?,
+        })
+    }
+
+    fn lower_pat(&mut self, p: &AstPat, names: &mut Vec<String>) -> Result<MatchPat, CompileError> {
+        let span = p.span;
+        let kind = match &p.kind {
+            MatchPatKind::Wild => PatKind::Wild,
+            MatchPatKind::Integer(i) => PatKind::Int(*i),
+            MatchPatKind::Boolean(b) => PatKind::Bool(*b),
+            MatchPatKind::String(s) => PatKind::Str(Arc::from(s.as_str())),
+            MatchPatKind::Ident(n) => match n.as_str() {
+                "None" => PatKind::None,
+                "Some" => {
+                    return Err(self.err(
+                        span,
+                        "`Some` is a constructor and needs an argument: `Some(p)`",
+                    ));
+                }
+                _ => {
+                    if names.contains(n) {
+                        return Err(self.err(
+                            span,
+                            format!("variable `{n}` is bound more than once in the same pattern"),
+                        ));
+                    }
+                    names.push(n.clone());
+                    PatKind::Bind(names.len() as u32 - 1)
+                }
+            },
+            MatchPatKind::Ctor(n, arg) => match n.as_str() {
+                "Some" => PatKind::Some(Box::new(self.lower_pat(arg, names)?)),
+                "None" => return Err(self.err(span, "`None` takes no argument")),
+                _ => {
+                    return Err(self.err(
+                        span,
+                        format!(
+                            "unknown constructor `{n}` in a pattern; \
+                             write `Some(p)` or `Enum::Variant(p)`"
+                        ),
+                    ));
+                }
+            },
+            MatchPatKind::Variant {
+                enum_name,
+                variant,
+                arg,
+            } => self.lower_variant_pat(enum_name, variant, arg.as_deref(), span, names)?,
+            MatchPatKind::Record { fields, rest } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (k, fp) in fields {
+                    out.push((Arc::from(k.as_str()), self.lower_pat(fp, names)?));
+                }
+                PatKind::Record {
+                    fields: out,
+                    rest: *rest,
+                }
+            }
+            MatchPatKind::Tuple(items) => PatKind::Tuple(
+                items
+                    .iter()
+                    .map(|i| self.lower_pat(i, names))
+                    .collect::<Result<_, _>>()?,
+            ),
+        };
+        Ok(MatchPat { kind, span })
+    }
+
+    #[inline(never)]
+    fn lower_variant_pat(
+        &mut self,
+        enum_name: &str,
+        variant: &str,
+        arg: Option<&AstPat>,
+        span: Span,
+        names: &mut Vec<String>,
+    ) -> Result<PatKind, CompileError> {
+        if enum_name == "Option" {
+            return match (variant, arg) {
+                ("None", None) => Ok(PatKind::None),
+                ("None", Some(_)) => Err(self.err(span, "`Option::None` takes no argument")),
+                ("Some", Some(a)) => Ok(PatKind::Some(Box::new(self.lower_pat(a, names)?))),
+                ("Some", None) => {
+                    Err(self.err(span, "`Option::Some` needs an argument: `Option::Some(p)`"))
+                }
+                _ => Err(self.err(
+                    span,
+                    format!("enum `Option` has no variant `{variant}` (it has `None` and `Some`)"),
+                )),
+            };
+        }
+        let Some(def) = self.env.enum_def(enum_name) else {
+            return Err(self.err(span, format!("unknown enum `{enum_name}`")));
+        };
+        let Some(tag) = def.variant_index(variant) else {
+            let vs: Vec<&str> = def.variants.iter().map(|v| &*v.name).collect();
+            return Err(self.err(
+                span,
+                format!(
+                    "enum `{enum_name}` has no variant `{variant}` (variants: {})",
+                    vs.join(", ")
+                ),
+            ));
+        };
+        let def = def.clone();
+        let payload = match (&def.variants[tag].payload, arg) {
+            (Some(_), Some(a)) => Some(Box::new(self.lower_pat(a, names)?)),
+            (None, None) => None,
+            (Some(t), None) => {
+                return Err(self.err(
+                    span,
+                    format!(
+                        "`{enum_name}::{variant}` has a payload of type {t}; \
+                         write `{enum_name}::{variant}(p)`"
+                    ),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(self.err(span, format!("`{enum_name}::{variant}` takes no payload")));
+            }
+        };
+        Ok(PatKind::Variant {
+            enum_def: def,
+            tag: tag as u16,
+            payload,
         })
     }
 
@@ -774,6 +1199,14 @@ fn tarjan(succ: &[Vec<usize>]) -> Vec<usize> {
 // Type checking
 // ---------------------------------------------------------------------------
 
+/// State of one walk of `literal_strings`: slots already visited and a
+/// node budget.
+#[derive(Default)]
+struct LitWalk {
+    seen: std::collections::HashSet<(usize, u32)>,
+    budget: usize,
+}
+
 /// The types of one scope instance during type checking: a call of a user
 /// function with given argument types, or a `let` in such a scope. Closure
 /// types refer to the frame they capture.
@@ -785,8 +1218,18 @@ pub(crate) struct TFrame {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TFrameKind {
-    Call { fn_id: usize, args: Vec<Type> },
-    Let { let_id: usize },
+    Call {
+        fn_id: usize,
+        args: Vec<Type>,
+    },
+    Let {
+        let_id: usize,
+    },
+    /// The variables bound by the pattern of `match` arm `arm_id`.
+    Arm {
+        arm_id: usize,
+        types: Vec<Type>,
+    },
 }
 
 type TEnv = Option<Arc<TFrame>>;
@@ -813,17 +1256,171 @@ pub(crate) trait Typer {
 /// True if a value of type `t` can be used where `want` is expected:
 /// equal types, `never` and `any` (checked at run time), and host objects
 /// whose value has a compatible type.
+///
+/// Options are compatible if their contents are (`None` is `Option<never>`).
+/// Enums are compatible if they are the same enum. A record is compatible
+/// with a record type if it has all the required fields with compatible
+/// types and no field the target does not declare (unless it allows them);
+/// an optional field may be omitted, or hold a bare value or an option. A
+/// record type with `literal_only` fields accepts only a record literal
+/// written where it is expected (see [`Checker::check_record`]), so no
+/// other record type is compatible with it.
+///
+/// Allocation free; [`explain_mismatch`] says why this returns false.
 pub(crate) fn compatible(t: &Type, want: &Type) -> bool {
+    compatible_with(t, want, false)
+}
+
+/// `compatible`; with `allow_literal`, a target with `literal_only` fields
+/// is accepted (the caller has checked that the value is a record literal
+/// written in place, see [`inline_literal`]).
+fn compatible_with(t: &Type, want: &Type, allow_literal: bool) -> bool {
     match (t, want) {
         (Type::Never | Type::Any, _) | (_, Type::Any) => true,
-        (Type::Object(o), _) if !matches!(want, Type::Object(_)) => {
-            o.value().is_some_and(|v| compatible(v, want))
-        }
-        (Type::Array(a), Type::Array(b)) => compatible(a, b),
+        (Type::Object(o), _) if !matches!(want, Type::Object(_)) => o
+            .value()
+            .is_some_and(|v| compatible_with(v, want, allow_literal)),
+        (Type::Array(a), Type::Array(b)) => compatible_with(a, b, allow_literal),
         (Type::Tuple(a), Type::Tuple(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| compatible(x, y))
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| compatible_with(x, y, allow_literal))
         }
+        (Type::Option(a), Type::Option(b)) => compatible_with(a, b, allow_literal),
+        (Type::Record(a), Type::Record(b)) => {
+            // equal types are no proof of a literal: the value may be a
+            // field copied out of another variant
+            if !allow_literal && b.has_literal_field() {
+                return false;
+            }
+            Arc::ptr_eq(a, b)
+                || (a.fingerprint == b.fingerprint && a == b)
+                || compatible_record(a, b, allow_literal)
+        }
+        (Type::Enum(a), Type::Enum(b)) => a.id == b.id,
         _ => t == want,
+    }
+}
+
+/// Whether `node` builds its value from record literals written in place
+/// (through `if`, `let`, `match`, options, arrays and tuples), not from a
+/// binding, a function result or a variant payload that happens to have
+/// the same type.
+fn inline_literal(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::Record(_) | NodeKind::OptionNone => true,
+        NodeKind::OptionSome(a) => inline_literal(a),
+        NodeKind::Let { body, .. } => inline_literal(body),
+        NodeKind::If(_, a, b) => inline_literal(a) && inline_literal(b),
+        NodeKind::Array(items) | NodeKind::Tuple(items) => items.iter().all(inline_literal),
+        NodeKind::Match { arms, .. } => arms.iter().all(|a| inline_literal(&a.body)),
+        _ => false,
+    }
+}
+
+/// `compatible` for records; `allow_literal` accepts a target with
+/// `literal_only` fields (the caller has checked those fields).
+fn compatible_record(a: &RecordDef, b: &RecordDef, allow_literal: bool) -> bool {
+    if !allow_literal && b.has_literal_field() {
+        return false;
+    }
+    for (k, f) in &b.fields {
+        match a.fields.get(k) {
+            Some(af) => {
+                let ok = compatible_with(&af.ty, &f.ty, allow_literal)
+                    || matches!(&f.ty, Type::Option(inner) if f.optional && compatible_with(&af.ty, inner, allow_literal));
+                if !ok {
+                    return false;
+                }
+            }
+            None if f.optional => {}
+            None => return false,
+        }
+    }
+    b.allow_unknown || a.fields.keys().all(|k| b.fields.contains_key(k))
+}
+
+/// Why `compatible(actual, want)` is false, e.g. `field 'auth.username':
+/// expected string, got integer` or `missing field 'port'`. Only for error
+/// messages (it allocates); `""` if the types are compatible.
+pub(crate) fn explain_mismatch(actual: &Type, want: &Type) -> String {
+    explain(actual, want, &mut Vec::new(), false)
+}
+
+fn explain(actual: &Type, want: &Type, path: &mut Vec<Arc<str>>, allow_literal: bool) -> String {
+    let at = |msg: String, path: &[Arc<str>]| {
+        if path.is_empty() {
+            msg
+        } else {
+            format!("field '{}': {msg}", path.join("."))
+        }
+    };
+    match (actual, want) {
+        _ if compatible(actual, want) => String::new(),
+        (Type::Option(a), Type::Option(b)) => explain(a, b, path, false),
+        (Type::Array(a), Type::Array(b)) => explain(a, b, path, false),
+        (Type::Record(a), Type::Record(b)) => {
+            if !allow_literal && b.has_literal_field() {
+                let names: Vec<&str> = b
+                    .fields
+                    .iter()
+                    .filter(|(_, f)| f.literal_only)
+                    .map(|(k, _)| &**k)
+                    .collect();
+                return at(
+                    format!(
+                        "{want} can only be built by a record literal written in the constructor \
+                         (fields {} must be string literals); it cannot come from a binding, \
+                         a function result or a spread",
+                        names.join(", ")
+                    ),
+                    path,
+                );
+            }
+            for (k, f) in &b.fields {
+                match a.fields.get(k) {
+                    Some(af) => {
+                        path.push(k.clone());
+                        let m = if f.optional
+                            && let Type::Option(inner) = &f.ty
+                            && !compatible(&af.ty, &f.ty)
+                        {
+                            explain(&af.ty, inner, path, false)
+                        } else {
+                            explain(&af.ty, &f.ty, path, false)
+                        };
+                        path.pop();
+                        if !m.is_empty() {
+                            return m;
+                        }
+                    }
+                    None if f.optional => {}
+                    None => {
+                        let full: Vec<&str> = path
+                            .iter()
+                            .map(|p| &**p)
+                            .chain(std::iter::once(&**k))
+                            .collect();
+                        return format!("missing field '{}'", full.join("."));
+                    }
+                }
+            }
+            if !b.allow_unknown {
+                for k in a.fields.keys() {
+                    if !b.fields.contains_key(k) {
+                        let full: Vec<&str> = path
+                            .iter()
+                            .map(|p| &**p)
+                            .chain(std::iter::once(&**k))
+                            .collect();
+                        return format!("unknown field '{}'", full.join("."));
+                    }
+                }
+            }
+            at(format!("expected {want}, got {actual}"), path)
+        }
+        _ => at(format!("expected {want}, got {actual}"), path),
     }
 }
 
@@ -850,8 +1447,44 @@ pub(crate) fn join(a: &Type, b: &Type) -> Option<Type> {
             .map(|(a, b)| join(a, b))
             .collect::<Option<Vec<_>>>()
             .map(Type::Tuple),
+        (Type::Option(x), Type::Option(y)) => join(x, y).map(Type::option_of),
+        (Type::Enum(x), Type::Enum(y)) if x.id == y.id => Some(a.clone()),
+        (Type::Record(x), Type::Record(y)) => join_records(x, y, a),
         _ => None,
     }
+}
+
+/// Join of two record types: the same definition stays as it is (keeping
+/// its name and optional fields); two anonymous records with the same
+/// fields join field by field.
+fn join_records(x: &Arc<RecordDef>, y: &Arc<RecordDef>, a: &Type) -> Option<Type> {
+    if Arc::ptr_eq(x, y) || x == y {
+        return Some(a.clone());
+    }
+    let anon = |d: &RecordDef| {
+        d.name.is_none()
+            && !d.allow_unknown
+            && d.fields.values().all(|f| !f.optional && !f.literal_only)
+    };
+    if !anon(x) || !anon(y) || x.fields.len() != y.fields.len() {
+        return None;
+    }
+    let mut fields = BTreeMap::new();
+    for (k, fx) in &x.fields {
+        let fy = y.fields.get(k)?;
+        let ty = join(&fx.ty, &fy.ty)?;
+        fields.insert(
+            k.clone(),
+            FieldDef {
+                ty,
+                optional: false,
+                literal_only: false,
+            },
+        );
+    }
+    Some(Type::Record(Arc::new(RecordDef::from_parts(
+        None, fields, false,
+    ))))
 }
 
 /// A host object type replaced by its value type, one level deep.
@@ -883,6 +1516,21 @@ struct Checker<'a> {
     env: &'a Env,
     fns: &'a [FnDef],
     lets: &'a [LetDef],
+    /// String literals found at literal-only places. Not journaled: a
+    /// fixpoint round or a repeated instantiation adds the same literals
+    /// again, and a set union is idempotent.
+    literals: BTreeMap<LiteralSlotKey, BTreeSet<Arc<str>>>,
+    /// Record literals with literal-only fields written as variant
+    /// arguments; a set, so repeated instantiations add nothing.
+    sites: BTreeSet<RecordSite>,
+    /// The variant (or record type) whose argument is being checked, for
+    /// the keys of `literals`.
+    lit_ctx: Option<(Arc<str>, Arc<str>)>,
+    /// Field names from the argument down to the record being checked.
+    lit_path: Vec<Arc<str>>,
+    /// The expression being checked is the value of an optional record
+    /// field, so a bare value is as good as an option there.
+    bare_ok: bool,
     slot_types: HashMap<(Arc<TFrame>, u32), Option<Type>>,
     insts: HashMap<InstKey, InstState>,
     /// Entries added to the maps above, so that a fixpoint round can be
@@ -934,13 +1582,25 @@ fn signature_call(params: &[Type], ret: &Type, args: &[Type]) -> Result<Type, Ty
     }
     for (i, (a, p)) in args.iter().zip(params).enumerate() {
         if !compatible(a, p) {
-            return Err(TyErr::Msg(format!(
-                "argument {} type mismatch, required: {p} provided: {a}",
-                i + 1
-            )));
+            return Err(TyErr::Msg(mismatch_message(i, a, p)));
         }
     }
     Ok(ret.clone())
+}
+
+#[cold]
+#[inline(never)]
+fn mismatch_message(i: usize, a: &Type, p: &Type) -> String {
+    let mut msg = format!(
+        "argument {} type mismatch, required: {p} provided: {a}",
+        i + 1
+    );
+    // records say which field does not fit
+    let why = explain_mismatch(a, p);
+    if !why.is_empty() && !why.starts_with("expected ") {
+        msg.push_str(&format!(" ({why})"));
+    }
+    msg
 }
 
 #[inline(never)]
@@ -994,7 +1654,109 @@ fn interpolation_error(t: &Type) -> Option<String> {
         Type::Function(_) => Some(format!(
             "cannot interpolate {t} into a template; call the function"
         )),
+        Type::Record(_) | Type::Enum(_) | Type::Option(_) => Some(format!(
+            "cannot interpolate {t} into a template; use to_string(...)"
+        )),
     }
+}
+
+/// The type of a constant (only literals occur, but every value has one).
+fn const_type(v: &Value) -> Type {
+    fn items(s: &[Value]) -> Vec<Type> {
+        s.iter().map(const_type).collect()
+    }
+    match v {
+        Value::Integer(_) => Type::Integer,
+        Value::Boolean(_) => Type::Boolean,
+        Value::String(_) => Type::String,
+        Value::Array(s) => Type::array_of(
+            items(s)
+                .iter()
+                .try_fold(Type::Never, |acc, t| join(&acc, t))
+                .unwrap_or(Type::Any),
+        ),
+        Value::Tuple(s) => Type::Tuple(items(s)),
+        Value::Record(r) => {
+            let fields = r
+                .fields()
+                .iter()
+                .map(|(k, x)| {
+                    let f = FieldDef {
+                        ty: const_type(x),
+                        optional: false,
+                        literal_only: false,
+                    };
+                    (k.clone(), f)
+                })
+                .collect();
+            Type::Record(Arc::new(RecordDef::from_parts(None, fields, false)))
+        }
+        Value::Variant(var) if var.is_option() => {
+            Type::option_of(var.payload().map_or(Type::Never, const_type))
+        }
+        // only produced by the host, not by literals
+        Value::Variant(_) | Value::Object(_) | Value::Function(_) => Type::Any,
+    }
+}
+
+/// The reason a value of type `t` does not fit `want`, for messages.
+fn mismatch_text(t: &Type, want: &Type) -> String {
+    let why = explain_mismatch(t, want);
+    if why.starts_with("expected ") {
+        why
+    } else {
+        format!("expected {want}, got {t}: {why}")
+    }
+}
+
+/// Like `mismatch_text` for a record literal checked against a record type
+/// with literal-only fields (those were already checked).
+fn mismatch_text_lit(t: &Type, want: &Type) -> String {
+    let (Type::Record(a), Type::Record(b)) = (t, want) else {
+        return mismatch_text(t, want);
+    };
+    let why = explain(&Type::Record(a.clone()), want, &mut Vec::new(), true);
+    let _ = b;
+    if why.starts_with("expected ") {
+        why
+    } else {
+        format!("expected {want}, got {t}: {why}")
+    }
+}
+
+/// Why a value of type `t` is not accepted for `want`, which has
+/// `literal_only` parts, though it is not written in place.
+fn not_inline_text(t: &Type, want: &Type) -> String {
+    let why = explain_mismatch(t, want);
+    if why.is_empty() || why.starts_with("expected ") {
+        format!(
+            "{want} can only be built by a record literal written in the constructor; it \
+             cannot come from a binding, a function result or a variant argument"
+        )
+    } else {
+        format!("expected {want}, got {t}: {why}")
+    }
+}
+
+/// What a node is, for "must be a literal, not ..." messages.
+fn describe_node(k: &NodeKind) -> &'static str {
+    match k {
+        NodeKind::Arg { .. } => "a function parameter",
+        NodeKind::Global(_) => "a global value",
+        NodeKind::Template(_) | NodeKind::Text(_) => "a template",
+        NodeKind::Call(..)
+        | NodeKind::CallLocal { .. }
+        | NodeKind::CallBuiltin { .. }
+        | NodeKind::CallHost { .. } => "a function call",
+        NodeKind::Const(_) => "a value that is not a string",
+        NodeKind::Record(_) => "a record",
+        _ => "another expression",
+    }
+}
+
+/// `t` is the expected type itself or compatible with it.
+fn fits(t: &Type, want: &Type) -> bool {
+    t == want || compatible(t, want)
 }
 
 fn frame_at(env: &TEnv, up: u32) -> Option<&Arc<TFrame>> {
@@ -1021,12 +1783,29 @@ impl Checker<'_> {
         self.err(span, "internal error: unresolved scope")
     }
 
+    #[inline(always)]
     fn check(&mut self, node: &Node, env: &TEnv) -> Result<Type, CompileError> {
+        self.check_exp(node, env, None)
+    }
+
+    /// Checks `node`, which is used where `expected` (if any) is wanted.
+    /// The expectation is only a hint passed down to the nodes that can use
+    /// it (variant arguments, host function arguments, both branches of an
+    /// `if`, the body of a `let`, record fields); the caller still checks
+    /// that the returned type is compatible. It is not part of any cache
+    /// key: a `let` binding or function instantiation is checked without
+    /// it.
+    fn check_exp(
+        &mut self,
+        node: &Node,
+        env: &TEnv,
+        expected: Option<&Type>,
+    ) -> Result<Type, CompileError> {
         if self.depth >= MAX_CHECK_DEPTH {
             return Err(self.too_deep(node.span));
         }
         self.depth += 1;
-        let r = self.check_inner(node, env);
+        let r = self.check_inner(node, env, expected);
         self.depth -= 1;
         r
     }
@@ -1053,6 +1832,16 @@ impl Checker<'_> {
 
     #[cold]
     #[inline(never)]
+    /// A value for a place whose type has `literal_only` parts must be
+    /// written in place: not a binding, a function result or the payload
+    /// of another variant, even if its type is the same.
+    fn need_inline(&self, node: &Node, t: &Type, want: &Type) -> Result<(), CompileError> {
+        if want.has_literal_only() && !inline_literal(node) {
+            return Err(self.err(node.span, not_inline_text(t, want)));
+        }
+        Ok(())
+    }
+
     fn too_deep(&self, span: Span) -> CompileError {
         self.err(
             span,
@@ -1076,20 +1865,24 @@ impl Checker<'_> {
     // keep the frames on the recursion path small.
 
     #[inline(never)]
-    fn check_inner(&mut self, node: &Node, env: &TEnv) -> Result<Type, CompileError> {
+    fn check_inner(
+        &mut self,
+        node: &Node,
+        env: &TEnv,
+        expected: Option<&Type>,
+    ) -> Result<Type, CompileError> {
         let span = node.span;
         match &node.kind {
-            NodeKind::Const(Value::Integer(_)) => Ok(Type::Integer),
-            NodeKind::Const(Value::Boolean(_)) => Ok(Type::Boolean),
-            NodeKind::Const(_) => Ok(Type::String),
+            NodeKind::Const(v) => Ok(const_type(v)),
             NodeKind::Arg { up, idx } => self.arg_type(*up, *idx, env, span),
+            NodeKind::Bind { up, idx } => self.bind_type(*up, *idx, env, span),
             NodeKind::Slot { up, idx } => self.check_slot(*up, *idx, env, span),
             NodeKind::LocalFn { up, fn_id } => self.check_local_fn(*up, *fn_id, env, span),
             NodeKind::Global(i) => Ok(self.env.globals[*i as usize].1.clone()),
             NodeKind::HostFn(i) => Ok(self.host_fn_type(*i)),
             NodeKind::Builtin(b) => Ok(builtin_type(*b)),
-            NodeKind::Array(items) => self.check_array(items, env),
-            NodeKind::Tuple(items) => self.check_tuple(items, env, span),
+            NodeKind::Array(items) => self.check_array(items, env, expected),
+            NodeKind::Tuple(items) => self.check_tuple(items, env, span, expected),
             NodeKind::Template(parts) => self.check_template(parts, env),
             NodeKind::Text(a) => self.check_text(a, env),
             NodeKind::Unary(op, a) => self.check_unary(*op, a, env),
@@ -1109,8 +1902,17 @@ impl Checker<'_> {
                 self.check_call_builtin(*builtin, args, env, span)
             }
             NodeKind::CallHost { idx, args } => self.check_call_host(*idx, args, env, span),
-            NodeKind::If(c, a, b) => self.check_if(c, a, b, env, span),
-            NodeKind::Let { let_id, body } => self.check_let(*let_id, body, env),
+            NodeKind::If(c, a, b) => self.check_if(c, a, b, env, span, expected),
+            NodeKind::Let { let_id, body } => self.check_let(*let_id, body, env, expected),
+            NodeKind::Match {
+                scrutinee,
+                arms,
+                info,
+            } => self.check_match(scrutinee, arms, info, env, span, expected),
+            NodeKind::Record(_)
+            | NodeKind::Variant { .. }
+            | NodeKind::OptionNone
+            | NodeKind::OptionSome(_) => self.check_adt(node, env, expected),
         }
     }
 
@@ -1192,6 +1994,16 @@ impl Checker<'_> {
         }
     }
 
+    fn bind_type(&self, up: u32, idx: u32, env: &TEnv, span: Span) -> Result<Type, CompileError> {
+        match frame_at(env, up).map(|f| &f.kind) {
+            Some(TFrameKind::Arm { types, .. }) => types
+                .get(idx as usize)
+                .cloned()
+                .ok_or_else(|| self.internal(span)),
+            _ => Err(self.internal(span)),
+        }
+    }
+
     fn host_fn_type(&self, idx: u32) -> Type {
         let f = &self.env.functions[idx as usize];
         Type::function(f.params.clone(), f.ret.clone())
@@ -1203,18 +2015,49 @@ impl Checker<'_> {
         items: &[Node],
         env: &TEnv,
         span: Span,
+        expected: Option<&Type>,
     ) -> Result<Type, CompileError> {
-        let t = Type::Tuple(self.check_all(items, env)?);
-        self.bounded(t, span)
+        let mut ts = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let want = match expected {
+                Some(Type::Tuple(w)) if w.len() == items.len() => Some(&w[i]),
+                _ => None,
+            };
+            let t = self.check_exp(item, env, want)?;
+            if let Some(w) = want {
+                self.need_inline(item, &t, w)?;
+            }
+            ts.push(t);
+        }
+        self.bounded(Type::Tuple(ts), span)
     }
 
     #[inline(never)]
-    fn check_array(&mut self, items: &[Node], env: &TEnv) -> Result<Type, CompileError> {
+    fn check_array(
+        &mut self,
+        items: &[Node],
+        env: &TEnv,
+        expected: Option<&Type>,
+    ) -> Result<Type, CompileError> {
+        let want = match expected {
+            Some(Type::Array(w)) if !matches!(**w, Type::Any | Type::Never) => Some(&**w),
+            _ => None,
+        };
         let mut t = Type::Never;
+        let mut all_fit = want.is_some();
         for item in items {
-            let it = self.check(item, env)?;
+            let it = self.check_exp(item, env, want)?;
+            if let Some(w) = want {
+                self.need_inline(item, &it, w)?;
+            }
+            all_fit &= want.is_some_and(|w| fits(&it, w));
             t = match join(&t, &it) {
                 Some(j) => j,
+                // elements that differ in optional fields still all fit the
+                // element type that is expected
+                None if all_fit => {
+                    return self.check_array_fit(items, env, want);
+                }
                 None => {
                     return Err(self.err(
                         item.span,
@@ -1225,7 +2068,43 @@ impl Checker<'_> {
                 }
             };
         }
+        if let Some(w) = want
+            && all_fit
+            && !matches!(w, Type::Any | Type::Never)
+            && t != *w
+        {
+            return Ok(Type::array_of(w.clone()));
+        }
         Ok(Type::array_of(t))
+    }
+
+    /// The type of an array literal whose elements do not join but all fit
+    /// the expected element type: the expected array type. `want` is the
+    /// element type; the elements were checked against it by the caller up
+    /// to the first one that did not join, so the rest are checked here.
+    #[cold]
+    #[inline(never)]
+    fn check_array_fit(
+        &mut self,
+        items: &[Node],
+        env: &TEnv,
+        want: Option<&Type>,
+    ) -> Result<Type, CompileError> {
+        let Some(w) = want else {
+            return Err(self.internal(Span::default()));
+        };
+        for item in items {
+            let it = self.check_exp(item, env, want)?;
+            if !fits(&it, w) {
+                return Err(self.err(
+                    item.span,
+                    format!(
+                        "array member must have same type: required type={w}, mismatch type={it}"
+                    ),
+                ));
+            }
+        }
+        Ok(Type::array_of(w.clone()))
     }
 
     #[inline(never)]
@@ -1319,6 +2198,21 @@ impl Checker<'_> {
                 Some(t) => Ok(t.clone()),
                 None => Err(self.err(span, format!("{} has no field `{name}`", o.name()))),
             },
+            Type::Record(def) => match def.fields.get(name) {
+                Some(f) => Ok(f.ty.clone()),
+                None if def.allow_unknown => Ok(Type::Any),
+                None => {
+                    let names: Vec<&str> = def.fields.keys().map(|k| &**k).collect();
+                    Err(self.err(
+                        span,
+                        format!(
+                            "{} has no field `{name}` (fields: {})",
+                            Type::Record(def.clone()),
+                            names.join(", ")
+                        ),
+                    ))
+                }
+            },
             t @ (Type::Any | Type::Never) => Ok(t),
             Type::Tuple(_) => Err(self.err(span, format!("Can not access a tuple with: {name}"))),
             t => Err(self.err(
@@ -1355,7 +2249,38 @@ impl Checker<'_> {
         env: &TEnv,
         span: Span,
     ) -> Result<Type, CompileError> {
-        let at = self.check_all(args, env)?;
+        // host functions have declared parameter types to pass down
+        let at = match &ft {
+            Type::Function(f) if matches!(&f.0, FnKind::Signature { params, .. } if params.len() == args.len()) =>
+            {
+                let FnKind::Signature { params, .. } = &f.0 else {
+                    return Err(self.internal(span));
+                };
+                // literals are only collected for the arguments of a variant
+                let saved = (self.lit_ctx.take(), mem::take(&mut self.lit_path));
+                let bare = mem::replace(&mut self.bare_ok, false);
+                let r = args
+                    .iter()
+                    .zip(params)
+                    .enumerate()
+                    .map(|(i, (a, p))| {
+                        let t = self.check_exp(a, env, Some(p))?;
+                        if p.has_literal_only() {
+                            // written in place, and then it must fit
+                            if !inline_literal(a) || !compatible_with(&t, p, true) {
+                                return Err(self.err(a.span, mismatch_message(i, &t, p)));
+                            }
+                            return Ok(Type::Never);
+                        }
+                        Ok(t)
+                    })
+                    .collect::<Result<Vec<_>, CompileError>>();
+                self.bare_ok = bare;
+                (self.lit_ctx, self.lit_path) = saved;
+                r?
+            }
+            _ => self.check_all(args, env)?,
+        };
         self.call_type(&ft, at).map_err(|e| self.locate(span, e))
     }
 
@@ -1379,13 +2304,25 @@ impl Checker<'_> {
         b: &Node,
         env: &TEnv,
         span: Span,
+        expected: Option<&Type>,
     ) -> Result<Type, CompileError> {
         let tc = self.check(c, env)?;
         if !compatible(&tc, &Type::Boolean) {
             return Err(self.err(c.span, format!("Condition type {tc} is not a Boolean")));
         }
-        let ta = self.check(a, env)?;
-        let tb = self.check(b, env)?;
+        let ta = self.check_exp(a, env, expected)?;
+        let tb = self.check_exp(b, env, expected)?;
+        // When both branches fit the expected type it is the type of the
+        // `if`, even if the branches differ (one omits an optional field)
+        // or the expected type only accepts a literal written in place.
+        if let Some(e) = expected
+            && !matches!(e, Type::Any | Type::Never)
+            && (e.has_literal_only() || join(&ta, &tb).is_none())
+            && self.fits_here(&ta, e)
+            && self.fits_here(&tb, e)
+        {
+            return Ok(e.clone());
+        }
         join(&ta, &tb).ok_or_else(|| {
             self.err(
                 span,
@@ -1395,7 +2332,260 @@ impl Checker<'_> {
     }
 
     #[inline(never)]
-    fn check_let(&mut self, let_id: usize, body: &Node, env: &TEnv) -> Result<Type, CompileError> {
+    /// `fits`, also accepting a bare value for an expected option where
+    /// that is allowed (the value of an optional field).
+    fn fits_here(&self, t: &Type, want: &Type) -> bool {
+        fits(t, want) || (self.bare_ok && matches!(want, Type::Option(inner) if fits(t, inner)))
+    }
+
+    /// `match`: checks each pattern against the scrutinee type, then the
+    /// guards and bodies in the scope of the pattern variables, then
+    /// exhaustiveness and reachability.
+    #[inline(never)]
+    fn check_match(
+        &mut self,
+        scrutinee: &Node,
+        arms: &[MatchArm],
+        info: &MatchInfo,
+        env: &TEnv,
+        span: Span,
+        expected: Option<&Type>,
+    ) -> Result<Type, CompileError> {
+        // bindings keep the type of the scrutinee (a host object stays one)
+        let ts = self.check(scrutinee, env)?;
+        let mut tys: Vec<(Span, Type)> = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let frame = self.arm_frame(&ts, arm, env)?;
+            if let Some(g) = &arm.guard {
+                let tg = self.check(g, &frame)?;
+                if !compatible(&tg, &Type::Boolean) {
+                    return Err(self.err(g.span, format!("match guard type {tg} is not a Boolean")));
+                }
+            }
+            let tb = self.check_exp(&arm.body, &frame, expected)?;
+            tys.push((arm.body.span, tb));
+        }
+        self.check_arms(&shallow(&ts), arms, info, span)?;
+        self.join_arms(tys, expected)
+    }
+
+    /// The type of the whole `match`: the arms' types joined; if they do
+    /// not join but all fit the expected type, that type.
+    fn join_arms(
+        &self,
+        tys: Vec<(Span, Type)>,
+        expected: Option<&Type>,
+    ) -> Result<Type, CompileError> {
+        let joined = tys
+            .iter()
+            .try_fold(Type::Never, |acc, (_, t)| join(&acc, t));
+        if let Some(e) = expected
+            && !matches!(e, Type::Any | Type::Never)
+            && (e.has_literal_only() || joined.is_none())
+            && tys.iter().all(|(_, t)| self.fits_here(t, e))
+        {
+            return Ok(e.clone());
+        }
+        if let Some(j) = joined {
+            return Ok(j);
+        }
+        let mut acc = Type::Never;
+        for (sp, t) in &tys {
+            match join(&acc, t) {
+                Some(j) => acc = j,
+                None => {
+                    return Err(self.err(
+                        *sp,
+                        format!("match arms must have the same type: {acc} and {t}"),
+                    ));
+                }
+            }
+        }
+        Err(self.internal(Span::default()))
+    }
+
+    /// Exhaustiveness and reachability of `arms` for a scrutinee of type
+    /// `ts`, and the run-time guard for a scrutinee that is `any`.
+    fn check_arms(
+        &self,
+        ts: &Type,
+        arms: &[MatchArm],
+        info: &MatchInfo,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        if matches!(ts, Type::Never) {
+            return Ok(());
+        }
+        let outcome = info.analysis.get_or_init(|| {
+            let list: Vec<(&MatchPat, bool)> =
+                arms.iter().map(|a| (&a.pat, a.guard.is_some())).collect();
+            exhaustiveness::analyze(&list)
+        });
+        match outcome {
+            Outcome::Exhaustive => {}
+            Outcome::Unreachable(i) => {
+                return Err(self.err(
+                    arms[*i].pat.span,
+                    "unreachable match arm: the earlier arms already match every value this \
+                     pattern matches",
+                ));
+            }
+            Outcome::NonExhaustive(w) => {
+                return Err(self.err(span, format!("non-exhaustive match, missing: {w}")));
+            }
+            Outcome::Incompatible => {
+                return Err(self.err(span, "match patterns have incompatible types"));
+            }
+            Outcome::TooComplex => {
+                return Err(self.err(
+                    span,
+                    "match pattern too deeply nested or too wide: exhaustiveness could not be \
+                     checked",
+                ));
+            }
+        }
+        // With a top-level wildcard or binding arm, a value of another type
+        // is not an error: it falls through to that arm.
+        if matches!(ts, Type::Any)
+            && !arms
+                .iter()
+                .any(|a| matches!(a.pat.kind, PatKind::Wild | PatKind::Bind(_)))
+        {
+            let pats: Vec<&MatchPat> = arms.iter().map(|a| &a.pat).collect();
+            if let Some(t) = exhaustiveness::infer_type(&pats) {
+                let _ = info.guard_ty.set(t);
+            }
+        }
+        Ok(())
+    }
+
+    /// The scope of the variables bound by the pattern of `arm` matching a
+    /// value of type `ts` (`env` itself if it binds none).
+    fn arm_frame(&self, ts: &Type, arm: &MatchArm, env: &TEnv) -> Result<TEnv, CompileError> {
+        let mut types = vec![Type::Never; arm.nbinds];
+        self.check_pat(&arm.pat, ts, &mut types)?;
+        if types.is_empty() {
+            return Ok(env.clone());
+        }
+        Ok(Some(Arc::new(TFrame {
+            parent: env.clone(),
+            kind: TFrameKind::Arm {
+                arm_id: arm.id,
+                types,
+            },
+        })))
+    }
+
+    /// Checks that `p` can match a value of type `ty` and records the
+    /// types of the variables it binds.
+    fn check_pat(&self, p: &MatchPat, ty: &Type, binds: &mut [Type]) -> Result<(), CompileError> {
+        let t = shallow(ty);
+        let open = matches!(t, Type::Any | Type::Never);
+        let bad = |what: &str| self.err(p.span, format!("{what} cannot match a value of type {t}"));
+        match &p.kind {
+            PatKind::Wild => Ok(()),
+            PatKind::Bind(i) => {
+                binds[*i as usize] = ty.clone();
+                Ok(())
+            }
+            PatKind::Int(_) if open || t == Type::Integer => Ok(()),
+            PatKind::Int(_) => Err(bad("an integer pattern")),
+            PatKind::Bool(_) if open || t == Type::Boolean => Ok(()),
+            PatKind::Bool(_) => Err(bad("a boolean pattern")),
+            PatKind::Str(_) if open || t == Type::String => Ok(()),
+            PatKind::Str(_) => Err(bad("a string pattern")),
+            PatKind::None if open || matches!(t, Type::Option(_)) => Ok(()),
+            PatKind::None => Err(bad("`None`")),
+            PatKind::Some(sub) => match &t {
+                Type::Option(inner) => self.check_pat(sub, inner, binds),
+                Type::Any | Type::Never => self.check_pat(sub, &t, binds),
+                _ => Err(bad("`Some(..)`")),
+            },
+            PatKind::Variant {
+                enum_def,
+                tag,
+                payload,
+            } => {
+                let ok = open || matches!(&t, Type::Enum(d) if d.id == enum_def.id);
+                if !ok {
+                    return Err(bad(&format!("a pattern of enum `{}`", enum_def.name)));
+                }
+                match (payload, &enum_def.variants[*tag as usize].payload) {
+                    (Some(sub), Some(pt)) => self.check_pat(sub, pt, binds),
+                    _ => Ok(()),
+                }
+            }
+            PatKind::Tuple(items) => match &t {
+                Type::Tuple(ts) if ts.len() == items.len() => {
+                    for (i, it) in items.iter().zip(ts) {
+                        self.check_pat(i, it, binds)?;
+                    }
+                    Ok(())
+                }
+                Type::Any | Type::Never => {
+                    for i in items {
+                        self.check_pat(i, &t, binds)?;
+                    }
+                    Ok(())
+                }
+                _ => Err(bad(&format!("a tuple pattern of {} elements", items.len()))),
+            },
+            PatKind::Record { fields, rest } => match &t {
+                Type::Record(def) => {
+                    for (k, fp) in fields {
+                        match def.fields.get(k) {
+                            Some(fd) => self.check_pat(fp, &fd.ty, binds)?,
+                            None if def.allow_unknown => self.check_pat(fp, &Type::Any, binds)?,
+                            None => {
+                                let names: Vec<&str> = def.fields.keys().map(|k| &**k).collect();
+                                return Err(self.err(
+                                    fp.span,
+                                    format!(
+                                        "{t} has no field `{k}` (fields: {})",
+                                        names.join(", ")
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    if !rest {
+                        let missing: Vec<&str> = def
+                            .fields
+                            .keys()
+                            .filter(|k| !fields.iter().any(|(n, _)| n == *k))
+                            .map(|k| &**k)
+                            .collect();
+                        if !missing.is_empty() {
+                            return Err(self.err(
+                                p.span,
+                                format!(
+                                    "the pattern does not list the fields {}; \
+                                     list them or end the pattern with `..`",
+                                    missing.join(", ")
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
+                Type::Any | Type::Never => {
+                    for (_, fp) in fields {
+                        self.check_pat(fp, &t, binds)?;
+                    }
+                    Ok(())
+                }
+                _ => Err(bad("a record pattern")),
+            },
+        }
+    }
+
+    fn check_let(
+        &mut self,
+        let_id: usize,
+        body: &Node,
+        env: &TEnv,
+        expected: Option<&Type>,
+    ) -> Result<Type, CompileError> {
         let frame = Arc::new(TFrame {
             parent: env.clone(),
             kind: TFrameKind::Let { let_id },
@@ -1408,7 +2598,7 @@ impl Checker<'_> {
         for &fn_id in &def.fns {
             self.defined_in.push((fn_id, Some(frame.clone())));
         }
-        self.check(body, &Some(frame))
+        self.check_exp(body, &Some(frame), expected)
     }
 
     #[inline(never)]
@@ -1471,6 +2661,412 @@ impl Checker<'_> {
             }
         }
         Ok(Type::Boolean)
+    }
+
+    #[inline(never)]
+    fn check_adt(
+        &mut self,
+        node: &Node,
+        env: &TEnv,
+        expected: Option<&Type>,
+    ) -> Result<Type, CompileError> {
+        let span = node.span;
+        match &node.kind {
+            NodeKind::Record(items) => self.check_record(items, env, span, expected),
+            NodeKind::Variant {
+                enum_def,
+                tag,
+                payload,
+            } => self.check_variant(enum_def, *tag, payload.as_deref(), env, span),
+            NodeKind::OptionNone => Ok(Type::option_of(Type::Never)),
+            NodeKind::OptionSome(a) => self.check_option_some(a, env, span, expected),
+            _ => Err(self.internal(span)),
+        }
+    }
+
+    #[inline(never)]
+    fn check_option_some(
+        &mut self,
+        a: &Node,
+        env: &TEnv,
+        span: Span,
+        expected: Option<&Type>,
+    ) -> Result<Type, CompileError> {
+        let inner = match expected {
+            Some(Type::Option(t)) => Some(&**t),
+            _ => None,
+        };
+        let ta = self.check_exp(a, env, inner)?;
+        if let Some(w) = inner {
+            self.need_inline(a, &ta, w)?;
+        }
+        self.bounded(Type::option_of(ta), span)
+    }
+
+    /// `Enum::Variant(arg)`: the argument is checked against the declared
+    /// payload type (which is passed down as the expectation).
+    #[inline(never)]
+    fn check_variant(
+        &mut self,
+        def: &Arc<EnumDef>,
+        tag: u16,
+        payload: Option<&Node>,
+        env: &TEnv,
+        span: Span,
+    ) -> Result<Type, CompileError> {
+        let vd = &def.variants[tag as usize];
+        if let (Some(arg), Some(want)) = (payload, &vd.payload) {
+            let key = (def.name.clone(), vd.name.clone());
+            let saved = (self.lit_ctx.replace(key), mem::take(&mut self.lit_path));
+            let bare = mem::replace(&mut self.bare_ok, false);
+            let r = self.check_variant_arg(def, vd, arg, want, env, span);
+            self.bare_ok = bare;
+            (self.lit_ctx, self.lit_path) = saved;
+            r?;
+        }
+        Ok(Type::Enum(def.clone()))
+    }
+
+    fn check_variant_arg(
+        &mut self,
+        def: &EnumDef,
+        vd: &super::types::VariantDef,
+        arg: &Node,
+        want: &Type,
+        env: &TEnv,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let _ = span;
+        let ta = self.check_exp(arg, env, Some(want))?;
+        let what = format!("{}::{}", def.name, vd.name);
+        let literal = want.has_literal_only();
+        if !compatible_with(&ta, want, literal) {
+            return Err(self.err(
+                arg.span,
+                format!("argument of {what}: {}", mismatch_text(&ta, want)),
+            ));
+        }
+        if literal && !inline_literal(arg) {
+            return Err(self.err(
+                arg.span,
+                format!("argument of {what}: {}", not_inline_text(&ta, want)),
+            ));
+        }
+        if vd.literal_only {
+            match want {
+                Type::Record(_) => {
+                    if !matches!(arg.kind, NodeKind::Record(_)) {
+                        return Err(self.err(
+                            arg.span,
+                            format!(
+                                "the argument of {what} must be a record written in the constructor"
+                            ),
+                        ));
+                    }
+                }
+                _ if literal => {}
+                _ => {
+                    let key = LiteralSlotKey {
+                        enum_name: def.name.clone(),
+                        variant: vd.name.clone(),
+                        field: None,
+                    };
+                    let place = format!("the argument of {what}");
+                    self.collect_literals(arg, env, key, &place, 0)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that `node` is a string literal, or built from literals only
+    /// by `if` and `let` bindings, and records them under `key`.
+    /// `place` names the checked place in the error message.
+    fn collect_literals(
+        &mut self,
+        node: &Node,
+        env: &TEnv,
+        key: LiteralSlotKey,
+        place: &str,
+        depth: usize,
+    ) -> Result<Vec<Arc<str>>, CompileError> {
+        let mut found = Vec::new();
+        let mut walk = LitWalk::default();
+        self.literal_strings(node, env, place, depth, &mut walk, &mut found)?;
+        self.literals
+            .entry(key)
+            .or_default()
+            .extend(found.iter().cloned());
+        Ok(found)
+    }
+
+    fn literal_strings(
+        &mut self,
+        node: &Node,
+        env: &TEnv,
+        place: &str,
+        depth: usize,
+        walk: &mut LitWalk,
+        out: &mut Vec<Arc<str>>,
+    ) -> Result<(), CompileError> {
+        if depth >= MAX_CHECK_DEPTH {
+            return Err(self.too_deep(node.span));
+        }
+        walk.budget += 1;
+        if walk.budget > MAX_INSTANTIATIONS {
+            return Err(self.err(
+                node.span,
+                "program too complex to type check (too many literal paths)",
+            ));
+        }
+        match &node.kind {
+            NodeKind::Const(Value::String(s)) => out.push(s.clone()),
+            NodeKind::If(_, a, b) => {
+                self.literal_strings(a, env, place, depth + 1, walk, out)?;
+                self.literal_strings(b, env, place, depth + 1, walk, out)?;
+            }
+            NodeKind::OptionSome(a) => self.literal_strings(a, env, place, depth + 1, walk, out)?,
+            NodeKind::OptionNone => {}
+            NodeKind::Let { let_id, body } => {
+                let frame = Some(Arc::new(TFrame {
+                    parent: env.clone(),
+                    kind: TFrameKind::Let { let_id: *let_id },
+                }));
+                self.literal_strings(body, &frame, place, depth + 1, walk, out)?;
+            }
+            NodeKind::Slot { up, idx } => {
+                let frame = self.frame(env, *up, node.span)?;
+                let TFrameKind::Let { let_id } = frame.kind else {
+                    return Err(self.internal(node.span));
+                };
+                // The union of literals is idempotent: visit each slot once.
+                if !walk.seen.insert((Arc::as_ptr(&frame) as usize, *idx)) {
+                    return Ok(());
+                }
+                let lets = self.lets;
+                let value = &lets[let_id].values[*idx as usize];
+                self.literal_strings(value, &Some(frame), place, depth + 1, walk, out)?;
+            }
+            NodeKind::Match {
+                scrutinee, arms, ..
+            } => {
+                let ts = self.check(scrutinee, env)?;
+                for arm in arms {
+                    let frame = self.arm_frame(&ts, arm, env)?;
+                    self.literal_strings(&arm.body, &frame, place, depth + 1, walk, out)?;
+                }
+            }
+            _ => {
+                return Err(self.err(
+                    node.span,
+                    format!(
+                        "{place} must be a string literal written in the constructor \
+                         (a literal, or `if`/`let` over literals), not {}",
+                        describe_node(&node.kind)
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A record literal. With a record type expected, each field is checked
+    /// with the declared type of the field as its expectation, so e.g. both
+    /// branches of an `if` in a field are checked against it.
+    #[inline(never)]
+    fn check_record(
+        &mut self,
+        items: &[RecItem],
+        env: &TEnv,
+        span: Span,
+        expected: Option<&Type>,
+    ) -> Result<Type, CompileError> {
+        let def: Option<Arc<RecordDef>> = match expected {
+            Some(Type::Record(d)) => Some(d.clone()),
+            Some(Type::Option(inner)) => match &**inner {
+                Type::Record(d) => Some(d.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let literal_def = def.as_ref().filter(|d| d.has_literal_field());
+        let saved_ctx = if let Some(d) = literal_def
+            && self.lit_ctx.is_none()
+        {
+            let name = d.name.clone().unwrap_or_else(|| Arc::from(""));
+            Some(self.lit_ctx.replace((Arc::from(""), name)))
+        } else {
+            None
+        };
+        let r = self.check_record_items(items, env, span, def.as_deref());
+        let r = match (r, literal_def) {
+            (Ok((ty, explicit)), Some(d)) => self
+                .check_literal_fields(d, &ty, &explicit, env, span)
+                .map(|found| {
+                    self.record_site(items, found);
+                    Type::Record(d.clone())
+                }),
+            (Ok((ty, _)), None) => Ok(ty),
+            (Err(e), _) => Err(e),
+        };
+        if let Some(c) = saved_ctx {
+            self.lit_ctx = c;
+        }
+        r
+    }
+
+    /// Types of the record literal (as an anonymous record) and the nodes
+    /// of the fields written out in the literal (not copied by a spread).
+    fn check_record_items<'n>(
+        &mut self,
+        items: &'n [RecItem],
+        env: &TEnv,
+        span: Span,
+        def: Option<&RecordDef>,
+    ) -> Result<(Type, BTreeMap<Arc<str>, &'n Node>), CompileError> {
+        let mut fields: BTreeMap<Arc<str>, FieldDef> = BTreeMap::new();
+        let mut explicit: BTreeMap<Arc<str>, &Node> = BTreeMap::new();
+        for item in items {
+            match item {
+                RecItem::Field(k, n) => {
+                    let fd = def.and_then(|d| d.fields.get(k));
+                    let want = fd.map(|f| &f.ty);
+                    self.lit_path.push(k.clone());
+                    let outer = mem::replace(&mut self.bare_ok, fd.is_some_and(|f| f.optional));
+                    let t = self.check_exp(n, env, want);
+                    self.bare_ok = outer;
+                    self.lit_path.pop();
+                    if let (Some(w), Ok(t)) = (want, &t) {
+                        self.need_inline(n, t, w)?;
+                    }
+                    fields.insert(
+                        k.clone(),
+                        FieldDef {
+                            ty: t?,
+                            optional: false,
+                            literal_only: false,
+                        },
+                    );
+                    explicit.insert(k.clone(), n);
+                }
+                RecItem::Spread(n) => match self.check(n, env)? {
+                    Type::Record(src)
+                        if src.name.is_none()
+                            && src.fields.values().all(|f| !f.optional && !f.literal_only) =>
+                    {
+                        for (k, f) in &src.fields {
+                            fields.insert(k.clone(), f.clone());
+                            explicit.remove(k);
+                        }
+                    }
+                    Type::Never => {}
+                    t @ Type::Record(_) => {
+                        return Err(self.err(
+                            n.span,
+                            format!(
+                                "cannot spread {t}: only records written as literals (without \
+                                 optional fields) can be spread"
+                            ),
+                        ));
+                    }
+                    t => return Err(self.err(n.span, format!("cannot spread {t} into a record"))),
+                },
+            }
+        }
+        let t = Type::Record(Arc::new(RecordDef::from_parts(None, fields, false)));
+        Ok((self.bounded(t, span)?, explicit))
+    }
+
+    /// Remembers the keys of a record literal that is the argument of a
+    /// variant (see [`RecordSite`]).
+    fn record_site(&mut self, items: &[RecItem], found: BTreeMap<Arc<str>, Vec<Arc<str>>>) {
+        if !self.lit_path.is_empty() {
+            return;
+        }
+        let Some((enum_name, variant)) = self.lit_ctx.clone() else {
+            return;
+        };
+        let literals = found
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect();
+        let spread = items.iter().any(|i| matches!(i, RecItem::Spread(_)));
+        let keys = items
+            .iter()
+            .filter_map(|i| match i {
+                RecItem::Field(k, _) => Some(k.clone()),
+                RecItem::Spread(_) => None,
+            })
+            .collect();
+        self.sites.insert(RecordSite {
+            enum_name,
+            variant,
+            keys,
+            spread,
+            literals,
+        });
+    }
+
+    /// The literal-only fields of the record literal against `def` must be
+    /// written in the literal as string literals; then the literal must fit
+    /// `def` otherwise.
+    fn check_literal_fields(
+        &mut self,
+        def: &RecordDef,
+        ty: &Type,
+        explicit: &BTreeMap<Arc<str>, &Node>,
+        env: &TEnv,
+        span: Span,
+    ) -> Result<BTreeMap<Arc<str>, Vec<Arc<str>>>, CompileError> {
+        let Type::Record(actual) = ty else {
+            return Err(self.internal(span));
+        };
+        if !compatible_record(actual, def, true) {
+            let want = Type::Record(Arc::new(def.clone()));
+            return Err(self.err(span, mismatch_text_lit(ty, &want)));
+        }
+        let (enum_name, variant) = self
+            .lit_ctx
+            .clone()
+            .unwrap_or_else(|| (Arc::from(""), Arc::from("")));
+        let mut collected = BTreeMap::new();
+        for (k, f) in def.fields.iter().filter(|(_, f)| f.literal_only) {
+            let mut path = self.lit_path.clone();
+            path.push(k.clone());
+            let joined = path.join(".");
+            let place = format!(
+                "field '{k}' of {}",
+                if enum_name.is_empty() {
+                    def.name.as_deref().unwrap_or("the record").to_string()
+                } else {
+                    format!("{enum_name}::{variant}")
+                }
+            );
+            match explicit.get(k) {
+                Some(n) => {
+                    let key = LiteralSlotKey {
+                        enum_name: enum_name.clone(),
+                        variant: variant.clone(),
+                        field: Some(Arc::from(joined.as_str())),
+                    };
+                    let found = self.collect_literals(n, env, key, &place, 0)?;
+                    collected.insert(k.clone(), found);
+                }
+                None if actual.fields.contains_key(k) => {
+                    return Err(self.err(
+                        span,
+                        format!(
+                            "{place} must be a string literal written in the constructor, \
+                             not copied by `..`"
+                        ),
+                    ));
+                }
+                None => {
+                    let _ = f;
+                }
+            }
+        }
+        Ok(collected)
     }
 
     fn closure_type(&self, fn_id: usize, env: TEnv) -> Type {
