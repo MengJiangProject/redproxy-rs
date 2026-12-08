@@ -22,6 +22,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// TLS protocol version configuration
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct TlsProtocolConfig {
     #[serde(default = "default_true")]
     pub tls_1_2: bool,
@@ -324,6 +325,7 @@ impl TlsServerConfig {
 
 /// Client-specific TLS security configuration
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TlsClientSecurityConfig {
     /// Server Name Indication (SNI) hostname to use
     #[serde(default)]
@@ -331,7 +333,7 @@ pub struct TlsClientSecurityConfig {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[derive(Default)]
 pub struct TlsClientConfig {
     // Certificate verification configuration
@@ -353,11 +355,19 @@ pub struct TlsClientConfig {
     // Runtime state (not serialized)
     #[serde(skip)]
     client_config: Option<Arc<ClientConfig>>,
-    #[serde(default)]
+    #[serde(default, alias = "disableEarlyData")]
     disable_early_data: bool,
     /// ALPN protocols offered, set by the connector for its protocol before `init`
     #[serde(skip)]
     alpn_protocols: Vec<Vec<u8>>,
+    /// Fingerprint (serialized config + ALPN) that `client_config` was built from
+    #[serde(skip)]
+    built_from: Option<String>,
+    /// Fingerprint computed by `share_client_config_from` / `derive_with_alpn`, so the
+    /// following `init` does not serialize the configuration again. Cleared by
+    /// `set_alpn_protocols`.
+    #[serde(skip)]
+    fingerprint_cache: Option<String>,
 }
 
 impl TlsClientConfig {
@@ -428,7 +438,24 @@ impl TlsClientConfig {
         Ok(ret)
     }
 
+    fn fingerprint(&self) -> String {
+        format!(
+            "{}|{:?}",
+            serde_yaml_ng::to_string(self).unwrap_or_default(),
+            self.alpn_protocols
+        )
+    }
+
+    /// Build the rustls client config. Idempotent: returns immediately when already
+    /// built from an identical configuration and ALPN list.
     pub fn init(&mut self) -> Result<()> {
+        let fingerprint = self
+            .fingerprint_cache
+            .clone()
+            .unwrap_or_else(|| self.fingerprint());
+        if self.client_config.is_some() && self.built_from.as_deref() == Some(&fingerprint) {
+            return Ok(());
+        }
         let root_store = self.root_store()?;
 
         // Configure protocol versions
@@ -471,12 +498,56 @@ impl TlsClientConfig {
 
         let config = Arc::new(config);
         self.client_config = Some(config);
+        self.built_from = Some(fingerprint);
         Ok(())
     }
 
     /// Protocols to offer with ALPN; takes effect at the next `init`
     pub fn set_alpn_protocols(&mut self, protocols: Vec<Vec<u8>>) {
         self.alpn_protocols = protocols;
+        self.fingerprint_cache = None;
+    }
+
+    /// A copy of this (initialized) configuration that offers `alpn`. Reuses the
+    /// already built rustls configuration and reads no files.
+    pub fn derive_with_alpn(&self, alpn: Vec<Vec<u8>>) -> Result<TlsClientConfig> {
+        let base = self.client_config()?;
+        let mut config = (*base).clone();
+        config.alpn_protocols = alpn.clone();
+        let mut derived = self.clone();
+        derived.alpn_protocols = alpn;
+        derived.client_config = Some(Arc::new(config));
+        let fingerprint = derived.fingerprint();
+        derived.built_from = Some(fingerprint.clone());
+        derived.fingerprint_cache = Some(fingerprint);
+        Ok(derived)
+    }
+
+    /// Takes over the rustls configuration `base` has built when this
+    /// configuration is identical, so the next `init` reads no files.
+    /// Returns whether it did.
+    pub fn share_client_config_from(&mut self, base: &TlsClientConfig) -> bool {
+        match (&base.client_config, &base.built_from) {
+            (Some(cc), Some(built)) => {
+                let fingerprint = self.fingerprint();
+                if *built != fingerprint {
+                    return false;
+                }
+                self.client_config = Some(cc.clone());
+                self.built_from = Some(built.clone());
+                self.fingerprint_cache = Some(fingerprint);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether both use the very same built rustls configuration.
+    pub fn shares_client_config_with(&self, other: &TlsClientConfig) -> bool {
+        match (&self.client_config, &other.client_config) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     /// The rustls configuration built by `init`
@@ -528,6 +599,7 @@ impl TlsClientConfig {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct TlsClientAuthConfig {
     cert: PathBuf,
     key: PathBuf,
@@ -573,4 +645,36 @@ fn load_keys<P: AsRef<Path> + std::fmt::Debug>(path: P) -> Result<PrivateKeyDer<
         _ => return Err(anyhow!("fail to load private key: {:?}", path)),
     };
     Ok(key)
+}
+
+#[cfg(test)]
+mod client_config_tests {
+    use super::*;
+
+    fn provider() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let r: Result<TlsClientConfig, _> = serde_yaml_ng::from_str("insecure: true\ncaa: x\n");
+        assert!(r.is_err());
+        let r: Result<TlsClientConfig, _> = serde_yaml_ng::from_str("disableEarlyData: true\n");
+        assert!(r.is_ok());
+    }
+
+    #[test]
+    fn init_is_idempotent_and_honors_alpn_change() {
+        provider();
+        let mut c: TlsClientConfig = serde_yaml_ng::from_str("insecure: true\n").unwrap();
+        c.init().unwrap();
+        let first = c.client_config().unwrap();
+        c.init().unwrap();
+        assert!(Arc::ptr_eq(&first, &c.client_config().unwrap()));
+        c.set_alpn_protocols(vec![b"h2".to_vec()]);
+        c.init().unwrap();
+        let second = c.client_config().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.alpn_protocols, vec![b"h2".to_vec()]);
+    }
 }

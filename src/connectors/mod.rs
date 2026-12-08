@@ -1,15 +1,21 @@
+use crate::common::tls::TlsClientConfig;
 use crate::context::{ContextRef, Feature};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde_yaml_ng::Value;
 use std::{collections::HashMap, sync::Arc};
 
+pub use dynamic::SharedDynamicResources;
+
 mod direct;
+pub mod dynamic;
+pub mod dynamic_pool;
 pub mod http;
 pub mod httpx;
 pub mod loadbalance;
 #[cfg(feature = "quic")]
 mod quic;
+pub mod script_schema;
 mod socks;
 #[cfg(feature = "ssh")]
 pub mod ssh;
@@ -27,8 +33,29 @@ pub trait Connector: Send + Sync + std::any::Any {
         Ok(())
     }
     async fn connect(self: Arc<Self>, ctx: ContextRef) -> Result<()>;
+    /// `shutdown()` only releases idle resources and cached handles. It must not
+    /// interrupt active sessions.
     async fn shutdown(&self) -> Result<()> {
         Ok(())
+    }
+    /// Replaces the client TLS configuration with an initialized one (from a
+    /// `tlsProfile`), so `init` reads no certificate files. Fails for a
+    /// connector that does not use TLS.
+    fn set_tls_config(&mut self, tls: TlsClientConfig) -> Result<()> {
+        let _ = tls;
+        bail!("connector {} does not use TLS", self.name())
+    }
+    /// Builds a connector from this one's configuration with fields overridden
+    /// (`merged_yaml` is the full configuration). Connectors that hold
+    /// resources that are expensive to build (DNS resolver, TLS client
+    /// config, UDP port tables) reuse them. The result still needs `init`.
+    fn derive_with(
+        &self,
+        merged_yaml: &Value,
+        shared_resources: &SharedDynamicResources,
+    ) -> Result<ConnectorRef> {
+        let _ = shared_resources;
+        from_value(merged_yaml)
     }
     fn name(&self) -> &str;
     fn features(&self) -> &[Feature] {
@@ -55,6 +82,12 @@ pub fn from_config(cfg: &[Value]) -> Result<ConnectorRegistry> {
 }
 
 pub fn from_value(value: &Value) -> Result<ConnectorRef> {
+    if let Some(t) = value.get("template") {
+        if !t.is_bool() {
+            bail!("connector `template` must be a boolean");
+        }
+        return from_value(&dynamic::strip_template(value));
+    }
     let name = value
         .get("name")
         .and_then(Value::as_str)
@@ -80,5 +113,56 @@ pub fn from_value(value: &Value) -> Result<ConnectorRef> {
         "ssh" => ssh::from_value(value),
 
         name => bail!("unknown connector type: {:?}", name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn install_crypto() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
+    fn make(yaml: &str) -> ConnectorRef {
+        from_value(&serde_yaml_ng::from_str(yaml).unwrap()).unwrap()
+    }
+
+    const CASES: &[&str] = &[
+        "name: d\ntype: direct\n",
+        "name: s\ntype: socks\nserver: 127.0.0.1\nport: 1080\n",
+        "name: h1\ntype: httpx\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: http/1.1\ntls:\n  insecure: true\n",
+        "name: h2\ntype: httpx\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: h2\ntls:\n  insecure: true\n",
+    ];
+
+    #[tokio::test]
+    async fn dry_run_and_init_are_idempotent() {
+        install_crypto();
+        for yaml in CASES {
+            let mut c = make(yaml);
+            c.validate_dry_run().await.unwrap();
+            c.validate_dry_run().await.unwrap();
+            c.init().await.unwrap();
+            c.init().await.unwrap();
+            c.verify().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_safe_before_and_after_init_and_repeatable() {
+        install_crypto();
+        for yaml in CASES {
+            let mut c = make(yaml);
+            c.shutdown().await.unwrap();
+            c.init().await.unwrap();
+            c.shutdown().await.unwrap();
+            c.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn httpx_rejects_invalid_config() {
+        let bad = "name: h3\ntype: httpx\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: h3\n";
+        assert!(from_value(&serde_yaml_ng::from_str(bad).unwrap()).is_err());
     }
 }

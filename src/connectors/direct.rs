@@ -97,11 +97,29 @@ pub fn from_value(value: &serde_yaml_ng::Value) -> Result<ConnectorRef> {
     Ok(Box::new(ret))
 }
 
+/// Builds a connector for a `Connector::Direct` of a script: the shared DNS
+/// resolver and the UDP port table of its `bind` are injected, so nothing is
+/// built per request.
+pub(crate) fn from_value_shared(
+    value: &serde_yaml_ng::Value,
+    shared: &super::SharedDynamicResources,
+) -> Result<ConnectorRef> {
+    let mut config: DirectConnectorConfig =
+        serde_yaml_ng::from_value(value.clone()).context("parse direct connector config")?;
+    config.dns = Arc::new(shared.dns_for(&config.dns.servers)?);
+    let udp_binds = shared.udp_binds_for(config.bind);
+    Ok(Box::new(DirectConnector {
+        config,
+        udp_binds,
+        socket_ops: Arc::new(RealSocketOps),
+    }))
+}
+
 #[async_trait]
 impl<S: SocketOps + Send + Sync + 'static> super::Connector for DirectConnector<S> {
     async fn init(&mut self) -> Result<()> {
         let bind = self.bind;
-        let dns = Arc::get_mut(&mut self.dns).unwrap();
+        let dns = Arc::make_mut(&mut self.dns);
         dns.init()?;
         if let Some(addr) = bind {
             debug!("bind address set, overriding dns family");
@@ -112,6 +130,26 @@ impl<S: SocketOps + Send + Sync + 'static> super::Connector for DirectConnector<
             }
         }
         Ok(())
+    }
+
+    fn derive_with(
+        &self,
+        merged_yaml: &serde_yaml_ng::Value,
+        shared: &super::SharedDynamicResources,
+    ) -> Result<ConnectorRef> {
+        let mut config: DirectConnectorConfig = serde_yaml_ng::from_value(merged_yaml.clone())
+            .context("parse derived direct connector config")?;
+        // Reuse the base's resolver; `init` then only sets the family for
+        // the new `bind`, from the configured (not the overridden) family.
+        let mut dns = (*config.dns).clone();
+        dns.share_resolver_from(&self.dns);
+        config.dns = Arc::new(dns);
+        let udp_binds = shared.udp_binds_for(config.bind);
+        Ok(Box::new(DirectConnector {
+            config,
+            udp_binds,
+            socket_ops: Arc::new(RealSocketOps),
+        }))
     }
 
     fn name(&self) -> &str {
@@ -424,6 +462,16 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn init_with_shared_dns_arc_does_not_panic_and_is_idempotent() {
+        let mut c = create_test_connector(Arc::new(MockSocketOps::new()));
+        let shared = c.config.dns.clone();
+        c.init().await.unwrap();
+        c.init().await.unwrap();
+        // the shared Arc was cloned-on-write, so the original is untouched
+        assert!(!Arc::ptr_eq(&shared, &c.config.dns));
+    }
+
     async fn create_test_context(target: TargetAddress, feature: Feature) -> ContextRef {
         let manager = Arc::new(ContextManager::default());
         let source = "127.0.0.1:1234".parse::<SocketAddr>().unwrap();
@@ -732,5 +780,145 @@ mod tests {
         // The mock socket ops will complete immediately, so this test mainly verifies
         // that our timeout integration doesn't cause compilation issues.
         assert!(wait_result.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod derive_tests {
+    use super::*;
+    use crate::connectors::{Connector, SharedDynamicResources};
+
+    fn yaml(s: &str) -> serde_yaml_ng::Value {
+        serde_yaml_ng::from_str(s).unwrap()
+    }
+
+    fn downcast(c: &ConnectorRef) -> &DirectConnector {
+        (c.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<DirectConnector>()
+            .unwrap()
+    }
+
+    async fn base() -> DirectConnector {
+        let mut c = DirectConnector::new(
+            serde_yaml_ng::from_value(yaml(
+                "name: tpl\nbind: 127.0.0.2\ndns:\n  servers: 127.0.0.1\n  family: V6First\n",
+            ))
+            .unwrap(),
+        );
+        c.validate_dry_run().await.unwrap();
+        c
+    }
+
+    #[tokio::test]
+    async fn derived_direct_shares_the_resolver_and_udp_binds() {
+        let base = base().await;
+        let shared = SharedDynamicResources::new();
+        let merged = yaml(
+            "name: dyn#1\ntype: direct\nbind: 127.0.0.3\ndns:\n  servers: 127.0.0.1\n  family: V6First\n",
+        );
+        let a = base.derive_with(&merged, &shared).unwrap();
+        let b = base.derive_with(&merged, &shared).unwrap();
+        let (a, b) = (downcast(&a), downcast(&b));
+        assert_eq!(a.bind, Some("127.0.0.3".parse().unwrap()));
+        // the resolver is the base's, built once
+        assert!(a.dns.shares_resolver_with(&base.dns));
+        assert!(b.dns.shares_resolver_with(&base.dns));
+        // same bind address: same UDP port table (full-cone stickiness)
+        assert!(Arc::ptr_eq(&a.udp_binds, &b.udp_binds));
+        // another bind address: another table; no bind: the "none" table
+        let other = yaml("name: dyn#2\ntype: direct\nbind: 127.0.0.4\n");
+        let c = base.derive_with(&other, &shared).unwrap();
+        assert!(!Arc::ptr_eq(&a.udp_binds, &downcast(&c).udp_binds));
+        let none = yaml("name: dyn#3\ntype: direct\n");
+        let d = base.derive_with(&none, &shared).unwrap();
+        let e = base.derive_with(&none, &shared).unwrap();
+        assert!(Arc::ptr_eq(
+            &downcast(&d).udp_binds,
+            &downcast(&e).udp_binds
+        ));
+        assert!(!Arc::ptr_eq(&a.udp_binds, &downcast(&d).udp_binds));
+        // different dns servers: nothing to share
+        let other_dns = yaml("name: dyn#4\ntype: direct\ndns:\n  servers: 127.0.0.9\n");
+        let f = base.derive_with(&other_dns, &shared).unwrap();
+        assert!(!downcast(&f).dns.shares_resolver_with(&base.dns));
+    }
+
+    #[tokio::test]
+    async fn derived_direct_init_keeps_the_shared_resolver_and_sets_the_family() {
+        let base = base().await;
+        let shared = SharedDynamicResources::new();
+        let mut v4 = base
+            .derive_with(
+                &yaml("name: d\ntype: direct\nbind: 127.0.0.3\ndns:\n  servers: 127.0.0.1\n"),
+                &shared,
+            )
+            .unwrap();
+        v4.init().await.unwrap();
+        assert!(downcast(&v4).dns.shares_resolver_with(&base.dns));
+        assert!(matches!(downcast(&v4).dns.family, AddressFamily::V4Only));
+        // without a bind the configured family applies again, not the base's
+        // overridden one (the base binds to an IPv4 address)
+        assert!(matches!(base.dns.family, AddressFamily::V4Only));
+        let mut free = base
+            .derive_with(
+                &yaml("name: d\ntype: direct\ndns:\n  servers: 127.0.0.1\n  family: V6First\n"),
+                &shared,
+            )
+            .unwrap();
+        free.init().await.unwrap();
+        assert!(downcast(&free).dns.shares_resolver_with(&base.dns));
+        assert!(matches!(downcast(&free).dns.family, AddressFamily::V6First));
+    }
+
+    #[test]
+    fn invalid_derived_config_is_an_error() {
+        let base = DirectConnector::new(serde_yaml_ng::from_value(yaml("name: tpl\n")).unwrap());
+        let e = base
+            .derive_with(
+                &yaml("name: d\ntype: direct\nbind: not-an-ip\n"),
+                &SharedDynamicResources::new(),
+            )
+            .err()
+            .unwrap();
+        assert!(format!("{e:#}").contains("derived direct"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn script_built_connectors_share_the_resolver_and_keep_full_features() {
+        use crate::connectors::SharedDynamicResources;
+        let shared = SharedDynamicResources::new();
+        let v = |bind: &str| {
+            yaml(&format!(
+                "name: dyn#1\ntype: direct\nbind: {bind}\nfwmark: 3\nkeepalive: false\n"
+            ))
+        };
+        let mut a = from_value_shared(&v("127.0.0.1"), &shared).unwrap();
+        let mut b = from_value_shared(&v("::1"), &shared).unwrap();
+        // the resolver is built before `init`: `init` only sets the family
+        assert!(
+            downcast(&a)
+                .dns
+                .shares_resolver_with(&shared.default_dns().unwrap())
+        );
+        a.init().await.unwrap();
+        b.init().await.unwrap();
+        let (da, db) = (downcast(&a), downcast(&b));
+        assert!(da.dns.shares_resolver_with(&db.dns));
+        assert!(matches!(da.dns.family, AddressFamily::V4Only));
+        assert!(matches!(db.dns.family, AddressFamily::V6Only));
+        assert_eq!(da.fwmark, Some(3));
+        assert!(!da.keepalive);
+        assert!(a.has_feature(crate::context::Feature::UdpBind));
+        assert!(a.has_feature(crate::context::Feature::TcpBind));
+        // the port table is per bind address
+        let a2 = from_value_shared(&v("127.0.0.1"), &shared).unwrap();
+        assert!(Arc::ptr_eq(
+            &downcast(&a).udp_binds,
+            &downcast(&a2).udp_binds
+        ));
+        assert!(!Arc::ptr_eq(
+            &downcast(&a).udp_binds,
+            &downcast(&b).udp_binds
+        ));
     }
 }

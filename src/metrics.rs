@@ -2,7 +2,7 @@ use crate::{
     Config, ProxyServer, TargetAddress, VERSION,
     context::{ContextProps, Feature},
     rules::{
-        Rule,
+        Rule, RuleDecision,
         script_ext::{compile_script, script_globals},
     },
     server::ReloadSummary,
@@ -564,6 +564,12 @@ struct ScriptTestRequest {
     script: String,
     #[serde(default = "default_script_mode")]
     mode: String,
+    /// What the script is for: `filter`, `accessLog` or `hashBy` (or left
+    /// out) evaluate it against the base environment as before;
+    /// `targetScript` previews the routing decision of a rule's
+    /// `targetScript`.
+    #[serde(default)]
+    kind: Option<String>,
     #[serde(default)]
     sample: Option<ScriptSampleRequest>,
 }
@@ -580,9 +586,12 @@ struct ScriptSampleRequest {
     listener: Option<String>,
     connector: Option<String>,
     feature: Option<String>,
+    /// Values for `extra(request, key)`, e.g. `user`.
+    #[serde(default)]
+    extra: std::collections::HashMap<String, String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ScriptTestResponse {
     ok: bool,
@@ -592,47 +601,79 @@ struct ScriptTestResponse {
     result: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// `targetScript` preview: `deny`, `static` or `dynamic`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision: Option<&'static str>,
+    /// `targetScript` preview: `Deny`, `Static`, or the connector type
+    /// (`socks`, `httpx`, ...) a dynamic connector would have
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    /// `targetScript` preview: the low-cardinality label metrics would get
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metric_label: Option<String>,
+    /// `targetScript` preview: the upstream, without credentials
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    /// `targetScript` preview: the `Derive` base, or the static connector
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connector: Option<String>,
+    /// `targetScript` preview: whether a real request would use the pool
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pooled: Option<bool>,
 }
 
-handler!(test_script(payload: Json<ScriptTestRequest>) -> impl IntoResponse {
-    let program = match compile_script(&payload.0.script) {
-        Ok(p) => p,
-        Err(e) => {
-            return Json(ScriptTestResponse {
-                ok: false,
-                output_type: None,
-                result: None,
-                error: Some(format!("{e}")),
-            });
+impl ScriptTestResponse {
+    fn failure(error: impl std::fmt::Display) -> Self {
+        Self {
+            error: Some(format!("{error}")),
+            ..Default::default()
         }
-    };
-
-    let output_type = program.output_type().clone();
-    match payload.0.mode.as_str() {
-        "filter" if output_type != Type::Boolean => {
-            return Json(ScriptTestResponse {
-                ok: false,
-                output_type: Some(output_type.to_string()),
-                result: None,
-                error: Some(format!(
-                    "filter return type mismatch: required boolean, got {output_type}"
-                )),
-            });
-        }
-        "format" if output_type != Type::String => {
-            return Json(ScriptTestResponse {
-                ok: false,
-                output_type: Some(output_type.to_string()),
-                result: None,
-                error: Some(format!(
-                    "log script type mismatch: required string, got {output_type}"
-                )),
-            });
-        }
-        _ => {}
     }
 
-    let sample = payload.0.sample.unwrap_or_default();
+    fn preview(decision: &RuleDecision, rendered: String) -> Self {
+        let mut r = Self {
+            ok: true,
+            output_type: Some("Connector".into()),
+            result: Some(rendered),
+            ..Default::default()
+        };
+        match decision {
+            RuleDecision::Deny => {
+                r.decision = Some("deny");
+                r.kind = Some("Deny".into());
+            }
+            RuleDecision::Static {
+                connector,
+                metric_label,
+            } => {
+                r.decision = Some("static");
+                r.kind = Some("Static".into());
+                r.metric_label = Some(metric_label.clone());
+                r.connector = Some(connector.name().to_owned());
+            }
+            RuleDecision::Dynamic {
+                spec,
+                metric_label,
+                detail,
+                ..
+            } => {
+                r.decision = Some("dynamic");
+                r.kind = Some(spec.kind.as_str().to_owned());
+                r.metric_label = Some(metric_label.clone());
+                r.detail = Some(detail.clone());
+                r.connector = spec.base.clone();
+                r.pooled = Some(spec.is_pooled());
+            }
+        }
+        r
+    }
+}
+
+/// The request a `/scripts/test` sample describes.
+///
+/// `default_connector`: what `connector` is when the sample gives none. A
+/// `targetScript` runs before a connector is chosen, so it sees `None`.
+fn sample_props(sample: ScriptSampleRequest, default_connector: Option<&str>) -> Arc<ContextProps> {
     let source: SocketAddr = sample
         .source
         .as_deref()
@@ -652,14 +693,75 @@ handler!(test_script(payload: Json<ScriptTestRequest>) -> impl IntoResponse {
         _ => Feature::TcpForward,
     };
 
-    let props = Arc::new(ContextProps {
+    Arc::new(ContextProps {
         listener: sample.listener.unwrap_or_else(|| "http".to_string()),
-        connector: sample.connector.or_else(|| Some("direct".to_string())),
+        connector: sample
+            .connector
+            .or_else(|| default_connector.map(str::to_owned)),
         source,
         target,
         request_feature: feature,
+        extra: sample.extra,
         ..Default::default()
-    });
+    })
+}
+
+handler!(test_script(state: Extension<Arc<ProxyServer>>, payload: Json<ScriptTestRequest>) -> impl IntoResponse {
+    match payload.0.kind.as_deref() {
+        None | Some("filter" | "accessLog" | "hashBy") => {}
+        Some("targetScript") => {
+            // A dry run: the decision is worked out and described, nothing is
+            // built, pooled or connected.
+            let props = sample_props(payload.0.sample.unwrap_or_default(), None);
+            return Json(
+                match state.0.preview_target_script(&payload.0.script, props).await {
+                    Ok(decision) => ScriptTestResponse::preview(&decision, format!("{decision:?}")),
+                    Err(e) => ScriptTestResponse::failure(format!("{e:#}")),
+                },
+            );
+        }
+        Some(other) => {
+            return Json(ScriptTestResponse::failure(format!(
+                "unknown script kind {other:?} (use filter, accessLog, hashBy or targetScript)"
+            )));
+        }
+    }
+
+    let program = match compile_script(&payload.0.script) {
+        Ok(p) => p,
+        Err(e) => {
+            return Json(ScriptTestResponse::failure(e));
+        }
+    };
+
+    let output_type = program.output_type().clone();
+    match payload.0.mode.as_str() {
+        "filter" if output_type != Type::Boolean => {
+            return Json(ScriptTestResponse {
+                ok: false,
+                output_type: Some(output_type.to_string()),
+                result: None,
+                error: Some(format!(
+                    "filter return type mismatch: required boolean, got {output_type}"
+                )),
+                ..Default::default()
+            });
+        }
+        "format" if output_type != Type::String => {
+            return Json(ScriptTestResponse {
+                ok: false,
+                output_type: Some(output_type.to_string()),
+                result: None,
+                error: Some(format!(
+                    "log script type mismatch: required string, got {output_type}"
+                )),
+                ..Default::default()
+            });
+        }
+        _ => {}
+    }
+
+    let props = sample_props(payload.0.sample.unwrap_or_default(), Some("direct"));
 
     match program.eval(&script_globals(props)).await {
         Ok(val) => {
@@ -672,6 +774,7 @@ handler!(test_script(payload: Json<ScriptTestRequest>) -> impl IntoResponse {
                 output_type: Some(output_type.to_string()),
                 result: Some(rendered),
                 error: None,
+                ..Default::default()
             })
         }
         Err(e) => Json(ScriptTestResponse {
@@ -679,6 +782,7 @@ handler!(test_script(payload: Json<ScriptTestRequest>) -> impl IntoResponse {
             output_type: Some(output_type.to_string()),
             result: None,
             error: Some(format!("{e:#}")),
+            ..Default::default()
         }),
     }
 });
@@ -751,4 +855,25 @@ impl IntoResponse for MyError {
 #[cfg(feature = "embedded-ui")]
 mod embedded_ui {
     include!(concat!(env!("OUT_DIR"), "/embedded-ui.rs"));
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_without_a_connector_gets_the_given_default() {
+        let p = sample_props(ScriptSampleRequest::default(), None);
+        assert_eq!(
+            p.connector, None,
+            "a targetScript runs before a connector is chosen"
+        );
+        let p = sample_props(ScriptSampleRequest::default(), Some("direct"));
+        assert_eq!(p.connector.as_deref(), Some("direct"));
+        let sample = ScriptSampleRequest {
+            connector: Some("x".into()),
+            ..Default::default()
+        };
+        assert_eq!(sample_props(sample, None).connector.as_deref(), Some("x"));
+    }
 }

@@ -4,7 +4,7 @@ use chashmap_async::CHashMap;
 use quinn::{Connection, Endpoint};
 use serde::{Deserialize, Serialize};
 use std::{
-    net::{SocketAddr, ToSocketAddrs},
+    net::SocketAddr,
     ops::{Deref, DerefMut},
     sync::Arc,
 };
@@ -91,6 +91,30 @@ pub fn from_value(value: &serde_yaml_ng::Value) -> Result<ConnectorRef> {
 impl super::Connector for QuicConnector {
     fn name(&self) -> &str {
         self.name.as_str()
+    }
+
+    fn set_tls_config(&mut self, tls: TlsClientConfig) -> Result<()> {
+        self.config.tls = tls;
+        Ok(())
+    }
+
+    fn derive_with(
+        &self,
+        merged_yaml: &serde_yaml_ng::Value,
+        _shared: &super::SharedDynamicResources,
+    ) -> Result<ConnectorRef> {
+        let mut config: QuicConnectorConfig = serde_yaml_ng::from_value(merged_yaml.clone())
+            .context("parse derived quic connector config")?;
+        // Every dynamic endpoint takes a port of its own: the base's fixed
+        // port would be taken already.
+        config.bind = super::script_schema::QUIC_DYNAMIC_BIND.to_owned();
+        // Reuse the TLS client config the base has built.
+        config.tls.share_client_config_from(&self.config.tls);
+        Ok(Box::new(QuicConnector {
+            config,
+            endpoint: None,
+            connection: Arc::new(Mutex::new(None)),
+        }))
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -199,8 +223,8 @@ impl QuicConnector {
     }
 
     async fn create_connection(self: &Arc<Self>) -> Result<QuicConn> {
-        let remote = (self.server.clone(), self.port)
-            .to_socket_addrs()
+        let remote = tokio::net::lookup_host((self.server.as_str(), self.port))
+            .await
             .context("resolve")?
             .next()
             .ok_or_else(|| anyhow!("unable to resolve address: {}", self.server))?;
@@ -228,5 +252,66 @@ impl QuicConnector {
             conn.clone(),
         ));
         Ok((conn, sessions))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connectors::{SharedDynamicResources, from_value as connector_from_value};
+
+    fn yaml(s: &str) -> serde_yaml_ng::Value {
+        serde_yaml_ng::from_str(s).unwrap()
+    }
+
+    fn downcast(c: &ConnectorRef) -> &QuicConnector {
+        (c.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<QuicConnector>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn derived_quic_reuses_tls_and_takes_its_own_port() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut base = connector_from_value(&yaml(
+            "name: tpl\ntype: quic\nserver: 127.0.0.1\nport: 1\nbind: '127.0.0.1:5555'\ntls:\n  insecure: true\n",
+        ))
+        .unwrap();
+        base.validate_dry_run().await.unwrap();
+        let base_tls = downcast(&base).config.tls.clone();
+        let merged = yaml(
+            "name: dyn#1\ntype: quic\nserver: q.example\nport: 4433\nbind: '127.0.0.1:5555'\ntls:\n  insecure: true\n",
+        );
+        let mut d = base
+            .derive_with(&merged, &SharedDynamicResources::new())
+            .unwrap();
+        let derived = downcast(&d);
+        assert_eq!(
+            derived.config.bind, "[::]:0",
+            "the base's fixed port is not inherited"
+        );
+        assert_eq!(
+            (derived.config.server.as_str(), derived.config.port),
+            ("q.example", 4433)
+        );
+        assert!(derived.config.tls.shares_client_config_with(&base_tls));
+        // binds its own UDP port, next to the base's fixed one
+        d.init().await.unwrap();
+        d.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_profile_config_is_injected_and_survives_init() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut profile: TlsClientConfig = serde_yaml_ng::from_str("insecure: true\n").unwrap();
+        profile.init().unwrap();
+        let mut c = connector_from_value(&yaml(
+            "name: d\ntype: quic\nserver: h\nport: 2\nbind: '[::]:0'\ntls: {}\n",
+        ))
+        .unwrap();
+        c.set_tls_config(profile.clone()).unwrap();
+        c.init().await.unwrap();
+        assert!(downcast(&c).config.tls.shares_client_config_with(&profile));
+        c.shutdown().await.unwrap();
     }
 }

@@ -4,6 +4,7 @@
 //! Scripts are compiled once against [`script_env`] and evaluated per
 //! request with the globals from [`script_globals`].
 
+use std::any::Any;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
@@ -18,7 +19,8 @@ use tracing::warn;
 
 use crate::context::{ContextProps, TargetAddress};
 
-static ENV: LazyLock<Env> = LazyLock::new(|| {
+/// The type of the `request` global.
+fn request_type() -> Type {
     // `request.source` and `request.target`: usable as their `host:port`
     // string, with fields.
     let address = Type::object(
@@ -28,20 +30,50 @@ static ENV: LazyLock<Env> = LazyLock::new(|| {
             .with_field("type", Type::String)
             .with_value(Type::String),
     );
-    let request = ObjectType::new("request")
-        .with_field("listener", Type::String)
-        .with_field("connector", Type::String)
-        .with_field("feature", Type::String)
-        .with_field("source", address.clone())
-        .with_field("target", address);
+    Type::object(
+        ObjectType::new("request")
+            .with_field("listener", Type::String)
+            .with_field("connector", Type::String)
+            .with_field("connector_detail", Type::String)
+            .with_field("feature", Type::String)
+            .with_field("source", address.clone())
+            .with_field("target", address),
+    )
+}
+
+/// The declarations shared by every script kind (`filter`, `accessLog`,
+/// `loadbalance.hashBy`, `targetScript`): the `request` global and the
+/// functions `cidr_match`, `extra` and `env`.
+fn base_env() -> Env {
+    let request = request_type();
     Env::new()
-        .with_global("request", Type::object(request))
+        .with_global("request", request.clone())
         .with_function(
             "cidr_match",
             vec![Type::String, Type::String],
             Type::Boolean,
             CidrMatch,
         )
+        .with_function(
+            "extra",
+            vec![request, Type::String],
+            Type::option_of(Type::String),
+            Extra,
+        )
+        .with_function(
+            "env",
+            vec![Type::String],
+            Type::option_of(Type::String),
+            EnvVar,
+        )
+}
+
+static ENV: LazyLock<Env> = LazyLock::new(base_env);
+
+static ROUTING_ENV: LazyLock<Env> = LazyLock::new(|| {
+    base_env()
+        .with_enum(crate::connectors::script_schema::http_protocol_enum())
+        .with_enum(crate::connectors::script_schema::connector_enum())
 });
 
 /// The declarations scripts are compiled against: the `request` global and
@@ -53,6 +85,17 @@ pub fn script_env() -> &'static Env {
 /// Compiles `src` against [`script_env`].
 pub fn compile_script(src: &str) -> Result<Program, CompileError> {
     compile(src, script_env())
+}
+
+/// [`script_env`] plus the `Connector` and `HttpProtocol` enums: what a rule's `targetScript`
+/// is compiled against.
+pub fn routing_env() -> &'static Env {
+    &ROUTING_ENV
+}
+
+/// Compiles a `targetScript` against [`routing_env`].
+pub fn compile_routing_script(src: &str) -> Result<Program, CompileError> {
+    compile(src, routing_env())
 }
 
 /// The global values for evaluating a compiled script on one request.
@@ -76,11 +119,20 @@ impl HostObject for ContextAdaptor {
         Ok(match name {
             "listener" => self.req.listener.as_str().into(),
             "connector" => self.req.connector.as_deref().unwrap_or("").into(),
+            "connector_detail" => self.req.connector_detail.as_deref().unwrap_or("").into(),
             "target" => Value::object(self.req.target.clone()),
             "source" => Value::object(SocketAddress(self.req.source)),
             "feature" => self.req.request_feature.to_string().into(),
             _ => bail!("property undefined: {}", name),
         })
+    }
+
+    fn type_name(&self) -> Option<&str> {
+        Some("request")
+    }
+
+    fn as_any(&self) -> Option<&(dyn Any + Send + Sync)> {
+        Some(self)
     }
 }
 
@@ -122,6 +174,48 @@ impl HostObject for SocketAddress {
 
     async fn value(&self) -> Result<Value> {
         Ok(self.0.to_string().into())
+    }
+}
+
+/// `extra(request, key)`: the listener-provided value `key` of the request
+/// (e.g. the authenticated `user`), or `None`.
+struct Extra;
+
+#[async_trait]
+impl HostFunction for Extra {
+    async fn call(&self, args: Vec<Value>) -> Result<Value> {
+        let [req, key] = args.as_slice() else {
+            bail!("`extra` expects 2 arguments, got {}", args.len());
+        };
+        let Value::Object(obj) = req else {
+            bail!("`extra` expects the request as its first argument");
+        };
+        let Some(adaptor) = obj
+            .as_any()
+            .and_then(|a| a.downcast_ref::<ContextAdaptor>())
+        else {
+            bail!("`extra` expects the request as its first argument");
+        };
+        Ok(match adaptor.req.extra.get(key.as_str()?) {
+            Some(v) => Value::option_some(v.as_str().into()),
+            None => Value::option_none(),
+        })
+    }
+}
+
+/// `env(key)`: the value of the environment variable `key`, or `None`.
+struct EnvVar;
+
+#[async_trait]
+impl HostFunction for EnvVar {
+    async fn call(&self, args: Vec<Value>) -> Result<Value> {
+        let [key] = args.as_slice() else {
+            bail!("`env` expects 1 argument, got {}", args.len());
+        };
+        Ok(match std::env::var(key.as_str()?) {
+            Ok(v) => Value::option_some(v.into()),
+            Err(_) => Value::option_none(),
+        })
     }
 }
 
@@ -380,5 +474,150 @@ mod tests {
             eval(parts).await,
             "Source: 192.168.1.23:51234, Target: example.com:443, TargetType: domain".into()
         );
+    }
+
+    fn props_with(extra: &[(&str, &str)], detail: Option<&str>) -> Arc<ContextProps> {
+        let mut p = (*props()).clone();
+        for (k, v) in extra {
+            p.extra.insert((*k).to_owned(), (*v).to_owned());
+        }
+        p.connector = Some("low".to_owned());
+        p.connector_detail = detail.map(str::to_owned);
+        Arc::new(p)
+    }
+
+    async fn eval_with(src: &str, p: Arc<ContextProps>) -> Value {
+        let prog = compile_script(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        prog.eval(&script_globals(p))
+            .await
+            .unwrap_or_else(|e| panic!("{src}: {e}"))
+    }
+
+    #[tokio::test]
+    async fn extra_reads_request_extras() {
+        let src =
+            r#"match extra(request, "user") { Some(u) => `hello ${u}`, None => "anonymous" }"#;
+        assert_eq!(
+            eval_with(src, props_with(&[("user", "alice")], None)).await,
+            "hello alice".into()
+        );
+        assert_eq!(eval_with(src, props()).await, "anonymous".into());
+        // other keys do not leak into `user`
+        assert_eq!(
+            eval_with(src, props_with(&[("other", "x")], None)).await,
+            "anonymous".into()
+        );
+        let prog = compile_script(r#"extra(request, "user")"#).unwrap();
+        assert_eq!(prog.output_type(), &Type::option_of(Type::String));
+        // wrong argument types are compile errors
+        assert!(compile_script(r#"extra("user", "user")"#).is_err());
+        assert!(compile_script(r#"extra(request, 1)"#).is_err());
+        assert!(compile_script(r#"extra(request)"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn env_reads_environment_variables() {
+        // SAFETY: variables only this test uses
+        unsafe { std::env::set_var("REDPROXY_TEST_SCRIPT_ENV", "from-env") };
+        unsafe { std::env::remove_var("REDPROXY_TEST_SCRIPT_ENV_MISSING") };
+        assert_eq!(
+            eval(r#"match env("REDPROXY_TEST_SCRIPT_ENV") { Some(v) => v, None => "unset" }"#)
+                .await,
+            "from-env".into()
+        );
+        assert_eq!(
+            eval(
+                r#"match env("REDPROXY_TEST_SCRIPT_ENV_MISSING") { Some(v) => v, None => "unset" }"#
+            )
+            .await,
+            "unset".into()
+        );
+        let prog = compile_script(r#"env("X")"#).unwrap();
+        assert_eq!(prog.output_type(), &Type::option_of(Type::String));
+        assert!(compile_script("env(1)").is_err());
+    }
+
+    #[tokio::test]
+    async fn extra_and_env_are_available_in_every_script_kind() {
+        // filter / access log / hashBy all compile against the base env
+        let p = props_with(&[("user", "bob")], None);
+        let filter = r#"match extra(request, "user") { Some(u) => u == "bob", None => false }"#;
+        assert_eq!(eval_with(filter, p.clone()).await, true.into());
+        let log = r#"`user=${match extra(request, "user") { Some(u) => u, None => "-" }}`"#;
+        assert_eq!(eval_with(log, p).await, "user=bob".into());
+    }
+
+    #[tokio::test]
+    async fn connector_detail_defaults_to_empty() {
+        assert_eq!(eval("request.connector_detail").await, "".into());
+        let p = props_with(&[], Some("socks://10.0.0.5:1080"));
+        assert_eq!(
+            eval_with("request.connector_detail", p.clone()).await,
+            "socks://10.0.0.5:1080".into()
+        );
+        assert_eq!(
+            eval_with("request.connector", p.clone()).await,
+            "low".into()
+        );
+        assert_eq!(
+            eval_with("`${request.connector} -> ${request.connector_detail}`", p).await,
+            "low -> socks://10.0.0.5:1080".into()
+        );
+    }
+
+    #[test]
+    fn request_adaptor_names_its_type_and_downcasts() {
+        let a = ContextAdaptor { req: props() };
+        assert_eq!(HostObject::type_name(&a), Some("request"));
+        assert!(
+            a.as_any()
+                .unwrap()
+                .downcast_ref::<ContextAdaptor>()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn routing_env_adds_the_connector_enum_to_the_base_env() {
+        // only the routing env knows `Connector`
+        assert!(compile_script("Connector::Deny").is_err());
+        let p = compile_routing_script("Connector::Deny").unwrap();
+        assert_eq!(
+            p.output_type(),
+            &Type::Enum(crate::connectors::script_schema::connector_enum())
+        );
+        // and still has the base declarations
+        assert!(compile_routing_script(
+            r#"match extra(request, "u") { Some(_) => Connector::Deny, None => Connector::Static("x") }"#
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn derive_schema_checks_types_and_literals() {
+        for (src, want) in [
+            (r#"Connector::Derive({ base: "t", port: "x" })"#, "port"),
+            (r#"Connector::Derive({ base: "t", nope: 1 })"#, "nope"),
+            (r#"Connector::Derive({ port: 1 })"#, "base"),
+            (
+                r#"Connector::Derive({ base: request.listener })"#,
+                "string literal",
+            ),
+            (r#"Connector::Static(request.listener)"#, "string literal"),
+            (
+                r#"Connector::Derive({ base: "t", tag: request.listener })"#,
+                "string literal",
+            ),
+        ] {
+            let e = compile_routing_script(src).unwrap_err();
+            assert!(e.message().contains(want), "{src}: {e}");
+        }
+        compile_routing_script(
+            r#"Connector::Derive({ base: "t", server: "h", port: 1, bind: "1.2.3.4",
+                overrideBindAddress: "1.2.3.5", fwmark: 1, keepalive: true,
+                auth: { username: "u", password: "p" }, username: "u", password: "p",
+                forceConnect: false, version: 5, fingerprint: "f", tag: "x" })"#,
+        )
+        .unwrap();
     }
 }

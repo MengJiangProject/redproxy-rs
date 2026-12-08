@@ -294,7 +294,12 @@ pub struct ContextProps {
     pub id: u64,
     pub state: Vec<ContextStateLog>,
     pub listener: String,
+    /// Low-cardinality connector label (used as a Prometheus label).
     pub connector: Option<String>,
+    /// Summary of the real upstream, e.g. `socks://egress-alice.internal:1080`.
+    /// High cardinality: never a Prometheus label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connector_detail: Option<String>,
     pub source: SocketAddr,
     pub target: TargetAddress,
     pub local_addr: SocketAddr,
@@ -326,6 +331,7 @@ impl Default for ContextProps {
             state: Default::default(),
             listener: Default::default(),
             connector: Default::default(),
+            connector_detail: Default::default(),
             source: ([0, 0, 0, 0], 0).into(),
             target: TargetAddress::Unknown,
             local_addr: ([0, 0, 0, 0], 0).into(),
@@ -885,6 +891,12 @@ impl Context {
         self
     }
 
+    /// Set the high-cardinality summary of the real upstream.
+    pub fn set_connector_detail(&mut self, detail: String) -> &mut Self {
+        Arc::make_mut(&mut self.props).connector_detail = Some(detail);
+        self
+    }
+
     /// Set the error message.
     pub fn set_error(&mut self, error: String) -> &mut Self {
         Arc::make_mut(&mut self.props).error = Some(error);
@@ -1171,6 +1183,50 @@ impl Display for Feature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn connector_detail_is_separate_from_the_metric_label() {
+        let mgr = Arc::new(ContextManager::default());
+        let ctx = mgr
+            .create_context("l".to_string(), ([127, 0, 0, 1], 1).into())
+            .await;
+        // unset: not in the JSON (so existing consumers see no change)
+        let json = serde_json::to_value(&**ctx.read().await.props()).unwrap();
+        assert!(json.get("connector_detail").is_none());
+        {
+            let mut g = ctx.write().await;
+            g.set_connector("dynamic:derive:tpl".to_string())
+                .set_connector_detail("socks://egress-alice.internal:1080".to_string());
+            // moving between states records the metric with the label only
+            g.set_state(ContextState::ServerConnecting);
+        }
+        let props = ctx.read().await.props().clone();
+        assert_eq!(props.connector.as_deref(), Some("dynamic:derive:tpl"));
+        assert_eq!(
+            props.connector_detail.as_deref(),
+            Some("socks://egress-alice.internal:1080")
+        );
+        #[cfg(feature = "metrics")]
+        {
+            let mut seen = false;
+            for family in prometheus::gather() {
+                for m in family.get_metric() {
+                    for l in m.get_label() {
+                        assert!(!l.value().contains("egress-alice"), "{family:?}");
+                        seen |= l.value() == "dynamic:derive:tpl";
+                    }
+                }
+            }
+            assert!(seen, "the low-cardinality label is recorded");
+        }
+        let json = serde_json::to_value(&*props).unwrap();
+        assert_eq!(json["connector"], "dynamic:derive:tpl");
+        assert_eq!(
+            json["connector_detail"],
+            "socks://egress-alice.internal:1080"
+        );
+    }
+
     #[test]
     fn target_address() {
         let a = TargetAddress::DomainPort("aaa".to_owned(), 100);
