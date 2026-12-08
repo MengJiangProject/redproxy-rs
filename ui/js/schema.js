@@ -192,3 +192,16 @@ export const MILU_FILTER_SNIPPETS = [
   { label: "feature ==", code: 'request.feature == "UdpForward"' },
   { label: "cidr_match", code: 'cidr_match(request.target.host, "10.0.0.0/8")' },
 ];
+
+/** Defaults of the top-level `dynamicConnectors` section (mirrors `DynamicConnectorsConfig`). */
+export const DEFAULT_DYNAMIC_CONNECTORS = {
+  enabled: true,
+  maxEntries: 256,
+  idleTimeoutSecs: 300,
+  initTimeoutSecs: 10,
+};
+
+/** A connector with `template: true` is only usable through `Connector::Derive`. */
+export function isTemplateConnector(item) {
+  return Boolean(item) && item.template === true;
+}

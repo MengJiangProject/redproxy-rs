@@ -458,12 +458,26 @@ export function buildListenerAuthSection(initialAuth) {
  * Modal Milu Script Tester backed by POST /api/scripts/test.
  */
 export function openScriptTester({ initialScript = "", mode = "filter", onApply = null, listeners = [], connectors = [] }) {
+  const isTarget = mode === "targetScript";
   const scriptArea = el("textarea", {
     class: "code-editor",
     rows: "4",
     value: initialScript,
-    placeholder: mode === "format" ? '`src=${request.source} dst=${request.target}`' : 'request.target.host == "example.com"',
+    placeholder:
+      mode === "format"
+        ? '`src=${request.source} dst=${request.target}`'
+        : isTarget
+          ? 'if request.target.host == "example.com" then Connector::Static("direct") else Connector::Deny'
+          : 'request.target.host == "example.com"',
   });
+  const extraArea = isTarget
+    ? el("textarea", {
+        class: "code-editor",
+        rows: "2",
+        placeholder: "user=alice\nregion=eu",
+        "aria-label": t("rules.sampleExtra"),
+      })
+    : null;
 
   const srcField = textField({ label: "request.source", value: "127.0.0.1:54321", mono: true });
   const dstField = textField({ label: "request.target", value: "example.com:443", mono: true });
@@ -484,18 +498,46 @@ export function openScriptTester({ initialScript = "", mode = "filter", onApply 
       return;
     }
     try {
-      const res = await api.testScript({
-        script,
-        mode,
-        sample: {
-          source: srcField.input.value.trim(),
-          target: dstField.input.value.trim(),
-          listener: lstField.input.value.trim(),
-          connector: conField.input.value.trim(),
-          feature: featField.select.value,
-        },
-      });
-      if (res.ok) {
+      const sample = {
+        source: srcField.input.value.trim(),
+        target: dstField.input.value.trim(),
+        listener: lstField.input.value.trim(),
+        connector: conField.input.value.trim(),
+        feature: featField.select.value,
+      };
+      if (isTarget) {
+        const extra = {};
+        for (const line of extraArea.value.split("\n")) {
+          const i = line.indexOf("=");
+          if (i > 0) extra[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+        }
+        sample.extra = extra;
+      }
+      const res = await api.testScript(isTarget ? { script, kind: "targetScript", sample } : { script, mode, sample });
+      if (isTarget && res.ok) {
+        const rows = [
+          ["decision", res.decision],
+          ["kind", res.kind],
+          ["metricLabel", res.metricLabel],
+          ["detail", res.detail],
+          ["connector", res.connector],
+          ["pooled", res.pooled === undefined ? undefined : String(res.pooled)],
+        ].filter(([, v]) => v !== undefined && v !== null && v !== "");
+        resultBox.replaceChildren(
+          el(
+            "div",
+            { class: "alert alert-ok" },
+            el("strong", {}, `✓ ${t("rules.decisionPreview")}`),
+            el(
+              "div",
+              { class: "entity-card-meta" },
+              ...rows.map(([k, v]) =>
+                el("div", { class: "meta-row" }, el("span", { class: "meta-key mono" }, k), el("span", { class: "meta-val mono" }, String(v))),
+              ),
+            ),
+          ),
+        );
+      } else if (res.ok) {
         resultBox.replaceChildren(
           el(
             "div",
@@ -518,6 +560,9 @@ export function openScriptTester({ initialScript = "", mode = "filter", onApply 
     "div",
     { class: "form-stack" },
     el("div", { class: "field" }, el("label", {}, `Milu Script (${mode})`), scriptArea),
+    isTarget
+      ? el("div", { class: "field" }, el("label", {}, t("rules.sampleExtra")), extraArea, el("div", { class: "field-hint" }, t("rules.sampleExtraHint")))
+      : null,
     el(
       "fieldset",
       { class: "form-section" },

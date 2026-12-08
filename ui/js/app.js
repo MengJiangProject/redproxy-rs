@@ -375,17 +375,21 @@ const actions = {
   async hotApplyRulesOnly() {
     if (!store.draftConfig) return;
     try {
-      const cleanRules = (store.draftConfig.rules || []).map((r) => ({
-        target: r.target,
-        filter: r.filter && r.filter.trim() ? r.filter.trim() : null,
-      }));
+      // Keep `name`, and send either the static `target` or the dynamic `targetScript` (never both).
+      const canonicalRules = (store.draftConfig.rules || []).map((r) => {
+        const out = {};
+        if (r.name && String(r.name).trim()) out.name = String(r.name).trim();
+        const filter = r.filter && r.filter.trim() ? r.filter.trim() : null;
+        if (filter) out.filter = filter;
+        if (typeof r.targetScript === "string") out.targetScript = r.targetScript;
+        else if (r.target) out.target = r.target;
+        return out;
+      });
+      const cleanRules = canonicalRules.map((r) => ({ ...r, filter: r.filter ?? null }));
       const liveRules = await api.postRules(cleanRules, { persist: store.saveToDisk && store.writable });
       store.liveRules = liveRules;
       // Update ONLY the rules baseline in serverConfig and draftConfig so unrelated pending
       // edits (listeners, connectors, settings) are preserved instead of being discarded.
-      const canonicalRules = cleanRules.map((r) =>
-        r.filter ? { filter: r.filter, target: r.target } : { target: r.target },
-      );
       if (store.serverConfig) store.serverConfig.rules = deepClone(canonicalRules);
       store.draftConfig.rules = deepClone(canonicalRules);
       // Keep cached YAML synchronized with the updated rules without discarding unrelated draft edits.

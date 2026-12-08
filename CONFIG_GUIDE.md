@@ -480,6 +480,7 @@ Similar to listeners, some parameters are common across different connector type
 
 -   `name` (string): A descriptive name for the connector. This name is used in the `rules` section to specify which connector to use.
 -   `type` (string, optional): Explicitly defines the type of the connector. If omitted, the type might be inferred from the `name` field (e.g., "direct" might imply a direct connection). It's good practice to specify `type` for clarity.
+-   `template` (boolean, optional, default `false`): marks the entry as a **template** for dynamic connectors (see 5.8). A template is validated like any connector but never runs by itself.
 
 ---
 
@@ -919,6 +920,34 @@ connectors:
     #   ca: proxy_ca.crt
 ```
 
+#### 5.8. Template Connectors (`template: true`)
+
+Any connector can be marked `template: true`. A template is the base of `Connector::Derive` in a rule's `targetScript` (section 6): the script overrides a few fields (usually the upstream `server`, `port` and credentials) and keeps everything else, such as TLS files, DNS settings, `ca`, client certificates and timeouts.
+
+```yaml
+connectors:
+  - name: corp_socks_tpl
+    type: socks
+    template: true            # never used as a static target
+    server: 127.0.0.1         # placeholders: the template must be a complete, valid connector
+    port: 1080
+    tls:
+      ca: /etc/redproxy/corp-ca.pem
+      auth:                   # client certificate: `auth.cert` and `auth.key`
+        cert: /etc/redproxy/client.pem
+        key: /etc/redproxy/client.key
+```
+
+Rules for templates:
+
+-   A template must be a **complete configuration that validates on its own**: required fields such as `server` and `port` need placeholder values, and certificate and key files must exist and parse. A bad template is rejected when the configuration is loaded (also by `redproxy -t` and `PUT /api/config/validate`), not when a request arrives.
+-   A template **cannot be the `target` of a static rule** and **cannot be a member of a `loadbalance` connector**; both are configuration errors. `Connector::Static("name")` cannot name a template either. Only `Connector::Derive({ base: "name", ... })` can use it.
+-   A template is only validated: it never serves requests itself. (An ordinary, non-template connector can also be a `Derive` base; the flag just keeps a connector from being used as a route on its own.)
+-   TLS credentials are read from disk when the template is loaded and reused for every derived connector. They are never read on the request path. A `tls.auth` block takes `cert` and `key` (not `cert_path`/`key_path`).
+-   `loadbalance` connectors cannot be a `Derive` base.
+-   A `template` value must be a boolean.
+-   Changing a template (or reloading with a refresh) retires the pooled `Httpx`/`Quic` connectors derived from the old version.
+
 With this, the documentation for all connector types in the example `config.yaml` is complete.
 
 ---
@@ -927,8 +956,9 @@ With this, the documentation for all connector types in the example `config.yaml
 
 The `rules` section is a list that defines how incoming requests are processed and routed to different connectors. Rules are evaluated in the order they are defined. The first rule that matches a request determines its fate.
 
-Each rule object in the list consists of a `filter` (optional) and a `target`.
+Each rule object in the list consists of an optional `name`, an optional `filter` and **exactly one** of `target` or `targetScript`.
 
+-   `name` (string, optional): A unique name for the rule. It is used in error messages and as the `connector` metrics label of connectors the rule builds dynamically (see section 11). Two rules cannot have the same name.
 -   `filter` (string, optional): An expression that is evaluated against the request's properties. If the expression evaluates to true, the rule matches. If `filter` is omitted, the rule matches all requests (acting as a default or fallback rule).
     -   **Filter Expressions**: The expressions can use variables related to the request and various functions.
         -   **Available Variables (based on example comments)**:
@@ -946,15 +976,18 @@ Each rule object in the list consists of a `filter` (optional) and a `target`.
             -   `and` (logical AND) - Note: example uses `and`, typical YAML/ scripting might also support `&&`.
         -   **Available Functions**:
             -   `cidr_match(request.target.host, "127.0.0.0/8")`: Matches if the host IP falls within the given CIDR range (provided by redproxy).
+            -   `extra(request, "user")`: an `Option<string>` with request metadata such as the SOCKS user name; `env("NAME")`: an `Option<string>` with an environment variable. Both are usable in every script (see the Milu guide).
+            -   `request.connector` and `request.connector_detail` (low-cardinality label and real upstream of a dynamic connector) are meaningful in access-log formats; they are empty while rules run.
             -   The Milu builtins (`split`, `to_string`, `to_integer`, `map`, ...): see section 2.9 of [MILU_LANG_GUIDE.md](milu/MILU_LANG_GUIDE.md), generated from the builtin table.
     -   *Note*: The exact syntax and available properties/functions should be verified from the proxy's core logic or more detailed developer documentation if available.
 -   `target` (string): Specifies the action to take if the filter matches.
-    -   This is usually the `name` of a connector defined in the `connectors` section. The request will be forwarded using that connector.
+    -   This is usually the `name` of a connector defined in the `connectors` section. The request will be forwarded using that connector. A connector marked `template: true` cannot be a target.
     -   **Special Target `deny`**: If `target` is set to `"deny"`, the request is explicitly blocked.
+-   `targetScript` (string): A Milu script that returns the connector for the request, instead of a fixed `target` (section 6.1). **`target` and `targetScript` are mutually exclusive**, and one of them is required. A rule with both, or with neither, is rejected when the configuration is loaded.
 
 **Rule Evaluation Logic**:
 -   Rules are processed from top to bottom.
--   The first rule where the `filter` evaluates to `true` (or if the filter is absent) is applied.
+-   The first rule where the `filter` evaluates to `true` (or if the filter is absent) is applied. A `targetScript` runs only for the rule whose filter matched.
 -   If a request does not match any rule in the list, access is denied by default. Therefore, it's common to have a final "catch-all" rule (e.g., one with no filter or `filter: true`) that specifies a default connector.
 
 Examples from `config.yaml`:
@@ -991,6 +1024,92 @@ rules:
   # Default rule: all other requests go to 'direct' connector
   - target: direct
 ```
+
+### 6.1. Dynamic Targets (`targetScript`)
+
+`targetScript` is a [Milu](milu/MILU_LANG_GUIDE.md) script that runs for every request the rule's `filter` matched and returns a `Connector` value. The script sees the same `request` object as filters, plus `extra(request, key)` and `env(key)` (see section 2.9 and the host-function list of the Milu guide). It decides the upstream per request, for example per authenticated user or per target.
+
+```yaml
+rules:
+  - name: per_user_egress
+    filter: request.listener == "socks"
+    targetScript: |
+      match extra(request, "user") {
+        Some(u) => Connector::Derive({
+          base: "corp_socks_tpl",
+          server: `egress-${u}.internal`,
+          port: 1080
+        }),
+        None => Connector::Deny
+      }
+  - target: direct
+```
+
+What happens, step by step:
+
+1.  **At load time** (start-up, hot reload, `redproxy -t`, `PUT /api/config/validate`) the script is compiled with the types of the `Connector` and `HttpProtocol` enums. A syntax error, a type error, a `match` that does not cover every case and a script whose result is not a `Connector` reject the configuration.
+2.  Every **literal reference** the script contains is checked and bound to the rule: names in `Connector::Static("...")` must be existing, non-template connectors; `base` of `Connector::Derive` must be an existing connector of a type that can be a base; `tlsProfile` must be a name in `tlsProfiles`. This holds for every branch of the script, also the ones that never run. A reload swaps the rules atomically, so a request that is being served keeps the snapshot it started with.
+3.  `Connector::Derive` does not accept `..` spreads (every key must be written out), and a key that does not apply to the base type is rejected (see the table in 6.3).
+4.  If `dynamicConnectors.enabled` is `false`, a script may use only `Connector::Deny` and `Connector::Static(...)`; any other variant rejects the configuration (section 10).
+5.  **At request time**: the rule's filter runs; if it matches, the script runs and returns the `Connector`. `Deny` refuses the request like `target: deny`. `Static` uses the named connector. The others build (or look up) a connector described by the script (section 6.4 explains which are pooled). No lock is held while a connector is built or connects.
+
+**Errors are fail-closed.** If the script fails while running (division by zero, integer overflow, step budget exceeded, ...) or the connector it asked for cannot be built (an invalid combination of fields, a certificate that cannot be read, initialization that times out), the request is **refused** and the error is recorded in the access log. Evaluation does **not** fall through to the next rule, so a broken script can never send traffic out by an unintended path. The failures of script evaluation are counted in the `errors` field of the rule's statistics (`GET /api/rules`, and shown in the Web UI).
+
+Notes:
+
+-   `targetScript` accepts YAML block scalars (`|`), so multi-line scripts keep their layout. The script is not interpolated by YAML; write Milu template strings with backticks and `${...}`.
+-   `request.connector` inside a `targetScript` is empty (the connector is not chosen yet).
+-   The `Quic` and `Ssh` variants exist in every build; using them in a build without the `quic` / `ssh` feature rejects the rule at load.
+
+### 6.2. The `Connector` Type
+
+Every script returns one of these variants. `?` marks a field that may be left out (or given as a plain value, or as `Some(...)`/`None`); fields marked **literal** must be a string literal written in the constructor (a literal, an `if`/`match` of literals, or a `let` of one), because they are checked when the configuration is loaded and `tag` also keeps metrics bounded. All records are written inline: `Connector::Socks({ server: "h", port: 1080 })`.
+
+| Variant | Fields | Notes |
+| :------ | :----- | :---- |
+| `Connector::Deny` | none | refuse the request |
+| `Connector::Static(name)` | `name`: string, **literal** | an existing connector from `connectors` (not a template) |
+| `Connector::Derive({...})` | `base`: string, **literal**; `tag?`: **literal**; `server?`, `port?`, `bind?`, `overrideBindAddress?`, `fwmark?`, `keepalive?`, `auth?`, `username?`, `password?`, `forceConnect?`, `version?`, `fingerprint?` | a configured connector (usually `template: true`) with some fields replaced; 6.3 shows which fields each base accepts |
+| `Connector::Direct({...})` | `bind?`: string, `overrideBindAddress?`: string, `keepalive?`: boolean, `fwmark?`: integer, `tag?`: **literal** | full `direct` capability (TCP bind, UDP bind, `fwmark`); shares the DNS resolver and UDP port table. DNS settings come from `Derive` of a direct template |
+| `Connector::Socks({...})` | `server`: string, `port`: integer, `version?`: integer, `auth?`: `{ username, password }`, `tlsProfile?`: **literal**, `tag?`: **literal** | SOCKS upstream; `tlsProfile` adds TLS |
+| `Connector::Http({...})` | `server`, `port`, `forceConnect?`: boolean, `auth?`: `{ username, password }`, `tlsProfile?`: **literal**, `tag?`: **literal** | HTTP / HTTPS CONNECT upstream |
+| `Connector::Httpx({...})` | `server`, `port`, `protocol?`: `HttpProtocol`, `enableForwardProxy?`: boolean, `interceptWebsocketUpgrades?`: boolean, `auth?`, `connectTimeoutSecs?`: integer, `tlsProfile?`: **literal**, `tag?`: **literal** | pooled in `DynamicConnectorPool`; `protocol` defaults to HTTP/1.1 with keep-alive |
+| `Connector::Quic({...})` | `server`, `port`, `tlsProfile`: **literal, required**, `bbr?`: boolean (default `true`), `inlineUdp?`: boolean, `tag?`: **literal** | pooled; always binds `[::]:0` so every endpoint gets its own local port |
+| `Connector::Ssh({...})` | `server`: string, `port?`: integer (default 22), `username`: string, `password`: string, `fingerprint?`: string, `inactivityTimeoutSecs?`: integer, `tag?`: **literal** | built per request; `password` is required here (key-file authentication comes from a `Derive` of an `ssh` template). Without `fingerprint` the server key is not verified, as with a configured `ssh` connector |
+
+`auth` is a record `{ username: string, password: string }`.
+
+**`HttpProtocol`** (the `protocol` of `Connector::Httpx`):
+
+| Variant | Fields | Meaning |
+| :------ | :----- | :------ |
+| `HttpProtocol::Http1({...})` | `keepAlive?`: boolean | HTTP/1.1 (keep-alive on by default) |
+| `HttpProtocol::H2({...})` | `maxConcurrentStreams?`: integer | HTTP/2, ALPN `h2` over TLS |
+| `HttpProtocol::H3({})` | none | HTTP/3 (needs the `h3` feature); the record is empty |
+
+Unknown fields and fields of the wrong type are compile errors, with the path of the field.
+
+### 6.3. Which Fields `Derive` May Override
+
+The fields of a `Derive` are written with the same names for every base, but each base type accepts only some of them. A key outside the table is rejected at load. `base` and `tag` always apply.
+
+| Base connector `type` | Accepted override fields | Written to the connector configuration as |
+| :-------------------- | :----------------------- | :---------------------------------------- |
+| `direct` | `bind`, `overrideBindAddress`, `fwmark`, `keepalive` | the same keys |
+| `socks` | `server`, `port`, `version`, `auth` | the same keys (`auth` is `{ username, password }`) |
+| `http` | `server`, `port`, `forceConnect`, `auth` | the same keys |
+| `httpx` | `server`, `port`, `auth` | the same keys; pooled |
+| `quic` | `server`, `port` | the same keys, `bind` is forced to `[::]:0`; pooled |
+| `ssh` | `server`, `port`, `username`, `password`, `fingerprint` | `password` becomes `auth: { type: password, password }`, `fingerprint` becomes `serverKeyVerification: { type: fingerprint, fingerprint }` |
+| `loadbalance` | not allowed as a base | |
+
+Everything not listed (TLS files, `dns`, pool sizes, timeouts, ...) is inherited from the base, including its already loaded certificates. The derived connector gets an internal name `dyn#<N>`; the `template` flag is removed.
+
+### 6.4. Instances, Pooling and Resource Sharing
+
+-   `Direct`, `Socks`, `Http` and `Ssh` connectors are cheap, so they are **built for each request**. They share the process-wide DNS resolver, the TLS client configuration of the `tlsProfile` (or of the template) and the UDP port tables (so a TPROXY full-cone client keeps its port).
+-   `Httpx` and `Quic` connectors keep connections or endpoints, so they live in the **`DynamicConnectorPool`**. Requests that describe the same upstream (the same canonical fields, base or `tlsProfile`, with defaults filled in) share one entry. The pool holds at most `dynamicConnectors.maxEntries` connectors (least recently used goes first) and drops those idle for `idleTimeoutSecs`. When several requests need a connector that is not built yet, one builds it and the others wait (single flight); the build has its own timeout, `initTimeoutSecs`, and a failed or timed-out build is not cached. Sessions that run keep their connector until they end, even when it leaves the pool. Pool entries are released on shutdown. When a configuration reload rebuilds the template or `tlsProfile` an entry was made from, requests no longer match the old entry; it ages out by idle timeout or LRU.
+-   Because a pooled entry is keyed by the upstream, avoid putting per-request data (for example the client port) in `server`/`port`/`auth`; a script that creates a new `Httpx`/`Quic` upstream for every request fills the pool and evicts useful entries.
 
 ---
 
@@ -1226,6 +1345,211 @@ accessLog:
   # format:
   #   script: "`src=${request.source} dst=${request.target} listener=${request.listener} connector=${request.connector}`"
 ```
+
+---
+
+## 9. TLS Profiles (`tlsProfiles`)
+
+`tlsProfiles` is an optional map of named **client TLS configurations**. A `targetScript` selects one with `tlsProfile: "name"` in `Connector::Socks`, `Http`, `Httpx` or `Quic`, so a script can reach different upstreams over TLS without reading certificate files on the request path.
+
+```yaml
+tlsProfiles:
+  corp:
+    ca: /etc/redproxy/corp-ca.pem
+    auth:
+      cert: /etc/redproxy/client.pem
+      key: /etc/redproxy/client.key
+  lab:
+    insecure: true
+```
+
+A profile has the fields of the `tls` block of an outgoing connector (see 5.3, 5.5 and 5.7): `ca`, `insecure`, `auth` (`cert` and `key`), `protocols`, `security` (`sni_hostname`) and `disable_early_data`. **Unknown keys are rejected** (`deny_unknown_fields`), for profiles and for the `tls` blocks of connectors, so a misspelled `auth.cert` or `tls.insecur` fails at load instead of being ignored.
+
+-   Profiles are loaded and validated when the configuration is loaded: certificate files are read and parsed once. A broken profile rejects the configuration (also in `redproxy -t`).
+-   The initialized client configuration of a profile is cached **per ALPN list**: a connector offering `h2` gets its own configuration, a connector without ALPN another one, and neither sees the other's ALPN. Nothing is read from disk per request.
+-   A hot reload keeps the loaded state of a profile whose definition did not change and rebuilds the others. Changed certificate files are picked up when the profile definition changes, or by `POST /api/config/reload`, which reads the files again.
+-   `tlsProfile` is not a field of `Derive`: derived connectors inherit the TLS configuration of their base.
+-   `Connector::Quic` requires a `tlsProfile`; for `Socks`, `Http` and `Httpx` leaving it out means no TLS.
+
+## 10. Dynamic Connectors (`dynamicConnectors`)
+
+`dynamicConnectors` limits connectors that `targetScript`s build. The whole section is optional; the defaults are shown.
+
+```yaml
+dynamicConnectors:
+  enabled: true          # false: scripts may only return Connector::Deny and Connector::Static
+  maxEntries: 256        # capacity of the pool of Httpx / Quic dynamic connectors (LRU)
+  idleTimeoutSecs: 300   # a pooled connector unused for this long is dropped
+  initTimeoutSecs: 10    # time allowed to build and initialize one pooled connector
+```
+
+-   `enabled` (boolean, default `true`): when `false`, every variant that builds a connector (`Derive`, `Direct`, `Socks`, `Http`, `Httpx`, `Quic`, `Ssh`) is rejected when the rules are loaded. Scripts that only choose among configured connectors keep working.
+-   `maxEntries` (integer, default `256`): the most `Httpx` / `Quic` connectors the pool keeps. The least recently used one leaves when the pool is full. Lowering the value at runtime evicts entries immediately. `0` means no limit.
+-   `idleTimeoutSecs` (integer, default `300`): idle time after which a pooled connector is dropped. `0` means connectors are never reclaimed for being idle.
+-   `initTimeoutSecs` (integer, default `10`): how long a connector may take to initialize (including DNS and TLS setup for `Quic`). On expiry the request is refused and the failure is not cached. `0` means no timeout.
+
+The section is applied by hot reload. See 6.4 for what is pooled.
+
+## 11. Metrics and Observability of Dynamic Connectors
+
+A dynamic connector can have an unbounded number of upstreams (one per user, for example), so redproxy keeps the **Prometheus label** and the **real upstream** apart.
+
+-   `request.connector` / the `connector` label of `context_state_time` (and the `connector` field of the history API and access log) is **low cardinality**. It is chosen in this order:
+    1.  the `tag` literal of the constructor (`Connector::Derive({ base: "t", tag: "alice-egress", ... })`);
+    2.  the `name` of the rule;
+    3.  `dynamic:<kind>` for a constructor (`dynamic:socks`, `dynamic:httpx`, ...) or `dynamic:derive:<base>` for a `Derive`.
+
+    A static target (`target:` or `Connector::Static`) keeps the name of its connector.
+-   `connector_detail` is the **high-cardinality** description of the real upstream, without credentials: `socks://egress-alice.internal:1080`, `httpx+h2://proxy.example.com:443`, `quic://q.example:443`, `ssh://bob@host:22`, `direct(bind=10.0.0.5)`. It is empty for static connectors. It is part of each entry of `/api/live` and `/api/history` as `connector_detail` (the field is omitted when empty), is shown by the Web UI, and is available to scripts as `request.connector_detail`. It is never a metrics label.
+-   Access-log scripts can print both: `` `${request.target} via ${request.connector} (${request.connector_detail})` ``.
+
+Prometheus metrics of the dynamic connector pool (names as exposed, feature `metrics`):
+
+| Metric | Type | Meaning |
+| :----- | :--- | :------ |
+| `dynamic_connector_pool_entries` | gauge | connectors currently in the pool |
+| `dynamic_connector_cache_total{result}` | counter | pool lookups, `result` is `hit`, `miss` or `error` |
+| `dynamic_connector_evictions_total{reason}` | counter | connectors removed from the pool, `reason` is `lru`, `idle` or `shutdown` |
+| `dynamic_connector_init_seconds` | histogram | time to build and initialize a pooled connector |
+
+Each rule's statistics (`GET /api/rules`) have `exec`, `hits`, `time` and `errors` (script failures; section 6.1).
+
+## 12. Testing Scripts: `POST /api/scripts/test`
+
+The metrics server exposes `POST <api_prefix>/scripts/test` (same-origin only, like the other configuration endpoints) to try a script against a sample request without changing anything. The Web UI uses it for the script testers.
+
+Request body (JSON):
+
+| Field | Meaning |
+| :---- | :------ |
+| `script` | the Milu source |
+| `kind` | `filter`, `accessLog`, `hashBy` (or left out): evaluate the script as before, checking the result type with `mode` (`filter` needs a boolean, `format` a string). `targetScript`: **dry-run a rule's `targetScript`** |
+| `mode` | `filter` (default) or `format`; used for the kinds other than `targetScript` |
+| `sample` | optional sample request: `source`, `target`, `listener`, `connector`, `feature` (`TcpForward`, `UdpForward`, `TcpBind`, `UdpBind`) and `extra` (a map of strings returned by `extra(request, key)`) |
+
+A `targetScript` dry run compiles the script against the **running** configuration (connectors, templates, `tlsProfiles` and `dynamicConnectors`), runs it with the sample and describes the decision. Nothing is built, pooled or connected. The response:
+
+```json
+{
+  "ok": true,
+  "outputType": "Connector",
+  "result": "Dynamic(dynamic:derive:corp_socks_tpl, socks://egress-alice.internal:1080)",
+  "decision": "dynamic",
+  "kind": "socks",
+  "metricLabel": "dynamic:derive:corp_socks_tpl",
+  "detail": "socks://egress-alice.internal:1080",
+  "connector": "corp_socks_tpl",
+  "pooled": false
+}
+```
+
+-   `decision` is `deny`, `static` or `dynamic`; `kind` is `Deny`, `Static` or the connector type (`socks`, `httpx`, ...); `metricLabel` and `detail` are what a real request would get (the preview does not know the rule's `name`, so a rule name would replace `dynamic:...` in a real request); `connector` is the static connector or the `Derive` base; `pooled` says whether the connector would go through the pool.
+-   On failure `ok` is `false` and `error` holds the compile error (with line and column) or the runtime error; unknown `kind` values are errors.
+
+```sh
+curl -s -X POST http://127.0.0.1:8888/api/scripts/test \
+  -H 'Content-Type: application/json' \
+  -d '{"kind":"targetScript",
+       "script":"match extra(request, \"user\") { Some(u) => Connector::Derive({ base: \"corp_socks_tpl\", server: `egress-${u}.internal`, port: 1080 }), None => Connector::Deny }",
+       "sample":{"extra":{"user":"alice"}}}'
+```
+
+## 13. End-to-End Examples
+
+### 13.1. One SOCKS egress per authenticated user, credentials from the environment
+
+```yaml
+connectors:
+  - name: direct
+    type: direct
+  - name: corp_socks_tpl
+    type: socks
+    template: true
+    server: 127.0.0.1
+    port: 1
+rules:
+  - name: user_egress
+    filter: request.listener == "socks_in"
+    targetScript: |
+      match (extra(request, "user"), env("EGRESS_PASSWORD")) {
+        (Some(u), Some(p)) => Connector::Derive({
+          base: "corp_socks_tpl",
+          server: `egress-${u}.corp.internal`,
+          port: 1080,
+          auth: { username: u, password: p }
+        }),
+        _ => Connector::Deny
+      }
+  - target: direct
+```
+
+`export EGRESS_PASSWORD=...` before starting redproxy. Credentials never appear in the configuration, `connector_detail` or the access log (`connector_detail` shows `socks://egress-alice.corp.internal:1080`). Metrics see the single label `user_egress`.
+
+### 13.2. A dynamic HTTP/2 upstream with a named TLS profile and a tag
+
+```yaml
+tlsProfiles:
+  corp:
+    ca: /etc/redproxy/corp-ca.pem
+rules:
+  - name: corp_h2
+    filter: request.target =~ "\\.corp\\.example$"
+    targetScript: |
+      Connector::Httpx({
+        server: "gw.corp.example",
+        port: 443,
+        protocol: HttpProtocol::H2({ maxConcurrentStreams: 100 }),
+        tlsProfile: "corp",
+        tag: "corp-gw"
+      })
+  - target: direct
+```
+
+The connector goes through the pool; all requests share one entry, labelled `corp-gw` in metrics.
+
+### 13.3. Pick the upstream by destination, with a fixed fallback
+
+```yaml
+connectors:
+  - name: direct
+    type: direct
+  - name: cn_http
+    type: http
+    server: 10.1.0.1
+    port: 3128
+rules:
+  - name: by_region
+    targetScript: |
+      let big = request.target.port == 443 in
+      match (cidr_match(request.target.host, "10.0.0.0/8"), big) {
+        (true, _) => Connector::Direct({ keepalive: true }),
+        (false, true) => Connector::Static("cn_http"),
+        (false, false) => Connector::Static("direct")
+      }
+```
+
+A rule without `filter` matches every request, so a final `target:` rule would never run; the script covers every case (the compiler checks that `match` is exhaustive).
+
+### 13.4. A template with client certificates, derived per request
+
+```yaml
+connectors:
+  - name: mtls_socks
+    type: socks
+    template: true
+    server: 127.0.0.1
+    port: 1080
+    tls:
+      ca: /etc/redproxy/corp-ca.pem
+      auth:
+        cert: /etc/redproxy/client.pem
+        key: /etc/redproxy/client.key
+rules:
+  - targetScript: |
+      Connector::Derive({ base: "mtls_socks", server: "socks.corp.example", port: 1081 })
+```
+
+The derived connector reuses the already loaded `ca` and client certificate of the template; only `server` and `port` change.
 
 ---
 

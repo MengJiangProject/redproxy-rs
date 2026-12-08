@@ -1,6 +1,12 @@
 import { el, deepClone, parseOptionalInt } from "../utils.js";
 import { t } from "../i18n.js";
-import { CONNECTOR_TYPES, inferConnectorType, connectorTypeMeta, defaultConnector } from "../schema.js";
+import {
+  CONNECTOR_TYPES,
+  inferConnectorType,
+  connectorTypeMeta,
+  defaultConnector,
+  isTemplateConnector,
+} from "../schema.js";
 import {
   textField,
   numberField,
@@ -91,9 +97,11 @@ function openConnectorEditor({ initialItem, existingNames, allConnectors, featur
     }),
     onChange: (nextType) => {
       const prevName = working.name;
+      const prevTemplate = collectCurrent().template === true;
       currentType = nextType;
       working = defaultConnector(nextType);
       if (!isNew || prevName) working.name = prevName;
+      if (prevTemplate && nextType !== "loadbalance") working.template = true;
       renderTypeFields();
     },
   });
@@ -105,6 +113,16 @@ function openConnectorEditor({ initialItem, existingNames, allConnectors, featur
 
     const nameF = textField({ label: t("connectors.name"), value: item.name || "", required: true, mono: true });
     sections.push(nameF.node);
+
+    const templateCb =
+      type === "loadbalance"
+        ? null
+        : checkboxField({
+            title: t("connectors.template"),
+            desc: t("connectors.templateHint"),
+            checked: item.template === true,
+          });
+    if (templateCb) sections.push(templateCb.node);
 
     let extraCollector = () => ({});
 
@@ -429,7 +447,8 @@ function openConnectorEditor({ initialItem, existingNames, allConnectors, featur
       };
     } else if (type === "loadbalance") {
       const candidates = allConnectors.filter(
-        (c) => inferConnectorType(c) !== "loadbalance" && c.name !== item.name,
+        (c) =>
+          inferConnectorType(c) !== "loadbalance" && !isTemplateConnector(c) && c.name !== item.name,
       );
       const selected = new Set(item.connectors || []);
 
@@ -608,6 +627,7 @@ function openConnectorEditor({ initialItem, existingNames, allConnectors, featur
         type,
         ...extraCollector(),
       };
+      if (templateCb?.input.checked) result.template = true;
       for (const [k, v] of Object.entries(result)) {
         if (v === undefined) delete result[k];
       }
@@ -669,6 +689,8 @@ function findConnectorRefs(cfg, name) {
   const refs = [];
   for (let i = 0; i < (cfg.rules || []).length; i++) {
     if (cfg.rules[i].target === name) refs.push(`Rule #${i + 1}`);
+    const script = cfg.rules[i].targetScript;
+    if (typeof script === "string" && script.includes(`"${name}"`)) refs.push(`Rule #${i + 1} (targetScript)`);
   }
   for (const c of cfg.connectors || []) {
     if (inferConnectorType(c) === "loadbalance" && Array.isArray(c.connectors) && c.connectors.includes(name)) {
@@ -763,6 +785,9 @@ export function renderConnectors(container, ctx) {
                 "div",
                 { class: "tag-row" },
                 el("span", { class: `badge ${meta.badge} badge-mono` }, type),
+                item.template === true
+                  ? el("span", { class: "badge badge-purple", title: t("connectors.templateHint") }, t("connectors.templateBadge"))
+                  : null,
                 isRunning ? el("span", { class: "badge badge-ok" }, "LIVE") : el("span", { class: "badge badge-warn" }, "DRAFT"),
               ),
             ),

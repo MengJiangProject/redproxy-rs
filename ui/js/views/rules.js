@@ -1,24 +1,37 @@
 import { el } from "../utils.js";
 import { t } from "../i18n.js";
-import { MILU_FILTER_SNIPPETS } from "../schema.js";
+import { MILU_FILTER_SNIPPETS, isTemplateConnector } from "../schema.js";
 import { openScriptTester } from "../components/forms.js";
+
+const norm = (v) => (v === undefined || v === null ? "" : String(v));
+
+function sameRule(live, rule) {
+  return (
+    norm(live.filter) === norm(rule.filter) &&
+    norm(live.target) === norm(rule.target) &&
+    norm(live.targetScript).trim() === norm(rule.targetScript).trim() &&
+    norm(live.name) === norm(rule.name)
+  );
+}
 
 function findLiveStats(liveRules, rule, idx) {
   if (!Array.isArray(liveRules)) return null;
   const candidate = liveRules[idx];
-  if (candidate && (candidate.filter || "") === (rule.filter || "") && candidate.target === rule.target) {
+  if (candidate && sameRule(candidate, rule)) {
     return candidate.stats || null;
   }
-  const match = liveRules.find(
-    (lr) => (lr.filter || "") === (rule.filter || "") && lr.target === rule.target,
-  );
+  const match = liveRules.find((lr) => sameRule(lr, rule));
   return match?.stats || null;
 }
 
 export function renderRules(container, ctx) {
   const { draftConfig, liveRules, actions } = ctx;
   const rules = draftConfig?.rules || [];
-  const connectorNames = (draftConfig?.connectors || []).map((c) => c.name).filter(Boolean);
+  // Connectors marked `template: true` can only be used through `Connector::Derive`, never as a static target.
+  const connectorNames = (draftConfig?.connectors || [])
+    .filter((c) => !isTemplateConnector(c))
+    .map((c) => c.name)
+    .filter(Boolean);
   const listenerNames = (draftConfig?.listeners || []).map((l) => l.name).filter(Boolean);
   const validTargets = new Set([...connectorNames, "deny"]);
 
@@ -156,6 +169,72 @@ export function renderRules(container, ctx) {
         );
       });
 
+      const isScript = typeof rule.targetScript === "string";
+
+      const nameInput = el("input", {
+        type: "text",
+        value: rule.name || "",
+        placeholder: t("rules.namePlaceholder"),
+        "aria-label": `${t("rules.name")} #${index + 1}`,
+      });
+      nameInput.addEventListener("input", () => {
+        actions.updateDraft(
+          (cfg) => {
+            const v = nameInput.value.trim();
+            if (v) cfg.rules[index].name = v;
+            else delete cfg.rules[index].name;
+          },
+          { rerender: false },
+        );
+      });
+
+      const modeSelect = el(
+        "select",
+        { "aria-label": `${t("rules.targetMode")} #${index + 1}` },
+        el("option", { value: "static", selected: !isScript }, t("rules.modeStatic")),
+        el("option", { value: "script", selected: isScript }, t("rules.modeScript")),
+      );
+      modeSelect.addEventListener("change", () => {
+        actions.updateDraft((cfg) => {
+          const r = cfg.rules[index];
+          if (modeSelect.value === "script") {
+            const prev = r.target;
+            delete r.target;
+            r.targetScript =
+              r.targetScript ??
+              (prev && prev !== "deny"
+                ? `Connector::Static("${prev.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}")`
+                : "Connector::Deny");
+          } else {
+            // Keep the earlier choice when the script is a plain Static/Deny.
+            const src = typeof r.targetScript === "string" ? r.targetScript.trim() : "";
+            const m = src.match(/^Connector::Static\(\s*"((?:[^"\\]|\\.)*)"\s*\)$/);
+            const kept = m ? m[1].replace(/\\(.)/g, "$1") : src === "Connector::Deny" ? "deny" : null;
+            delete r.targetScript;
+            r.target =
+              kept && (kept === "deny" || connectorNames.includes(kept))
+                ? kept
+                : connectorNames[0] || "deny";
+          }
+        });
+      });
+
+      const scriptInput = el("textarea", {
+        class: "code-editor mono",
+        rows: "3",
+        value: rule.targetScript || "",
+        placeholder: t("rules.targetScriptPlaceholder"),
+        "aria-label": `${t("rules.targetScript")} #${index + 1}`,
+      });
+      scriptInput.addEventListener("input", () => {
+        actions.updateDraft(
+          (cfg) => {
+            cfg.rules[index].targetScript = scriptInput.value;
+          },
+          { rerender: false },
+        );
+      });
+
       const targetOptions = [
         ...connectorNames.map((n) => ({ value: n, label: n })),
         { value: "deny", label: t("rules.targetDeny") },
@@ -164,14 +243,14 @@ export function renderRules(container, ctx) {
         targetOptions.unshift({ value: rule.target, label: `${rule.target} (${t("rules.unknownTarget")})` });
       }
 
-      const targetSelect = el(
+      const targetSelect = isScript ? null : el(
         "select",
         { "aria-label": `${t("rules.target")} #${index + 1}` },
         ...targetOptions.map((o) =>
           el("option", { value: o.value, selected: o.value === rule.target }, o.label),
         ),
       );
-      targetSelect.addEventListener("change", () => {
+      targetSelect?.addEventListener("change", () => {
         actions.updateDraft(
           (cfg) => {
             cfg.rules[index].target = targetSelect.value;
@@ -184,8 +263,17 @@ export function renderRules(container, ctx) {
       const exec = stats?.exec || 0;
       const hits = stats?.hits || 0;
       const avgUs = exec > 0 ? ((stats.time || 0) / exec / 1000).toFixed(2) : "0.00";
-      const targetTone =
-        rule.target === "deny" ? "badge-err" : validTargets.has(rule.target) ? "badge-purple" : "badge-warn";
+      const errors = stats?.errors || 0;
+      const targetTone = isScript
+        ? "badge-info"
+        : rule.target === "deny"
+          ? "badge-err"
+          : validTargets.has(rule.target)
+            ? "badge-purple"
+            : "badge-warn";
+      const targetLabel = isScript
+        ? `→ ${t("rules.dynamic")}`
+        : `→ ${rule.target ?? "—"}`;
 
       return el(
         "div",
@@ -197,19 +285,30 @@ export function renderRules(container, ctx) {
           el(
             "div",
             { class: "rule-fields" },
+            el("div", { class: "field" }, nameInput),
+            el("div", { class: "field" }, modeSelect),
             el("div", { class: "field" }, filterInput),
-            el("div", { class: "field" }, targetSelect),
+            isScript ? null : el("div", { class: "field" }, targetSelect),
           ),
+          isScript ? el("div", { class: "field" }, scriptInput) : null,
           el(
             "div",
             { class: "rule-stats-bar" },
             !rule.filter ? el("span", { class: "badge badge-info" }, t("rules.catchAll")) : null,
-            el("span", { class: `badge badge-mono ${targetTone}` }, `→ ${rule.target}`),
+            rule.name ? el("span", { class: "badge badge-mono" }, rule.name) : null,
+            el("span", { class: `badge badge-mono ${targetTone}` }, targetLabel),
             stats
               ? [
                   el("span", { class: "badge badge-mono" }, `${t("rules.exec")}: ${exec}`),
                   el("span", { class: "badge badge-mono badge-ok" }, `${t("rules.hits")}: ${hits}`),
                   el("span", { class: "badge badge-mono" }, `${t("rules.avgUs")}: ${avgUs}µs`),
+                  isScript || errors > 0
+                    ? el(
+                        "span",
+                        { class: `badge badge-mono ${errors > 0 ? "badge-err" : ""}`, title: t("rules.errorsHint") },
+                        `${t("rules.errors")}: ${errors}`,
+                      )
+                    : null,
                 ]
               : null,
           ),
@@ -240,6 +339,30 @@ export function renderRules(container, ctx) {
             },
             "▶",
           ),
+          isScript
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  class: "icon-btn",
+                  title: t("rules.testTargetScript"),
+                  "aria-label": t("rules.testTargetScript"),
+                  onClick: () =>
+                    openScriptTester({
+                      initialScript: scriptInput.value,
+                      mode: "targetScript",
+                      listeners: listenerNames,
+                      connectors: connectorNames,
+                      onApply: (val) => {
+                        actions.updateDraft((cfg) => {
+                          cfg.rules[index].targetScript = val;
+                        });
+                      },
+                    }),
+                },
+                "ƒ",
+              )
+            : null,
           el(
             "button",
             {
