@@ -390,7 +390,7 @@ match extra(request, "user") with
       auth: { username: u, password: "http-pw" } })
     else if u == "heidi" then Connector::Ssh({
       server: "127.0.0.1", port: @SSH@, username: "sshuser", password: "sshpass" })
-    else if u == "ivan" then Connector::Direct({ bind: "127.0.0.1", fwmark: 0, keepalive: true })
+    else if u == "ivan" then Connector::Direct({ bind: "127.0.0.1", keepalive: true })
     else if u == "judy" then Connector::Httpx({
       server: "127.0.0.1", port: @HTTP@, protocol: HttpProtocol::Http1({ keepAlive: true }),
       auth: { username: u, password: "hx-pw" }, tag: "built_httpx" })
@@ -703,7 +703,7 @@ async fn directly_built_connectors_reach_real_upstreams() -> Result<()> {
     assert_echo(&mut c).await;
     drop(c);
     let e = proxy.log_entry("user", "ivan").await;
-    assert_eq!(e["connector_detail"], "direct(bind=127.0.0.1,fwmark=0)");
+    assert_eq!(e["connector_detail"], "direct(bind=127.0.0.1)");
     Ok(())
 }
 

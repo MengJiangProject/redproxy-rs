@@ -1041,8 +1041,21 @@ async fn resolve_with_timeout<S: SocketOps + ?Sized>(
 
 /// Create HttpX connector from configuration value
 pub fn from_value(value: &serde_yaml_ng::Value) -> Result<ConnectorRef> {
-    let config: HttpxConnectorConfig =
+    from_value_with_tls(value, None)
+}
+
+/// Create HttpX connector from configuration value, optionally injecting a
+/// pre-built TLS configuration (from a `tlsProfile`) before validation runs so
+/// protocols that require TLS (such as HTTP/3) validate cleanly.
+pub fn from_value_with_tls(
+    value: &serde_yaml_ng::Value,
+    tls: Option<TlsClientConfig>,
+) -> Result<ConnectorRef> {
+    let mut config: HttpxConnectorConfig =
         serde_yaml_ng::from_value(value.clone()).with_context(|| "parse httpx connector config")?;
+    if let Some(tls) = tls {
+        config.tls = Some(tls);
+    }
 
     let socket_ops = Arc::new(crate::common::socket_ops::RealSocketOps);
     let connector = HttpxConnector::new(config, socket_ops);

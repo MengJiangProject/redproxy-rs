@@ -125,9 +125,13 @@ pub(crate) struct MatchInfo {
     /// The type the patterns require, set when the scrutinee was `any`
     /// somewhere: the value is checked against it at run time.
     pub guard_ty: OnceLock<Type>,
-    /// The result of the usefulness analysis (it depends on the patterns
-    /// only).
+    /// The result of the usefulness analysis for a concrete (closed) scrutinee
+    /// type.
     pub analysis: OnceLock<Outcome>,
+    /// The result of the usefulness analysis when the scrutinee is `any`
+    /// (open type universe, where values outside a single constructor family
+    /// can still reach a trailing wildcard/binding arm).
+    pub any_analysis: OnceLock<Outcome>,
 }
 
 /// One arm of a `match`. When the pattern binds variables, the guard and

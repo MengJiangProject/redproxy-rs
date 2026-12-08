@@ -5493,4 +5493,57 @@ mod review {
         };
         assert!(std::ptr::eq(a.enum_name().as_ptr(), b.enum_name().as_ptr()));
     }
+
+    #[tokio::test]
+    async fn any_scrutinee_keeps_fallback_arms_after_complete_constructor_families() {
+        // `find` returns `false` when nothing matches, so `_` after a complete
+        // tuple or record pattern is reachable on an `any` scrutinee.
+        let tuple_find =
+            "let no(x) = false in match find([(1, 2)], no) with | (_, _) -> 1 | _ -> 0 end";
+        assert_eq!(run(tuple_find).await, Ok(0.into()));
+        let tuple_found =
+            "let yes(x) = true in match find([(1, 2)], yes) with | (a, b) -> a + b | _ -> 0 end";
+        assert_eq!(run(tuple_found).await, Ok(3.into()));
+
+        let rec_find = "let no(x) = false in match find([{a: 5}], no) with | {a} -> a | _ -> 0 end";
+        assert_eq!(run(rec_find).await, Ok(0.into()));
+        let rec_found =
+            "let yes(x) = true in match find([{a: 5}], yes) with | {a} -> a | _ -> 0 end";
+        assert_eq!(run(rec_found).await, Ok(5.into()));
+
+        // Complete booleans and options also leave room for other runtime types on `any`.
+        let bool_fallback = "match any with | true -> 1 | false -> 2 | _ -> 3 end";
+        assert_eq!(
+            run_with(bool_fallback, Value::Integer(9)).await,
+            Ok(3.into())
+        );
+        assert_eq!(
+            run_with(bool_fallback, Value::Boolean(false)).await,
+            Ok(2.into())
+        );
+
+        let opt_fallback = "match any with | Some(_) -> 1 | None -> 2 | _ -> 3 end";
+        assert_eq!(
+            run_with(opt_fallback, Value::Boolean(false)).await,
+            Ok(3.into())
+        );
+        assert_eq!(
+            run_with(opt_fallback, Value::option_none()).await,
+            Ok(2.into())
+        );
+
+        // A second unguarded top-level wildcard is still unreachable, as is a
+        // subsumed constructor pattern, and concrete types keep strict reachability.
+        assert!(
+            compile_err("match any with | (_, _) -> 1 | _ -> 0 | _ -> 2 end")
+                .contains("unreachable")
+        );
+        assert!(
+            compile_err("match any with | (_, _) -> 1 | (1, 2) -> 2 | _ -> 0 end")
+                .contains("unreachable")
+        );
+        assert!(
+            compile_err("match (1, 2) with | (_, _) -> 1 | _ -> 0 end").contains("unreachable")
+        );
+    }
 }

@@ -163,11 +163,14 @@ pub(crate) fn infer_type(pats: &[&MatchPat]) -> Option<Type> {
     })
 }
 
-/// Analyses the arms of a `match`: each pattern, and whether the arm has a
-/// guard (a guarded arm may fail, so it does not count as covering).
-pub(crate) fn analyze(arms: &[(&MatchPat, bool)]) -> Outcome {
+/// Analyses the arms of a `match`: each pattern, whether the arm has a
+/// guard (a guarded arm may fail, so it does not count as covering), and
+/// whether the scrutinee is `any` (`open_top`: values of other types exist
+/// outside any constructor family, so a top-level wildcard/binding arm stays
+/// reachable until an earlier unguarded top-level wildcard covers everything).
+pub(crate) fn analyze(arms: &[(&MatchPat, bool)], open_top: bool) -> Outcome {
     let mut a = Analyzer { steps: 0, cells: 0 };
-    match a.run(arms) {
+    match a.run(arms, open_top) {
         Ok(o) => o,
         Err(Fail::Incompatible) => Outcome::Incompatible,
         Err(Fail::TooComplex) => Outcome::TooComplex,
@@ -194,14 +197,19 @@ struct Analyzer {
 }
 
 impl Analyzer {
-    fn run(&mut self, arms: &[(&MatchPat, bool)]) -> Result<Outcome, Fail> {
+    fn run(&mut self, arms: &[(&MatchPat, bool)], open_top: bool) -> Result<Outcome, Fail> {
         let pats: Vec<Pat> = arms.iter().map(|(p, _)| to_pat(p)).collect();
         // all arms, guarded or not, must agree on the family
         let all: Rows = pats.iter().map(|p| vec![p.clone()]).collect();
         self.column(&all, None)?;
         let mut rows: Rows = Vec::new();
         for (i, ((_, guarded), pat)) in arms.iter().zip(&pats).enumerate() {
-            if !self.useful(&rows, std::slice::from_ref(pat), 0)? {
+            let reachable = if open_top && matches!(pat, Pat::Wild) {
+                !rows.iter().any(|r| matches!(r[0], Pat::Wild))
+            } else {
+                self.useful(&rows, std::slice::from_ref(pat), 0)?
+            };
+            if !reachable {
                 return Ok(Outcome::Unreachable(i));
             }
             if !guarded {

@@ -1134,6 +1134,34 @@ end"#,
         assert!(spec.merged["protocol"].get("keep_alive").is_none());
     }
 
+    #[cfg(feature = "h3")]
+    #[tokio::test]
+    async fn h3_dynamic_connector_with_tls_profile_builds_and_initializes() {
+        install_crypto();
+        let pool = DynamicConnectorPool::new(DynamicConnectorsConfig::default());
+        let shared = shared();
+        let m = manager(&script_rule(
+            None,
+            None,
+            r#"match request.target.port with
+| 1 -> Connector::Httpx({ server: "127.0.0.1", port: 443, protocol: HttpProtocol::H3({}), tlsProfile: "corp" })
+| _ -> Connector::Httpx({ server: "127.0.0.1", port: 443, protocol: HttpProtocol::H3({}) })
+end"#,
+        ))
+        .await;
+        // With tlsProfile: TLS is injected before HttpxConnector::validate(), so build + init succeed.
+        let (spec, bindings) = spec_of(&m, 1).await;
+        let conn = spec.resolve(&bindings, &shared, &pool).await.unwrap();
+        conn.shutdown().await.unwrap();
+        // Without tlsProfile: validation still rejects HTTP/3 without TLS.
+        let (spec, bindings) = spec_of(&m, 2).await;
+        let err = spec.resolve(&bindings, &shared, &pool).await.err().unwrap();
+        assert!(
+            format!("{err:#}").contains("requires TLS"),
+            "unexpected error: {err:#}"
+        );
+    }
+
     #[cfg(feature = "quic")]
     #[tokio::test]
     async fn quic_decisions_force_the_bind_address() {

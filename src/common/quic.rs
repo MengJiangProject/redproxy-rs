@@ -53,29 +53,36 @@ pub fn create_quic_server(tls: &TlsServerConfig) -> Result<ServerConfig> {
 }
 
 pub fn create_quic_client(tls: &TlsClientConfig, enable_bbr: bool) -> Result<ClientConfig> {
-    let builder = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::aws_lc_rs::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()
-    .context("failed to configure TLS protocol versions")?
-    .with_root_certificates(tls.root_store()?);
-
-    let mut client_crypto = if let Some(auth) = &tls.auth {
-        let (certs, key) = auth.certs()?;
-        builder
-            .with_client_auth_cert(certs, key)
-            .context("load client certs")?
+    // Reuse the initialized rustls configuration snapshot when present so
+    // derived/profile-backed dynamic connectors never re-read PEM files from disk.
+    let mut client_crypto = if let Ok(cached) = tls.client_config() {
+        (*cached).clone()
     } else {
-        builder.with_no_client_auth()
+        let builder = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .context("failed to configure TLS protocol versions")?
+        .with_root_certificates(tls.root_store()?);
+
+        let mut crypto = if let Some(auth) = &tls.auth {
+            let (certs, key) = auth.certs()?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .context("load client certs")?
+        } else {
+            builder.with_no_client_auth()
+        };
+
+        if tls.insecure {
+            crypto
+                .dangerous()
+                .set_certificate_verifier(tls.insecure_verifier());
+        }
+        crypto
     };
 
     client_crypto.alpn_protocols = ALPN_QUIC_HTTP1.iter().map(|&x| x.into()).collect();
-
-    if tls.insecure {
-        client_crypto
-            .dangerous()
-            .set_certificate_verifier(tls.insecure_verifier());
-    }
 
     let mut transport_config = quinn::TransportConfig::default();
     transport_config.max_concurrent_uni_streams(0u8.into());
@@ -235,7 +242,11 @@ pub async fn quic_frames_thread(name: String, sessions: QuicFrameSessions, input
             },
             frame = next => {
                 if let Err(e) = frame {
-                    tracing::warn!("{}: QUIC connection error: {}", name, e);
+                    if matches!(e, quinn::ConnectionError::LocallyClosed) {
+                        tracing::debug!("{}: QUIC connection closed locally", name);
+                    } else {
+                        tracing::warn!("{}: QUIC connection error: {}", name, e);
+                    }
                     break;
                 }
                 let frame = f.reassemble(frame.unwrap());

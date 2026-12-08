@@ -2416,10 +2416,16 @@ impl Checker<'_> {
         if matches!(ts, Type::Never) {
             return Ok(());
         }
-        let outcome = info.analysis.get_or_init(|| {
+        let open_top = matches!(ts, Type::Any);
+        let slot = if open_top {
+            &info.any_analysis
+        } else {
+            &info.analysis
+        };
+        let outcome = slot.get_or_init(|| {
             let list: Vec<(&MatchPat, bool)> =
                 arms.iter().map(|a| (&a.pat, a.guard.is_some())).collect();
-            exhaustiveness::analyze(&list)
+            exhaustiveness::analyze(&list, open_top)
         });
         match outcome {
             Outcome::Exhaustive => {}

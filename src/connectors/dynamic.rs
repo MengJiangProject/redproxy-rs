@@ -361,16 +361,17 @@ impl DynamicConnectorSpec {
 
     /// The ALPN protocols the connector offers on TLS.
     fn alpn(&self) -> Vec<&'static [u8]> {
-        let h2 = self.kind == BaseConnectorKind::Httpx
-            && self
-                .merged
-                .get("protocol")
-                .and_then(|p| yaml_str(p, "type"))
-                == Some("h2");
-        if h2 {
-            vec![b"h2".as_slice()]
-        } else {
-            Vec::new()
+        if self.kind != BaseConnectorKind::Httpx {
+            return Vec::new();
+        }
+        match self
+            .merged
+            .get("protocol")
+            .and_then(|p| yaml_str(p, "type"))
+        {
+            Some("h2") => vec![b"h2".as_slice()],
+            Some("h3") => vec![b"h3".as_slice()],
+            _ => Vec::new(),
         }
     }
 
@@ -395,14 +396,28 @@ impl DynamicConnectorSpec {
         if self.kind == BaseConnectorKind::Direct {
             return super::direct::from_value_shared(&self.merged, shared);
         }
+        let tls = match &self.tls_profile {
+            Some(profile) => {
+                let entry = bindings
+                    .tls_profiles
+                    .get(profile)
+                    .ok_or_else(|| anyhow!("tlsProfile not bound: {profile}"))?;
+                Some((
+                    profile.as_str(),
+                    entry
+                        .for_alpn(&self.alpn())
+                        .with_context(|| format!("tlsProfile {profile:?}"))?,
+                ))
+            }
+            None => None,
+        };
+        if self.kind == BaseConnectorKind::Httpx {
+            return super::httpx::from_value_with_tls(&self.merged, tls.map(|(_, t)| t))
+                .with_context(|| format!("build {} connector", self.kind.as_str()));
+        }
         let mut connector = super::from_value(&self.merged)
             .with_context(|| format!("build {} connector", self.kind.as_str()))?;
-        if let Some(profile) = &self.tls_profile {
-            let entry = bindings
-                .tls_profiles
-                .get(profile)
-                .ok_or_else(|| anyhow!("tlsProfile not bound: {profile}"))?;
-            let tls = entry.for_alpn(&self.alpn())?;
+        if let Some((profile, tls)) = tls {
             connector
                 .set_tls_config(tls)
                 .with_context(|| format!("tlsProfile {profile:?}"))?;
