@@ -5546,4 +5546,35 @@ mod review {
             compile_err("match (1, 2) with | (_, _) -> 1 | _ -> 0 end").contains("unreachable")
         );
     }
+
+    #[tokio::test]
+    async fn variant_construction_rejects_mismatched_any_payloads_at_run_time() {
+        // Exact repro: `find([1], yes)` has static type `any` and evaluates to `1`,
+        // which must not construct `T::B(boolean)`.
+        let src = "type T = | B(boolean); let yes(x) = true in match T::B(find([1], yes)) with | T::B(x) -> x end";
+        let err = run(src).await.unwrap_err();
+        assert!(
+            err.contains("argument of T::B: expected boolean, got integer"),
+            "{err}"
+        );
+        // Matching runtime type still succeeds.
+        let ok_src = "type T = | B(boolean); let no(x) = false in match T::B(find([1], no)) with | T::B(x) -> x end";
+        assert_eq!(run(ok_src).await, Ok(false.into()));
+
+        // Host enum + record payload: wrong runtime type or missing required field rejected.
+        let err = run_with("V::Many(any)", Value::Integer(42))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("argument of V::Many:") && err.contains("got integer"),
+            "{err}"
+        );
+        let err = run_with(
+            "type R = { a: integer }; type U = | W(R); U::W(any)",
+            Value::record(vec![("a".into(), Value::from("oops"))]),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("argument of U::W"), "{err}");
+    }
 }

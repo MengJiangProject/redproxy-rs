@@ -678,7 +678,16 @@ async fn variant(
     let payload = match (payload, &vd.payload) {
         (Some(n), Some(t)) => {
             let v = value(code, n, env, cx).await?;
-            Some(conform(v, t, false, cx).await?)
+            let v = conform(v, t, false, cx).await?;
+            if !has_type(&v, t) {
+                bail!(
+                    "argument of {}::{}: expected {t}, got {}",
+                    def.name,
+                    vd.name,
+                    v.kind()
+                );
+            }
+            Some(v)
         }
         (None, None) => None,
         _ => bail!("internal error: variant payload mismatch"),

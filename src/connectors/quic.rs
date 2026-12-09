@@ -10,6 +10,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -31,18 +32,44 @@ use crate::{
     context::{ContextRef, Feature, make_buffered_stream},
 };
 
+/// How long an evicted QUIC connection stays open after its last active
+/// session finishes so in-flight stream data and FIN frames can be acknowledged
+/// before `CONNECTION_CLOSE` (matches `protocols::http::upstream::LINGER`).
+const CLOSE_LINGER: Duration = Duration::from_secs(2);
+
 /// Closes the underlying QUIC connection once neither the connector cache nor
-/// any active session still references it. Closing immediately wakes the
-/// `quic_frames_thread` datagram reader so evicted pool entries do not leak
-/// connections, UDP sockets, or background tasks.
+/// any active session still references it, after a bounded linger period so
+/// final stream data/FIN can drain. Closing wakes `quic_frames_thread` so
+/// evicted pool entries do not leak connections, UDP sockets, or tasks.
 #[derive(Debug)]
 struct QuicConnGuard {
     conn: Connection,
+    linger: Duration,
 }
 
 impl Drop for QuicConnGuard {
     fn drop(&mut self) {
-        self.conn.close(0u32.into(), b"idle shutdown");
+        if self.conn.close_reason().is_some() {
+            return;
+        }
+        let conn = self.conn.clone();
+        let linger = self.linger;
+        if linger.is_zero() {
+            conn.close(0u32.into(), b"idle shutdown");
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::select! {
+                    _ = conn.closed() => {}
+                    _ = tokio::time::sleep(linger) => {
+                        conn.close(0u32.into(), b"idle shutdown");
+                    }
+                }
+            });
+        } else {
+            conn.close(0u32.into(), b"idle shutdown");
+        }
     }
 }
 
@@ -128,6 +155,8 @@ pub struct QuicConnector {
     endpoint: Option<Endpoint>,
     #[serde(skip)]
     connection: Arc<Mutex<Option<QuicConn>>>,
+    #[serde(skip)]
+    close_linger: Duration,
 }
 
 impl Deref for QuicConnector {
@@ -162,6 +191,7 @@ pub fn from_value(value: &serde_yaml_ng::Value) -> Result<ConnectorRef> {
         config,
         endpoint: None,
         connection: Arc::new(Mutex::new(None)),
+        close_linger: CLOSE_LINGER,
     };
     Ok(Box::new(ret))
 }
@@ -193,6 +223,7 @@ impl super::Connector for QuicConnector {
             config,
             endpoint: None,
             connection: Arc::new(Mutex::new(None)),
+            close_linger: CLOSE_LINGER,
         }))
     }
 
@@ -347,7 +378,10 @@ impl QuicConnector {
             .context("quic connect")?;
         debug!("{}: new connection to {:?}", self.name, remote);
         let sessions = Arc::new(CHashMap::new());
-        let guard = Arc::new(QuicConnGuard { conn: conn.clone() });
+        let guard = Arc::new(QuicConnGuard {
+            conn: conn.clone(),
+            linger: self.close_linger,
+        });
         tokio::spawn(quic_frames_thread(
             self.name.to_owned(),
             sessions.clone(),
@@ -499,6 +533,7 @@ mod tests {
             conns
         });
 
+        let linger = Duration::from_millis(120);
         let mut c: QuicConnector = QuicConnector {
             config: serde_yaml_ng::from_value(yaml(&format!(
                 "name: q\nserver: 127.0.0.1\nport: {}\nbind: '127.0.0.1:0'\ntls:\n  insecure: true\n",
@@ -507,12 +542,14 @@ mod tests {
             .unwrap(),
             endpoint: None,
             connection: Arc::new(Mutex::new(None)),
+            close_linger: linger,
         };
         crate::connectors::Connector::init(&mut c).await.unwrap();
         let c = Arc::new(c);
 
-        // Case 1: active session holds a guard -> shutdown() must NOT interrupt it,
-        // and dropping the last active guard closes the QUIC connection promptly.
+        // Case 1: active session holds a guard -> shutdown() must NOT interrupt it;
+        // once the last active guard drops, the connection lingers briefly for
+        // in-flight data/FIN to drain and then closes cleanly.
         let active = c.get_connection().await.unwrap();
         let conn_ref = active.conn.clone();
         crate::connectors::Connector::shutdown(c.as_ref())
@@ -523,11 +560,17 @@ mod tests {
             "shutdown must not close a connection with active sessions"
         );
         drop(active);
+        // Still open right after drop while lingering for outstanding data.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            conn_ref.close_reason().is_none(),
+            "connection should linger briefly before closing"
+        );
         tokio::time::timeout(Duration::from_secs(2), conn_ref.closed())
             .await
-            .expect("connection should close once the last active session ends");
+            .expect("connection should close once the linger period elapses");
 
-        // Case 2: idle connection (only cached in connector) -> shutdown() closes it immediately.
+        // Case 2: idle connection (only cached in connector) -> shutdown() closes it after linger.
         let conn_ref2 = {
             let idle = c.get_connection().await.unwrap();
             idle.conn.clone()
@@ -538,7 +581,7 @@ mod tests {
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), conn_ref2.closed())
             .await
-            .expect("shutdown should close an idle QUIC connection immediately");
+            .expect("shutdown should close an idle QUIC connection after linger");
 
         accept_task.abort();
     }
