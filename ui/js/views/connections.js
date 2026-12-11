@@ -25,6 +25,9 @@ export function openConnectionInspector(item) {
     el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, t("conns.target")), el("span", { class: "meta-val" }, item.target)),
     el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, t("conns.listener")), el("span", { class: "meta-val" }, item.listener)),
     el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, t("conns.connector")), el("span", { class: "meta-val" }, item.connector || "—")),
+    item.connector_detail
+      ? el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, t("conns.connectorDetail")), el("span", { class: "meta-val mono" }, item.connector_detail))
+      : null,
     el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, t("conns.feature")), el("span", { class: "meta-val" }, item.request_feature || "—")),
     el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, t("conns.localAddr")), el("span", { class: "meta-val" }, item.local_addr || "—")),
     el("div", { class: "meta-row" }, el("span", { class: "meta-key" }, t("conns.serverAddr")), el("span", { class: "meta-val" }, item.server_addr || "—")),
@@ -121,7 +124,7 @@ export function renderConnections(container, ctx, mode) {
       if (st.errorsOnly && !item.error) return false;
       if (!q) return true;
       const lastState = item.state?.[item.state.length - 1]?.state || "";
-      const hay = `${item.id} ${item.source} ${item.target} ${item.listener} ${item.connector || ""} ${item.request_feature || ""} ${lastState} ${item.error || ""}`.toLowerCase();
+      const hay = `${item.id} ${item.source} ${item.target} ${item.listener} ${item.connector || ""} ${item.connector_detail || ""} ${item.request_feature || ""} ${lastState} ${item.error || ""}`.toLowerCase();
       return hay.includes(q);
     });
 
@@ -178,7 +181,14 @@ export function renderConnections(container, ctx, mode) {
                   "td",
                   {},
                   item.connector
-                    ? el("span", { class: "badge badge-purple badge-mono" }, item.connector)
+                    ? el(
+                        "div",
+                        { class: "connector-cell" },
+                        el("span", { class: "badge badge-purple badge-mono" }, item.connector),
+                        item.connector_detail
+                          ? el("span", { class: "mono cell-sub cell-trunc", title: item.connector_detail }, item.connector_detail)
+                          : null,
+                      )
                     : el("span", { class: "badge badge-err" }, "deny"),
                 ),
                 el("td", {}, el("span", { class: "badge badge-mono" }, item.request_feature || "—")),

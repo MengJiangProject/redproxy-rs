@@ -75,6 +75,172 @@ pub enum ExprKind {
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `let bindings in body`
     Let(Vec<Binding>, Box<Expr>),
+    /// `{ a: 1, b, ..base }`: record literal, items in source order.
+    Record(Vec<RecordItem>),
+    /// `Enum::Variant` or `Enum::Variant(arg)`: qualified variant
+    /// construction (`Option::Some(1)`, `Connector::Deny`).
+    Variant {
+        enum_name: String,
+        variant: String,
+        arg: Option<Box<Expr>>,
+    },
+    /// `match scrutinee { arm, ... }`
+    Match(Box<Expr>, Vec<MatchArm>),
+}
+
+/// One arm `pattern if guard -> body` of a `match`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm {
+    pub pat: MatchPat,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+}
+
+/// A pattern of a `match` arm with its source span. Equality ignores spans.
+#[derive(Debug, Clone)]
+pub struct MatchPat {
+    pub kind: MatchPatKind,
+    pub span: Span,
+}
+
+impl PartialEq for MatchPat {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
+impl Eq for MatchPat {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchPatKind {
+    /// `_`
+    Wild,
+    Integer(i64),
+    Boolean(bool),
+    String(String),
+    /// A bare identifier: the prelude constructor `None`, otherwise a
+    /// variable binding (decided by the compiler).
+    Ident(String),
+    /// `Some(pat)`-style prelude constructor with one argument.
+    Ctor(String, Box<MatchPat>),
+    /// `Enum::Variant` or `Enum::Variant(pat)`.
+    Variant {
+        enum_name: String,
+        variant: String,
+        arg: Option<Box<MatchPat>>,
+    },
+    /// `{ a: pat, b, .. }`; `rest` is true if `..` is present. The
+    /// shorthand `b` is stored as `b: b` (an `Ident` pattern).
+    Record {
+        fields: Vec<(String, MatchPat)>,
+        rest: bool,
+    },
+    /// `()`, `(pat,)`, `(p1, p2, ...)`
+    Tuple(Vec<MatchPat>),
+}
+
+/// A whole program: top-level type declarations and the expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Script {
+    pub types: Vec<TypeDecl>,
+    pub body: Expr,
+}
+
+/// `type Name = ...;`
+#[derive(Debug, Clone)]
+pub struct TypeDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub kind: TypeDeclKind,
+    pub span: Span,
+}
+
+impl PartialEq for TypeDecl {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.kind == other.kind
+    }
+}
+
+impl Eq for TypeDecl {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeDeclKind {
+    /// `type T = type_expr;`
+    Alias(TypeExpr),
+    /// `type T = | A | B(type_expr);`
+    Enum(Vec<VariantDecl>),
+}
+
+#[derive(Debug, Clone)]
+pub struct VariantDecl {
+    pub name: String,
+    pub payload: Option<TypeExpr>,
+    pub span: Span,
+}
+
+impl PartialEq for VariantDecl {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.payload == other.payload
+    }
+}
+
+impl Eq for VariantDecl {}
+
+/// A type written in a declaration. Equality ignores spans.
+#[derive(Debug, Clone)]
+pub struct TypeExpr {
+    pub kind: TypeExprKind,
+    pub span: Span,
+}
+
+impl PartialEq for TypeExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
+impl Eq for TypeExpr {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeExprKind {
+    String,
+    Integer,
+    Boolean,
+    /// `Option<T>`
+    Option(Box<TypeExpr>),
+    /// `[T]`
+    Array(Box<TypeExpr>),
+    /// `()`, `(T,)`, `(T1, T2, ...)`; `(T)` is just `T`.
+    Tuple(Vec<TypeExpr>),
+    Record(Vec<TypeField>),
+    /// A host type or an earlier declaration.
+    Named(String),
+}
+
+/// `name: T` or `name?: T`.
+#[derive(Debug, Clone)]
+pub struct TypeField {
+    pub name: String,
+    pub optional: bool,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+impl PartialEq for TypeField {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.optional == other.optional && self.ty == other.ty
+    }
+}
+
+impl Eq for TypeField {}
+
+/// One item of a record literal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordItem {
+    /// `..expr`: copies the fields of a record; later items override.
+    Spread(Expr),
+    /// `name: expr`, or the shorthand `name` (which is `name: name`).
+    Field(String, Expr),
 }
 
 /// The key after `.` in a member access.
@@ -272,6 +438,35 @@ impl fmt::Display for Expr {
                 write!(f, ")")
             }
             ExprKind::If(c, a, b) => write!(f, "(if {c} {a} {b})"),
+            ExprKind::Record(items) => {
+                write!(f, "(record")?;
+                for item in items {
+                    match item {
+                        RecordItem::Spread(e) => write!(f, " (.. {e})")?,
+                        RecordItem::Field(k, v) => write!(f, " ({k} {v})")?,
+                    }
+                }
+                write!(f, ")")
+            }
+            ExprKind::Variant {
+                enum_name,
+                variant,
+                arg,
+            } => match arg {
+                Some(a) => write!(f, "(variant {enum_name}::{variant} {a})"),
+                None => write!(f, "(variant {enum_name}::{variant})"),
+            },
+            ExprKind::Match(scrutinee, arms) => {
+                write!(f, "(match {scrutinee}")?;
+                for arm in arms {
+                    write!(f, " ({}", arm.pat)?;
+                    if let Some(g) = &arm.guard {
+                        write!(f, " if {g}")?;
+                    }
+                    write!(f, " -> {})", arm.body)?;
+                }
+                write!(f, ")")
+            }
             ExprKind::Let(bindings, body) => {
                 write!(f, "(let (")?;
                 for (i, b) in bindings.iter().enumerate() {
@@ -291,6 +486,88 @@ impl fmt::Display for Binding {
         match &self.params {
             Some(params) => write!(f, "({}({}) {})", self.name, params.join(" "), self.value),
             None => write!(f, "({} {})", self.name, self.value),
+        }
+    }
+}
+
+/// S-expression form of a pattern, for tests and debugging.
+impl fmt::Display for MatchPat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            MatchPatKind::Wild => write!(f, "_"),
+            MatchPatKind::Integer(i) => write!(f, "{i}"),
+            MatchPatKind::Boolean(b) => write!(f, "{b}"),
+            MatchPatKind::String(s) => write!(f, "{s:?}"),
+            MatchPatKind::Ident(n) => write!(f, "{n}"),
+            MatchPatKind::Ctor(n, a) => write!(f, "({n} {a})"),
+            MatchPatKind::Variant {
+                enum_name,
+                variant,
+                arg,
+            } => match arg {
+                Some(a) => write!(f, "({enum_name}::{variant} {a})"),
+                None => write!(f, "{enum_name}::{variant}"),
+            },
+            MatchPatKind::Record { fields, rest } => {
+                write!(f, "(record")?;
+                for (k, p) in fields {
+                    write!(f, " ({k} {p})")?;
+                }
+                if *rest {
+                    write!(f, " ..")?;
+                }
+                write!(f, ")")
+            }
+            MatchPatKind::Tuple(items) => {
+                write!(f, "(tuple")?;
+                for p in items {
+                    write!(f, " {p}")?;
+                }
+                write!(f, ")")
+            }
+        }
+    }
+}
+
+/// Source-like form of a type, for tests and debugging.
+impl fmt::Display for TypeExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            TypeExprKind::String => write!(f, "string"),
+            TypeExprKind::Integer => write!(f, "integer"),
+            TypeExprKind::Boolean => write!(f, "boolean"),
+            TypeExprKind::Option(t) => write!(f, "Option<{t}>"),
+            TypeExprKind::Array(t) => write!(f, "[{t}]"),
+            TypeExprKind::Tuple(ts) => {
+                write!(f, "(")?;
+                for (i, t) in ts.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{t}")?;
+                }
+                if ts.len() == 1 {
+                    write!(f, ",")?;
+                }
+                write!(f, ")")
+            }
+            TypeExprKind::Record(fields) => {
+                write!(f, "{{")?;
+                for (i, fd) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ",")?;
+                    }
+                    write!(
+                        f,
+                        " {}{}: {}",
+                        fd.name,
+                        if fd.optional { "?" } else { "" },
+                        fd.ty
+                    )?;
+                }
+                write!(f, " }}")
+            }
+            TypeExprKind::Named(n) => write!(f, "{n}"),
         }
     }
 }

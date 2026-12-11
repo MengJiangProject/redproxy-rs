@@ -44,7 +44,11 @@ pub enum AddressFamily {
 }
 
 impl DnsConfig {
+    /// Build the resolver. Idempotent: a no-op when a resolver already exists.
     pub fn init(&mut self) -> Result<()> {
+        if self.resolver.is_some() {
+            return Ok(());
+        }
         let config = Self::parse_servers(&self.servers)?;
         self.resolver = Some(Arc::new(
             Resolver::builder_with_config(config.0, TokioRuntimeProvider::default())
@@ -53,6 +57,26 @@ impl DnsConfig {
                 .context("Failed to build DNS resolver")?,
         ));
         Ok(())
+    }
+
+    /// Takes over the resolver of `other` when it is built and was
+    /// configured with the same `servers`. Returns whether it did.
+    pub fn share_resolver_from(&mut self, other: &DnsConfig) -> bool {
+        match &other.resolver {
+            Some(r) if other.servers == self.servers => {
+                self.resolver = Some(r.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether both use the very same built resolver.
+    pub fn shares_resolver_with(&self, other: &DnsConfig) -> bool {
+        match (&self.resolver, &other.resolver) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     fn parse_servers(servers: &str) -> Result<(ResolverConfig, ResolverOpts)> {
@@ -136,5 +160,24 @@ impl DnsConfig {
             }
         };
         Ok(SocketAddr::new(addr, port))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_is_idempotent() {
+        let mut dns = DnsConfig {
+            servers: "127.0.0.1".to_string(),
+            ..Default::default()
+        };
+        dns.init().unwrap();
+        let first = dns.resolver.clone().unwrap();
+        dns.family = AddressFamily::V4Only;
+        dns.init().unwrap();
+        assert!(Arc::ptr_eq(&first, dns.resolver.as_ref().unwrap()));
+        assert!(matches!(dns.family, AddressFamily::V4Only));
     }
 }

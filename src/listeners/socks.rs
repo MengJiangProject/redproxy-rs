@@ -216,17 +216,18 @@ impl<S: SocketOps + Send + Sync + 'static> SocksListener<S> {
         let request = SocksRequest::read_from(&mut socket, auth_server).await?;
         debug!("request {:?}", request);
 
-        ctx.write()
-            .await
-            .set_extra(
-                "user",
-                request.auth.as_ref().map(|a| a.0.as_str()).unwrap_or(""),
-            )
-            .set_callback(Callback {
-                version: request.version,
-                listen_addr: None,
-            })
-            .set_client_stream(socket);
+        {
+            let mut ctx_guard = ctx.write().await;
+            if let Some((username, _)) = request.auth.as_ref() {
+                ctx_guard.set_extra("user", username.as_str());
+            }
+            ctx_guard
+                .set_callback(Callback {
+                    version: request.version,
+                    listen_addr: None,
+                })
+                .set_client_stream(socket);
+        }
 
         if !self.auth.check(&request.auth).await {
             ctx.on_error(anyhow!("not authencated")).await;

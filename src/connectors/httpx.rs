@@ -746,6 +746,46 @@ impl<S: SocketOps + Send + Sync + 'static> Connector for HttpxConnector<S> {
         &self.config.name
     }
 
+    fn set_tls_config(&mut self, tls: TlsClientConfig) -> Result<()> {
+        self.config.tls = Some(tls);
+        // the pools were built with the configuration as it was
+        *self = Self::new(self.config.clone(), self.socket_ops.clone());
+        Ok(())
+    }
+
+    fn derive_with(
+        &self,
+        merged_yaml: &serde_yaml_ng::Value,
+        _shared: &crate::connectors::SharedDynamicResources,
+    ) -> Result<ConnectorRef> {
+        let mut config: HttpxConnectorConfig = serde_yaml_ng::from_value(merged_yaml.clone())
+            .with_context(|| "parse derived httpx connector config")?;
+        // Reuse the TLS client config the base has built, so nothing is
+        // read from disk per request.
+        if let (Some(tls), Some(base)) = (config.tls.as_mut(), self.config.tls.as_ref()) {
+            if matches!(config.protocol, HttpProtocolConfig::Http2 { .. }) {
+                tls.set_alpn_protocols(vec![b"h2".to_vec()]);
+            }
+            tls.share_client_config_from(base);
+        }
+        let connector = HttpxConnector::new(config, self.socket_ops.clone());
+        connector.validate()?;
+        Ok(Box::new(connector))
+    }
+
+    /// Validates the configuration and TLS credentials only. Creates no connection
+    /// pool and spawns no background task.
+    async fn validate_dry_run(&mut self) -> Result<()> {
+        self.validate()?;
+        if let Some(tls) = self.config.tls.as_mut() {
+            if matches!(self.config.protocol, HttpProtocolConfig::Http2 { .. }) {
+                tls.set_alpn_protocols(vec![b"h2".to_vec()]);
+            }
+            tls.init()?;
+        }
+        Ok(())
+    }
+
     async fn init(&mut self) -> Result<()> {
         if let Some(tls) = self.config.tls.as_mut() {
             if matches!(self.config.protocol, HttpProtocolConfig::Http2 { .. }) {
@@ -1001,8 +1041,21 @@ async fn resolve_with_timeout<S: SocketOps + ?Sized>(
 
 /// Create HttpX connector from configuration value
 pub fn from_value(value: &serde_yaml_ng::Value) -> Result<ConnectorRef> {
-    let config: HttpxConnectorConfig =
+    from_value_with_tls(value, None)
+}
+
+/// Create HttpX connector from configuration value, optionally injecting a
+/// pre-built TLS configuration (from a `tlsProfile`) before validation runs so
+/// protocols that require TLS (such as HTTP/3) validate cleanly.
+pub fn from_value_with_tls(
+    value: &serde_yaml_ng::Value,
+    tls: Option<TlsClientConfig>,
+) -> Result<ConnectorRef> {
+    let mut config: HttpxConnectorConfig =
         serde_yaml_ng::from_value(value.clone()).with_context(|| "parse httpx connector config")?;
+    if let Some(tls) = tls {
+        config.tls = Some(tls);
+    }
 
     let socket_ops = Arc::new(crate::common::socket_ops::RealSocketOps);
     let connector = HttpxConnector::new(config, socket_ops);
@@ -1184,6 +1237,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validate_dry_run_initializes_tls_without_rebuilding_pools() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let yaml = "name: t\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: http/1.1\ntls:\n  insecure: true\n";
+        let mut connector =
+            connector_from_yaml(yaml, Arc::new(crate::common::socket_ops::RealSocketOps));
+        let pool_before = connector.h1_pool.clone().unwrap();
+        connector.validate_dry_run().await.unwrap();
+        connector.validate_dry_run().await.unwrap();
+        assert!(connector.config.tls.as_ref().unwrap().connector().is_ok());
+        assert!(Arc::ptr_eq(
+            &pool_before,
+            connector.h1_pool.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn invalid_config_is_rejected_by_validate() {
+        let yaml = "name: t\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: h3\n";
+        assert!(from_value(&serde_yaml_ng::from_str(yaml).unwrap()).is_err());
+    }
+
+    #[tokio::test]
     async fn forward_proxy_disabled_tunnels_plain_requests_with_connect() {
         use crate::common::socket_ops::test_utils::{MockSocketOps, StreamScript};
         use crate::protocols::http::context_ext::HttpContextExt;
@@ -1282,5 +1357,88 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("407"), "{err}");
+    }
+
+    fn downcast(c: &ConnectorRef) -> &HttpxConnector {
+        (c.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<HttpxConnector>()
+            .unwrap()
+    }
+
+    fn yaml(s: &str) -> serde_yaml_ng::Value {
+        serde_yaml_ng::from_str(s).unwrap()
+    }
+
+    #[tokio::test]
+    async fn derived_httpx_reuses_the_built_tls_config_for_its_alpn() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let shared = crate::connectors::SharedDynamicResources::new();
+        for (protocol, alpn) in [("http/1.1", vec![]), ("h2", vec![b"h2".to_vec()])] {
+            let mut base: ConnectorRef = from_value(&yaml(&format!(
+                "name: tpl\nserver: 127.0.0.1\nport: 1\nprotocol:\n  type: {protocol}\ntls:\n  insecure: true\n"
+            )))
+            .unwrap();
+            base.validate_dry_run().await.unwrap();
+            let base_tls = downcast(&base).config.tls.clone().unwrap();
+            let merged = yaml(&format!(
+                "name: dyn#1\nserver: 10.0.0.5\nport: 8443\nprotocol:\n  type: {protocol}\ntls:\n  insecure: true\nauth:\n  username: u\n  password: p\n"
+            ));
+            let mut d = base.derive_with(&merged, &shared).unwrap();
+            let tls = downcast(&d).config.tls.as_ref().unwrap();
+            assert!(
+                tls.shares_client_config_with(&base_tls),
+                "{protocol}: shared before init"
+            );
+            d.init().await.unwrap();
+            let derived = downcast(&d);
+            assert!(
+                derived
+                    .config
+                    .tls
+                    .as_ref()
+                    .unwrap()
+                    .shares_client_config_with(&base_tls)
+            );
+            assert_eq!(
+                derived
+                    .config
+                    .tls
+                    .as_ref()
+                    .unwrap()
+                    .client_config()
+                    .unwrap()
+                    .alpn_protocols,
+                alpn
+            );
+            assert_eq!(
+                (derived.config.server.as_str(), derived.config.port),
+                ("10.0.0.5", 8443)
+            );
+            assert_eq!(derived.config.auth.as_ref().unwrap().username, "u");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_profile_config_is_injected_and_survives_init() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut profile: TlsClientConfig = serde_yaml_ng::from_str("insecure: true\n").unwrap();
+        profile.set_alpn_protocols(vec![b"h2".to_vec()]);
+        profile.init().unwrap();
+        let mut c: ConnectorRef = from_value(&yaml(
+            "name: d\nserver: h\nport: 2\nprotocol:\n  type: h2\n",
+        ))
+        .unwrap();
+        assert!(downcast(&c).config.tls.is_none());
+        c.set_tls_config(profile.clone()).unwrap();
+        c.init().await.unwrap();
+        assert!(
+            downcast(&c)
+                .config
+                .tls
+                .as_ref()
+                .unwrap()
+                .shares_client_config_with(&profile),
+            "init found the configuration built for h2 and built nothing"
+        );
     }
 }

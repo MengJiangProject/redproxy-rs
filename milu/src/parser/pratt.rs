@@ -4,9 +4,10 @@
 //! left-associative):
 //!
 //! ```text
-//! root    := expr ";;"? EOF
+//! root    := type_decl* expr ";;"? EOF        -- type_decl: see `decl.rs`
 //! expr    := "if" expr "then" expr "else" expr
 //!          | "let" (assign (";" assign)*)? ";"? "in" expr
+//!          | "match" expr "with" ("|"? arm ("|" arm)*)? "end"   -- see `matching.rs`
 //!          | binary ("?" expr ":" expr)?
 //! assign  := IDENT "(" (IDENT ("," IDENT)*)? ")" "=" expr     -- function
 //!          | IDENT "=" expr                                    -- (name, value)
@@ -16,7 +17,14 @@
 //! primary := "(" ")" | "(" expr ")" | "(" expr "," (expr ("," expr)*)? ","? ")"
 //!          | "[" ","? "]" | "[" expr ("," expr)* ","? "]"
 //!          | STRING | TEMPLATE | INTEGER | "true" | "false" | IDENT
+//!          | "{" (record_item ("," record_item)* ","?)? "}"
+//!          | IDENT "::" IDENT ("(" expr ")")?
+//! record_item := ".." expr | field_key ":" expr | IDENT   -- IDENT: shorthand
+//! field_key   := IDENT | RESERVED_WORD
 //! ```
+//!
+//! `Name { ... }` (a named record literal) is deliberately not part of the
+//! grammar.
 //!
 //! Every construct is decided by bounded lookahead, so each byte is scanned
 //! a constant number of times. The only recursion is through [`Parser::expr`]
@@ -33,7 +41,7 @@
 //! (BEA-24), so `a || b || ... || z` stays one level deep however long it is.
 
 use super::SyntaxError;
-use super::ast::{AccessKey, BinOp, Binding, Expr, ExprKind, Span, UnOp};
+use super::ast::{AccessKey, BinOp, Binding, Expr, ExprKind, RecordItem, Script, Span, UnOp};
 use super::lexer::{Cursor, PErr, PResult, is_ident_start, is_reserved_word, is_space};
 
 /// Maximum nesting of brackets, `${}`, `if`/`let`/ternary/assignment
@@ -49,6 +57,9 @@ pub const MAX_DEPTH: usize = 256;
 /// anything deeper than 256 frames anyway.
 pub const MAX_AST_DEPTH: usize = 320;
 
+mod decl;
+mod matching;
+
 /// A parsed expression and the depth of its tree (a leaf is 1).
 struct Node {
     e: Expr,
@@ -59,32 +70,61 @@ pub fn parse(src: &str) -> Result<Expr, SyntaxError> {
     parse_boxed(src).map_err(|e| *e)
 }
 
-fn parse_boxed(src: &str) -> PResult<Expr> {
-    let mut p = Parser {
+pub fn parse_script(src: &str) -> Result<Script, SyntaxError> {
+    parse_script_boxed(src).map_err(|e| *e)
+}
+
+fn parser(src: &str) -> Parser<'_> {
+    Parser {
         cur: Cursor::new(src),
         depth: 0,
         open: Vec::new(),
-    };
-    let value = p.expr()?.e;
-    p.cur.skip_blank()?;
-    let mut what = "operator or end of input";
-    if p.cur.starts_with(";;") {
-        p.cur.pos += 2;
-        what = "end of input";
+        stop_at_bar: false,
+    }
+}
+
+fn parse_boxed(src: &str) -> PResult<Expr> {
+    parser(src).root_expr()
+}
+
+fn parse_script_boxed(src: &str) -> PResult<Script> {
+    let mut p = parser(src);
+    let mut types = Vec::new();
+    while let Some(decl) = p.type_decl()? {
+        types.push(decl);
+    }
+    let body = p.root_expr()?;
+    Ok(Script { types, body })
+}
+
+impl Parser<'_> {
+    /// `expr ";;"? EOF`
+    fn root_expr(&mut self) -> PResult<Expr> {
+        let p = self;
+        let value = p.expr()?.e;
         p.cur.skip_blank()?;
+        let mut what = "operator or end of input";
+        if p.cur.starts_with(";;") {
+            p.cur.pos += 2;
+            what = "end of input";
+            p.cur.skip_blank()?;
+        }
+        if !p.cur.at_end() {
+            return Err(p.expected(what));
+        }
+        Ok(value)
     }
-    if !p.cur.at_end() {
-        return Err(p.expected(what));
-    }
-    Ok(value)
 }
 
 struct Parser<'a> {
     cur: Cursor<'a>,
     depth: usize,
-    /// Currently open brackets (byte offset, opening text), innermost last.
-    /// Hitting end of input inside one is reported at the opener.
-    open: Vec<(usize, &'static str)>,
+    /// Currently open brackets and `match` blocks: `(byte offset, opening text, previous stop_at_bar)`,
+    /// innermost last. Hitting end of input inside one is reported at the opener.
+    open: Vec<(usize, &'static str, bool)>,
+    /// True at the top level of a `match` arm body (outside brackets), where a single `|`
+    /// starts the next arm instead of bitwise OR.
+    stop_at_bar: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -92,7 +132,7 @@ impl<'a> Parser<'a> {
     fn expected(&self, what: &str) -> PErr {
         let pos = self.cur.pos;
         if self.cur.at_end()
-            && let Some(&(at, opener)) = self.open.last()
+            && let Some(&(at, opener, _)) = self.open.last()
         {
             return self.cur.error_at(
                 at,
@@ -172,12 +212,15 @@ impl<'a> Parser<'a> {
     }
 
     fn open(&mut self, opener: &'static str) {
-        self.open.push((self.cur.pos, opener));
+        self.open.push((self.cur.pos, opener, self.stop_at_bar));
+        self.stop_at_bar = false;
         self.cur.pos += opener.len();
     }
 
     fn close(&mut self) {
-        self.open.pop();
+        if let Some((_, _, saved)) = self.open.pop() {
+            self.stop_at_bar = saved;
+        }
     }
 
     // ---- expr -------------------------------------------------------------
@@ -202,6 +245,7 @@ impl<'a> Parser<'a> {
         match self.cur.peek_word() {
             "if" => return self.if_expr(),
             "let" => return self.let_expr(),
+            "match" => return self.match_expr(),
             _ => {}
         }
         if let Some(e) = self.stray_assignment() {
@@ -219,9 +263,22 @@ impl<'a> Parser<'a> {
     fn if_expr(&mut self) -> PResult<Node> {
         let start = self.cur.pos;
         self.cur.pos += 2;
-        let cond = self.expr()?;
-        self.expect_keyword("then")?;
-        let yes = self.expr()?;
+        let saved = self.stop_at_bar;
+        self.stop_at_bar = false;
+        let cond = match self.expr() {
+            Ok(c) => c,
+            Err(e) => {
+                self.stop_at_bar = saved;
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.expect_keyword("then") {
+            self.stop_at_bar = saved;
+            return Err(e);
+        }
+        let yes = self.expr();
+        self.stop_at_bar = saved;
+        let yes = yes?;
         self.expect_keyword("else")?;
         let no = self.expr()?;
         let d = cond.d.max(yes.d).max(no.d);
@@ -234,7 +291,11 @@ impl<'a> Parser<'a> {
         let pos = self.cur.pos;
         let start = cond.e.span.start;
         self.cur.pos += 1;
-        let yes = self.expr()?;
+        let saved = self.stop_at_bar;
+        self.stop_at_bar = false;
+        let yes = self.expr();
+        self.stop_at_bar = saved;
+        let yes = yes?;
         self.expect_byte(b':', "':'")?;
         let no = self.expr()?;
         let d = cond.d.max(yes.d).max(no.d);
@@ -340,7 +401,11 @@ impl<'a> Parser<'a> {
         params: Option<Vec<String>>,
         start: usize,
     ) -> PResult<(Binding, usize)> {
-        let value = self.expr()?;
+        let saved = self.stop_at_bar;
+        self.stop_at_bar = false;
+        let value = self.expr();
+        self.stop_at_bar = saved;
+        let value = value?;
         let d = value.d + 1;
         if d > MAX_AST_DEPTH {
             return Err(self.tree_too_deep(start));
@@ -385,12 +450,12 @@ impl<'a> Parser<'a> {
         self.lookahead_assign_eq().then_some(args)
     }
 
-    /// A single `=` that does not start `==` or `=~`; consumed on success.
+    /// A single `=` that does not start `==`, `=~` or `=>`; consumed on success.
     fn lookahead_assign_eq(&mut self) -> bool {
         if self.cur.skip_blank().is_err() {
             return false;
         }
-        if self.cur.byte(0) == Some(b'=') && !matches!(self.cur.byte(1), Some(b'=' | b'~')) {
+        if self.cur.byte(0) == Some(b'=') && !matches!(self.cur.byte(1), Some(b'=' | b'~' | b'>')) {
             self.cur.pos += 1;
             true
         } else {
@@ -483,6 +548,7 @@ impl<'a> Parser<'a> {
             (b'/', _) => (Div, 1),
             (b'%', _) => (Mod, 1),
             (b'+', _) => (Plus, 1),
+            (b'-', Some(b'>')) => return Ok(None),
             (b'-', _) => (Minus, 1),
             (b'<', Some(b'<')) => (Shl, 2),
             (b'<', Some(b'=')) => (Le, 2),
@@ -501,6 +567,7 @@ impl<'a> Parser<'a> {
             (b'^', Some(b'^')) => (Xor, 2),
             (b'^', _) => (BitXor, 1),
             (b'|', Some(b'|')) => (Or, 2),
+            (b'|', _) if self.stop_at_bar => return Ok(None),
             (b'|', _) => (BitOr, 1),
             _ => {
                 let word = self.cur.peek_word();
@@ -646,13 +713,173 @@ impl<'a> Parser<'a> {
         match self.cur.byte(0) {
             Some(b'(') => self.paren(),
             Some(b'[') => self.array(),
+            Some(b'{') => self.record(),
             Some(b'`') => self.template(),
-            _ => {
-                let start = self.cur.pos;
-                let kind = self.atom()?;
-                Ok(self.leaf(kind, start))
+            _ if self.at_variant() => self.variant(),
+            _ => self.primary_atom(),
+        }
+    }
+
+    /// A literal or identifier.
+    #[inline(never)]
+    fn primary_atom(&mut self) -> PResult<Node> {
+        let start = self.cur.pos;
+        let kind = self.atom()?;
+        Ok(self.leaf(kind, start))
+    }
+
+    /// True at `IDENT "::"`.
+    fn at_variant(&self) -> bool {
+        let w = self.cur.peek_word();
+        !w.is_empty()
+            && !is_reserved_word(w)
+            && self.cur.src[self.cur.pos + w.len()..].starts_with("::")
+    }
+
+    /// `Enum::Variant` and `Enum::Variant(arg)`, cursor on the enum name.
+    fn variant(&mut self) -> PResult<Node> {
+        let start = self.cur.pos;
+        let enum_len = self.cur.peek_word().len();
+        self.cur.pos += enum_len + 2;
+        let name_start = self.cur.pos;
+        let name = self.cur.peek_word();
+        if name.is_empty() || is_reserved_word(name) {
+            return Err(self.expected("variant name after '::'"));
+        }
+        self.cur.pos += name.len();
+        let name_end = self.cur.pos;
+        self.cur.skip_blank()?;
+        let mut arg = None;
+        let mut d = 1;
+        if self.cur.byte(0) == Some(b'(') {
+            self.open("(");
+            let a = self.expr()?;
+            d = a.d;
+            self.cur.skip_blank()?;
+            if self.cur.byte(0) == Some(b',') {
+                return Err(self.variant_arity_error(start, name_end));
+            }
+            if !self.cur.eat(b')') {
+                return Err(self.expected("')'"));
+            }
+            self.close();
+            arg = Some(Box::new(a.e));
+        } else {
+            self.cur.pos = name_end;
+        }
+        let kind = ExprKind::Variant {
+            enum_name: self.cur.src[start..start + enum_len].to_string(),
+            variant: self.cur.src[name_start..name_end].to_string(),
+            arg,
+        };
+        self.node(kind, start, d, start)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn variant_arity_error(&self, start: usize, name_end: usize) -> PErr {
+        let name = &self.cur.src[start..name_end];
+        self.cur.error_at(
+            self.cur.pos,
+            format!("a variant takes a single argument; write `{name}((a, b))` to pass a tuple"),
+        )
+    }
+
+    /// `{ record_item, ... }`, cursor on `{`.
+    fn record(&mut self) -> PResult<Node> {
+        let start = self.cur.pos;
+        self.open("{");
+        let mut items = Vec::new();
+        let mut d = 0;
+        loop {
+            self.cur.skip_blank()?;
+            if self.cur.eat(b'}') {
+                break;
+            }
+            self.record_item(&mut items, &mut d)?;
+            self.cur.skip_blank()?;
+            if self.cur.eat(b'}') {
+                break;
+            }
+            if !self.cur.eat(b',') {
+                return Err(self.expected("',' or '}'"));
             }
         }
+        self.close();
+        self.node(ExprKind::Record(items), start, d, start)
+    }
+
+    /// One item of a record literal; `d` is the depth of the items so far.
+    /// (A thin dispatcher: each kind of item has its own function, so that
+    /// the frames on the recursion path stay small.)
+    fn record_item(&mut self, items: &mut Vec<RecordItem>, d: &mut usize) -> PResult<()> {
+        if self.cur.starts_with("..") {
+            self.cur.pos += 2;
+            return self.record_spread(items, d);
+        }
+        let start = self.cur.pos;
+        let len = self.cur.peek_word().len();
+        if len == 0 {
+            return Err(self.expected("field name, '..' or '}'"));
+        }
+        self.cur.pos += len;
+        let end = self.cur.pos;
+        self.cur.skip_blank()?;
+        if self.cur.byte(0) == Some(b':') && self.cur.byte(1) != Some(b':') {
+            self.cur.pos += 1;
+            return self.record_field(items, d, start, end);
+        }
+        self.cur.pos = end;
+        self.record_shorthand(items, d, start)
+    }
+
+    #[inline(never)]
+    fn record_spread(&mut self, items: &mut Vec<RecordItem>, d: &mut usize) -> PResult<()> {
+        let e = self.expr()?;
+        *d = (*d).max(e.d);
+        items.push(RecordItem::Spread(e.e));
+        Ok(())
+    }
+
+    /// `name: expr`, the key at `start..end` and the `:` consumed.
+    #[inline(never)]
+    fn record_field(
+        &mut self,
+        items: &mut Vec<RecordItem>,
+        d: &mut usize,
+        start: usize,
+        end: usize,
+    ) -> PResult<()> {
+        let value = self.expr()?;
+        *d = (*d).max(value.d);
+        items.push(RecordItem::Field(
+            self.cur.src[start..end].to_string(),
+            value.e,
+        ));
+        Ok(())
+    }
+
+    /// The shorthand `name` for `name: name`, the word at `start` scanned.
+    #[inline(never)]
+    fn record_shorthand(
+        &mut self,
+        items: &mut Vec<RecordItem>,
+        d: &mut usize,
+        start: usize,
+    ) -> PResult<()> {
+        let name = &self.cur.src[start..self.cur.pos];
+        if is_reserved_word(name) {
+            return Err(self.cur.error_at(
+                start,
+                format!(
+                    "reserved word '{name}' cannot be used as a shorthand field; write `{name}: value`"
+                ),
+            ));
+        }
+        let value = self.leaf(ExprKind::Ident(name.to_string()), start);
+        *d = (*d).max(1);
+        items.push(RecordItem::Field(name.to_string(), value.e));
+        Ok(())
     }
 
     /// Literals and identifiers: everything that cannot contain an `expr`.

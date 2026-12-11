@@ -18,10 +18,12 @@ pub(super) type PResult<T> = Result<T, PErr>;
 
 /// Words that cannot be used as identifiers.
 ///
-/// `if`, `then`, `else`, `let`, `in`, `true` and `false` are case-sensitive.
+/// `if`, `then`, `else`, `let`, `in`, `match`, `with`, `end`, `true` and `false` are case-sensitive.
 /// The operator words `and`, `or` and `xor` are matched case-insensitively
 /// (`AND`, `Or`, ...), so every casing of them is reserved as well.
-const RESERVED_WORDS: &[&str] = &["if", "then", "else", "let", "in", "true", "false"];
+const RESERVED_WORDS: &[&str] = &[
+    "if", "then", "else", "let", "in", "true", "false", "match", "with", "end",
+];
 const RESERVED_WORDS_NO_CASE: &[&str] = &["and", "or", "xor"];
 
 pub fn is_reserved_word(s: &str) -> bool {
@@ -49,6 +51,7 @@ pub(super) fn is_space(b: u8) -> bool {
 /// Operators shown verbatim in "found ..." error messages, longest first.
 const OPERATORS: &[&str] = &[
     ">>>", ";;", "${", "&&", "||", "^^", "==", "!=", "=~", "!~", ">=", "<=", "<<", ">>", "_:",
+    "::", "..", "->", "=>",
 ];
 
 pub(super) struct Cursor<'a> {
@@ -215,5 +218,11 @@ mod tests {
         assert_eq!(c.describe(18), "string literal");
         assert_eq!(c.describe(22), "'é'");
         assert_eq!(c.describe(100), "end of input");
+        let c = Cursor::new(":: .. -> => =");
+        assert_eq!(c.describe(0), "'::'");
+        assert_eq!(c.describe(3), "'..'");
+        assert_eq!(c.describe(6), "'->'");
+        assert_eq!(c.describe(9), "'=>'");
+        assert_eq!(c.describe(12), "'='");
     }
 }

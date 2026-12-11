@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Dynamic connectors**: a rule can choose its upstream with a Milu script instead of a fixed name. See "Rules" and the new sections 9 to 13 in `CONFIG_GUIDE.md`.
+  - `rules[].targetScript` (exclusive with `target`) returns a `Connector`. `rules[].name` is a new optional, unique rule name. Scripts are compiled when the configuration is loaded: every `Connector::Static`, `Derive` base and `tlsProfile` they name is checked and bound, also in branches that never run. A script that fails when it runs, or a connector that cannot be built, refuses the request (fail-closed) and does not fall through to the next rule; failed evaluations are counted in the rule statistics (`errors`).
+  - `Connector` and `HttpProtocol` enums for scripts. `Connector` has `Deny`, `Static`, `Derive`, `Direct`, `Socks`, `Http`, `Httpx`, `Quic` and `Ssh`. `HttpProtocol` has `Http1`, `H2` and `H3`. `Derive` overrides fields of a configured connector through an explicit per-type table of accepted fields.
+  - `template: true` on a connector: a complete, validated connector that only `Connector::Derive` can use. Static rules and `loadbalance` members cannot name a template.
+  - `tlsProfiles`: named client TLS configurations (selected with `tlsProfile`), loaded once and cached per ALPN list.
+  - `dynamicConnectors` (`enabled`, `maxEntries`, `idleTimeoutSecs`, `initTimeoutSecs`) and `DynamicConnectorPool`: `Httpx` and `Quic` dynamic connectors are pooled (LRU, idle expiry, single-flight initialization with a timeout); `Direct`, `Socks`, `Http` and `Ssh` are built per request and share the DNS resolver, TLS configuration and UDP port tables.
+  - Script functions `extra(request, key)` and `env(key)`, both returning `Option<string>`, in every script kind (filters, access-log formats, `hashBy` and `targetScript`).
+  - Metrics and logs: `request.connector` (and the `connector` Prometheus label) is a low-cardinality label (`tag`, then the rule `name`, then `dynamic:<kind>` or `dynamic:derive:<base>`). The real upstream is in the new `request.connector_detail` and in `connector_detail` of `/api/live` and `/api/history`, never a label. New Prometheus metrics: `dynamic_connector_pool_entries`, `dynamic_connector_cache_total`, `dynamic_connector_evictions_total` and `dynamic_connector_init_seconds`.
+  - `POST /api/scripts/test` with `kind: "targetScript"` previews a script's decision (`decision`, `kind`, `metricLabel`, `detail`, `connector`, `pooled`) for a sample request, with `sample.extra`, without building or connecting anything.
+  - Web UI: rule names, static or `targetScript` targets with a dry-run tester and rule `errors`; `template` connectors (badge, excluded from static targets); `connector_detail` in the live and history connection lists and the inspector; editors for `dynamicConnectors` and `tlsProfiles`. Hot-applying rules from the UI keeps `name` and `targetScript`.
+- **Milu**:
+  - Record literals with spread: `{ a: 1, ..other, b }`, field shorthand, reserved words as explicit keys, structural equality.
+  - Host schemas and enums: records with required and optional fields (optional fields are normalized to `Option<T>`; a plain value is wrapped in `Some`), enums with qualified variants (`Enum::Variant(payload)`), string-literal-only fields that the host can collect at compile time.
+  - Built-in `Option<T>` with `Some(x)`, `None`, `Option::Some(x)` and `Option::None`.
+  - `match ... with | pat -> body ... end` expressions with wildcard, literal (including negative integers), binding, `None`/`Some`, qualified variant, record (with `..`) and tuple patterns and `if` guards. Compilation rejects non-exhaustive matches (reporting a missing case) and unreachable arms, using Maranget's usefulness algorithm.
+  - Top-level, non-recursive and non-generic `type` declarations: record aliases (with `k?: T` optional fields), enums (`type T = | A | B(integer);`) and scalar, array and tuple aliases. `type` stays usable as an identifier.
+  - New API: `milu::parser::parse_script`, `milu::script::compile_script_ast`, `Env::with_enum`, `RecordDef`/`EnumDef`, `Program::referenced_literals` and `record_sites`. `compile` accepts declarations before the expression. `match`, `with` and `end` are now reserved words.
+  - `MILU_LANG_GUIDE.md` documents records, options, enums, `match`, `type` declarations and the redproxy host functions.
+
+### Changed
+- `request.connector` returns the low-cardinality label for requests routed by a `targetScript` (and keeps the connector name for static targets). The detailed upstream is in `request.connector_detail`.
+- `redproxy -t` (`--config-test`) now runs the full dry-run validation of the configuration (connectors, templates, `tlsProfiles`, rules and scripts) instead of only parsing and loading it.
+- **Breaking**: `TlsClientConfig` (the `tls` blocks of connectors and `tlsProfiles`), its nested `auth`, `protocols` and `security` blocks, and `dynamicConnectors` now reject unknown keys (`deny_unknown_fields`). A misspelled or outdated key fails at load instead of being ignored. Migration: `tls.cert` / `tls.key` become `tls.auth.cert` / `tls.auth.key`; `tls.serverName` becomes `tls.security.sni_hostname`; remove any other key the sections above do not define. Run `redproxy -t` to find offending keys before upgrading.
+- **Breaking** (Milu): `match`, `with` and `end` are reserved words; programs that used them as variable or function names must rename them (they are still allowed as explicit record keys and after `.`).
+
+### Fixed
+- SOCKS listener: an unauthenticated connection no longer sets `extra["user"]` to an empty string. `extra(request, "user")` is `None` without authentication.
+
 ## [0.11.0] - 2026-12-07
 
 ### Added

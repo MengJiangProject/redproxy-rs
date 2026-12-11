@@ -96,6 +96,26 @@ pub fn from_value(value: &serde_yaml_ng::Value) -> Result<ConnectorRef> {
 
 #[async_trait]
 impl<S: SocketOps + Send + Sync + 'static> super::Connector for SocksConnector<S> {
+    fn derive_with(
+        &self,
+        merged_yaml: &serde_yaml_ng::Value,
+        _shared: &super::SharedDynamicResources,
+    ) -> Result<ConnectorRef> {
+        let mut config: SocksConnectorConfig = serde_yaml_ng::from_value(merged_yaml.clone())
+            .context("parse derived connector config")?;
+        // Reuse the TLS client config the base has built, so nothing is
+        // read from disk per request.
+        if let (Some(tls), Some(base)) = (config.tls.as_mut(), self.config.tls.as_ref()) {
+            tls.share_client_config_from(base);
+        }
+        Ok(Box::new(SocksConnector::new(config)))
+    }
+
+    fn set_tls_config(&mut self, tls: TlsClientConfig) -> Result<()> {
+        self.tls = Some(tls);
+        Ok(())
+    }
+
     fn name(&self) -> &str {
         self.name.as_str()
     }
@@ -731,5 +751,113 @@ mod tests {
 
         // Give a moment for cleanup after the BIND completes
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(test)]
+mod derive_tests {
+    use super::*;
+    use crate::connectors::SharedDynamicResources;
+
+    fn yaml(s: &str) -> serde_yaml_ng::Value {
+        serde_yaml_ng::from_str(s).unwrap()
+    }
+
+    fn downcast(c: &ConnectorRef) -> &SocksConnector {
+        (c.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<SocksConnector>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn derived_socks_reuses_the_built_tls_config() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut base: ConnectorRef = from_value(&yaml(
+            "name: tpl\ntype: socks\nserver: 127.0.0.1\nport: 1\ntls:\n  insecure: true\n",
+        ))
+        .unwrap();
+        base.validate_dry_run().await.unwrap();
+        let base_tls = downcast(&base).tls.clone().unwrap();
+        let shared = SharedDynamicResources::new();
+        let merged = yaml(
+            "name: dyn#1\ntype: socks\nserver: 10.0.0.5\nport: 1080\nauth:\n  username: u\n  password: p\ntls:\n  insecure: true\n",
+        );
+        let mut d = base.derive_with(&merged, &shared).unwrap();
+        // shared before `init`, so `init` builds nothing
+        let tls = downcast(&d).tls.as_ref().unwrap();
+        assert!(tls.shares_client_config_with(&base_tls));
+        d.init().await.unwrap();
+        let derived = downcast(&d);
+        assert!(
+            derived
+                .tls
+                .as_ref()
+                .unwrap()
+                .shares_client_config_with(&base_tls)
+        );
+        assert_eq!(derived.server, "10.0.0.5");
+        assert_eq!(derived.port, 1080);
+        assert_eq!(derived.name, "dyn#1");
+
+        // a different tls configuration is built on its own
+        let changed = yaml(
+            "name: dyn#2\ntype: socks\nserver: 10.0.0.5\nport: 1080\ntls:\n  insecure: false\n",
+        );
+        let mut c = base.derive_with(&changed, &shared).unwrap();
+        assert!(
+            !downcast(&c)
+                .tls
+                .as_ref()
+                .unwrap()
+                .shares_client_config_with(&base_tls)
+        );
+        c.init().await.unwrap();
+        assert!(
+            !downcast(&c)
+                .tls
+                .as_ref()
+                .unwrap()
+                .shares_client_config_with(&base_tls)
+        );
+
+        // no tls at all
+        let plain: ConnectorRef =
+            from_value(&yaml("name: p\ntype: socks\nserver: 127.0.0.1\nport: 1\n")).unwrap();
+        let d = plain
+            .derive_with(&yaml("name: d\ntype: socks\nserver: h\nport: 2\n"), &shared)
+            .unwrap();
+        assert!(downcast(&d).tls.is_none());
+    }
+
+    #[test]
+    fn out_of_range_port_is_an_error() {
+        let base: ConnectorRef =
+            from_value(&yaml("name: p\ntype: socks\nserver: h\nport: 1\n")).unwrap();
+        assert!(
+            base.derive_with(
+                &yaml("name: d\ntype: socks\nserver: h\nport: 70000\n"),
+                &SharedDynamicResources::new()
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_profile_config_is_injected_and_survives_init() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut profile: TlsClientConfig = serde_yaml_ng::from_str("insecure: true\n").unwrap();
+        profile.init().unwrap();
+        let mut c: ConnectorRef =
+            from_value(&yaml("name: d\ntype: socks\nserver: h\nport: 2\n")).unwrap();
+        assert!(downcast(&c).tls.is_none());
+        c.set_tls_config(profile.clone()).unwrap();
+        c.init().await.unwrap();
+        assert!(
+            downcast(&c)
+                .tls
+                .as_ref()
+                .unwrap()
+                .shares_client_config_with(&profile)
+        );
     }
 }

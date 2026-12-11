@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -24,10 +24,16 @@ use crate::metrics::MetricsServer;
 use crate::{
     access_log,
     config::{self, Config, IoParams, Timeouts},
-    connectors::{self, ConnectorRegistry},
+    connectors::{
+        self, Connector, ConnectorRegistry, SharedDynamicResources,
+        dynamic::{
+            self, DynamicConnectorSpec, EntryTable, RuleBindings, TlsProfileEntry, TlsProfileTable,
+        },
+        dynamic_pool::DynamicConnectorPool,
+    },
     context::{ContextManager, ContextRef, ContextRefOps, ContextState},
     listeners::{self, Listener},
-    rules::{self, Rule, RulesManager},
+    rules::{self, Rule, RuleDecision, RulesManager},
 };
 
 struct ActiveListener {
@@ -70,6 +76,8 @@ struct ValidatedComponents {
     listeners: HashMap<String, Arc<dyn Listener>>,
     listener_raw: HashMap<String, serde_yaml_ng::Value>,
     connectors: ConnectorRegistry,
+    entries: EntryTable,
+    tls_profiles: TlsProfileTable,
     rules: Vec<Arc<Rule>>,
     restart_required: Vec<String>,
     warnings: Vec<String>,
@@ -79,6 +87,14 @@ pub struct ProxyServer {
     pub rules_manager: RulesManager,
     pub listeners: RwLock<HashMap<String, Arc<dyn Listener>>>,
     pub connectors: RwLock<ConnectorRegistry>,
+    /// The configured connectors with their raw configuration (for `Derive`).
+    entries: RwLock<EntryTable>,
+    /// The `tlsProfiles` scripts can name.
+    tls_profiles: RwLock<TlsProfileTable>,
+    /// Resources dynamically built connectors share.
+    shared_dynamic: Arc<SharedDynamicResources>,
+    /// Dynamic `Httpx` and `Quic` connectors kept between requests.
+    dynamic_pool: DynamicConnectorPool,
     pub contexts: Arc<ContextManager>,
     pub timeouts: RwLock<Timeouts>,
     #[cfg(feature = "metrics")]
@@ -120,6 +136,10 @@ impl ProxyServer {
             rules_manager,
             listeners: RwLock::new(listeners),
             connectors: RwLock::new(connectors),
+            entries: RwLock::new(EntryTable::new()),
+            tls_profiles: RwLock::new(TlsProfileTable::new()),
+            shared_dynamic: Arc::new(SharedDynamicResources::new()),
+            dynamic_pool: DynamicConnectorPool::new(stored_config.dynamic_connectors.clone()),
             contexts,
             timeouts: RwLock::new(cfg.timeouts.clone()),
             #[cfg(feature = "metrics")]
@@ -156,7 +176,11 @@ impl ProxyServer {
         // Prepare and validate rules without mutating live state yet.
         let prepared = {
             let connectors = self.connectors.read().await;
-            RulesManager::prepare_rules(rules, &connectors).await?
+            let entries = self.entries.read().await;
+            let tls_profiles = self.tls_profiles.read().await;
+            let dynamic = self.current_config.read().await.dynamic_connectors.clone();
+            RulesManager::prepare_rules(rules, &connectors, &entries, &tls_profiles, &dynamic)
+                .await?
         };
         let seq = rules_to_sequence(&prepared);
 
@@ -272,10 +296,11 @@ impl ProxyServer {
             summary.listeners_unchanged = unchanged;
 
             // 3. Atomically swap rules and connectors (reusing unchanged connectors)
-            let fresh_rules = rules::from_config(&new_cfg.rules)?;
-            self.rules_manager
-                .set_rules(fresh_rules, &validated.connectors)
-                .await?;
+            self.rules_manager.commit_rules(validated.rules).await;
+            *self.entries.write().await = validated.entries;
+            *self.tls_profiles.write().await = validated.tls_profiles;
+            self.dynamic_pool
+                .update_config(new_cfg.dynamic_connectors.clone());
             let (old_connectors, active_connectors) = {
                 let mut guard = self.connectors.write().await;
                 let old = std::mem::replace(&mut *guard, validated.connectors);
@@ -358,6 +383,8 @@ impl ProxyServer {
         }
 
         let mut connectors = connectors::from_config(&cfg.connectors)?;
+        let templates = template_names(&cfg.connectors);
+        let mut reused_ids: HashMap<String, u64> = HashMap::new();
         if dry_run {
             for c in connectors.values_mut() {
                 if let Some(connector_mut) = Arc::get_mut(c) {
@@ -371,28 +398,10 @@ impl ProxyServer {
             // do not collide with themselves and connection pools stay warm. On explicit
             // disk reload (`force_refresh`), re-initialize connectors that don't bind a
             // fixed nonzero local port so rotated client TLS certs/CAs are reloaded too.
-            let old_raw: HashMap<String, serde_yaml_ng::Value> = self
-                .current_config
-                .read()
-                .await
-                .connectors
-                .iter()
-                .filter_map(|v| {
-                    v.get("name")
-                        .and_then(|n| n.as_str())
-                        .map(|n| (n.to_owned(), v.clone()))
-                })
-                .collect();
-            let new_raw: HashMap<String, serde_yaml_ng::Value> = cfg
-                .connectors
-                .iter()
-                .filter_map(|v| {
-                    v.get("name")
-                        .and_then(|n| n.as_str())
-                        .map(|n| (n.to_owned(), v.clone()))
-                })
-                .collect();
+            let old_raw = connector_raw_map(&self.current_config.read().await.connectors);
+            let new_raw = connector_raw_map(&cfg.connectors);
             let live_connectors = self.connectors.read().await.clone();
+            let old_entries = self.entries.read().await.clone();
 
             for (name, c) in connectors.iter_mut() {
                 let is_lb = (c.as_ref() as &dyn std::any::Any)
@@ -409,17 +418,34 @@ impl ProxyServer {
                     && (!force_refresh || has_fixed_bind_port);
                 if can_reuse && let Some(existing) = live_connectors.get(name) {
                     *c = existing.clone();
+                    if let Some(old) = old_entries.get(name) {
+                        reused_ids.insert(name.clone(), old.instance_id);
+                    }
                     continue;
                 }
                 if let Some(connector_mut) = Arc::get_mut(c) {
-                    connector_mut.init().await.with_context(|| {
+                    // A template is only validated: it never serves requests itself.
+                    let result = if templates.contains(name) {
+                        connector_mut.validate_dry_run().await
+                    } else {
+                        connector_mut.init().await
+                    };
+                    result.with_context(|| {
                         format!("Failed to initialize connector {}", connector_mut.name())
                     })?;
                 }
             }
         }
 
-        setup_connector_registry_for(&connectors)?;
+        setup_connector_registry_for(&connectors, &templates)?;
+        let entries = dynamic::build_entries(&cfg.connectors, &connectors, &reused_ids);
+        let tls_profiles = if dry_run {
+            build_tls_profiles(&cfg.tls_profiles, None, false)?
+        } else {
+            let old_cfg = self.current_config.read().await.tls_profiles.clone();
+            let live = self.tls_profiles.read().await.clone();
+            build_tls_profiles(&cfg.tls_profiles, Some((&old_cfg, &live)), force_refresh)?
+        };
 
         for l in listeners.values() {
             l.verify()
@@ -432,18 +458,14 @@ impl ProxyServer {
                 .with_context(|| format!("Failed to verify connector {}", c.name()))?;
         }
 
-        let mut rules = rules::from_config(&cfg.rules)?;
-        for r in rules.iter_mut() {
-            if let Some(rule_mut) = Arc::get_mut(r) {
-                rule_mut
-                    .init()
-                    .await
-                    .with_context(|| "Failed to initialize rule")?;
-            }
-            if r.target_name() != "deny" && !connectors.contains_key(r.target_name()) {
-                return Err(anyhow!("rule target not found: {}", r.target_name()));
-            }
-        }
+        let rules = RulesManager::prepare_rules(
+            rules::from_config(&cfg.rules)?,
+            &connectors,
+            &entries,
+            &tls_profiles,
+            &cfg.dynamic_connectors,
+        )
+        .await?;
 
         if let Some(access_log) = &cfg.access_log {
             access_log
@@ -500,6 +522,8 @@ impl ProxyServer {
             listeners,
             listener_raw,
             connectors,
+            entries,
+            tls_profiles,
             rules,
             restart_required,
             warnings,
@@ -703,6 +727,7 @@ impl ProxyServer {
     pub async fn init(&mut self) -> Result<()> {
         self.init_contexts().await?;
         self.init_listeners().await?;
+        self.init_tls_profiles().await?;
         self.init_connectors().await?;
         self.setup_connector_registry().await?;
         self.init_metrics()?;
@@ -741,11 +766,25 @@ impl ProxyServer {
         Ok(())
     }
 
+    async fn init_tls_profiles(&mut self) -> Result<()> {
+        let raw = self.current_config.read().await.tls_profiles.clone();
+        *self.tls_profiles.write().await = build_tls_profiles(&raw, None, false)?;
+        Ok(())
+    }
+
     async fn init_connectors(&mut self) -> Result<()> {
+        let raw = self.current_config.read().await.connectors.clone();
+        let templates = template_names(&raw);
         let mut connectors = self.connectors.write().await;
         for c in connectors.values_mut() {
             if let Some(connector_mut) = Arc::get_mut(c) {
-                connector_mut.init().await.context(format!(
+                // A template is only validated: it never serves requests itself.
+                let result = if templates.contains(connector_mut.name()) {
+                    connector_mut.validate_dry_run().await
+                } else {
+                    connector_mut.init().await
+                };
+                result.context(format!(
                     "Failed to initialize connector {}",
                     connector_mut.name()
                 ))?;
@@ -755,12 +794,21 @@ impl ProxyServer {
                 ));
             }
         }
+        *self.entries.write().await = dynamic::build_entries(&raw, &connectors, &HashMap::new());
         Ok(())
     }
 
     async fn setup_connector_registry(&self) -> Result<()> {
         let connectors = self.connectors.read().await;
-        setup_connector_registry_for(&connectors)
+        let templates: HashSet<String> = self
+            .entries
+            .read()
+            .await
+            .values()
+            .filter(|e| e.is_template)
+            .map(|e| e.name.clone())
+            .collect();
+        setup_connector_registry_for(&connectors, &templates)
     }
 
     #[cfg(feature = "metrics")]
@@ -782,8 +830,17 @@ impl ProxyServer {
 
     async fn init_rules(&self) -> Result<()> {
         let connectors = self.connectors.read().await;
+        let entries = self.entries.read().await;
+        let tls_profiles = self.tls_profiles.read().await;
+        let dynamic = self.current_config.read().await.dynamic_connectors.clone();
         self.rules_manager
-            .set_rules(rules::from_config(&self.rules_config)?, &connectors)
+            .set_rules(
+                rules::from_config(&self.rules_config)?,
+                &connectors,
+                &entries,
+                &tls_profiles,
+                &dynamic,
+            )
             .await?;
         Ok(())
     }
@@ -888,6 +945,9 @@ impl ProxyServer {
 
         // Start garbage collection thread
         server.contexts.clone().gc_thread();
+
+        // Drop dynamic connectors nobody has used for a while
+        server.dynamic_pool.spawn_reaper(shutdown_rx.resubscribe());
 
         // Start signal handler
         let signal_shutdown_tx = shutdown_tx.clone();
@@ -1051,6 +1111,7 @@ impl ProxyServer {
 
         // Phase 5: Final cleanup
         info!("Phase 5: Cleaning up connectors...");
+        server.dynamic_pool.shutdown_all().await;
         let connectors_snapshot: Vec<Arc<dyn crate::connectors::Connector>> =
             server.connectors.read().await.values().cloned().collect();
         for connector in connectors_snapshot {
@@ -1071,10 +1132,74 @@ impl ProxyServer {
         Ok(())
     }
 
+    /// Builds the connector a `Dynamic` decision describes. Runs without any
+    /// rule lock held.
+    async fn resolve_dynamic_connector(
+        &self,
+        spec: &DynamicConnectorSpec,
+        bindings: &Arc<RuleBindings>,
+    ) -> Result<Arc<dyn Connector>> {
+        spec.resolve(bindings, &self.shared_dynamic, &self.dynamic_pool)
+            .await
+    }
+
+    /// How many dynamic connectors the pool holds.
+    pub fn dynamic_pool_len(&self) -> usize {
+        self.dynamic_pool.len()
+    }
+
+    /// What a `targetScript` decides for `props`, without building,
+    /// pooling or connecting anything.
+    pub async fn preview_target_script(
+        &self,
+        src: &str,
+        props: Arc<crate::context::ContextProps>,
+    ) -> Result<RuleDecision> {
+        let connectors = self.connectors.read().await;
+        let entries = self.entries.read().await;
+        let tls_profiles = self.tls_profiles.read().await;
+        let dynamic = self.current_config.read().await.dynamic_connectors.clone();
+        rules::preview_target_script(src, props, &connectors, &entries, &tls_profiles, &dynamic)
+            .await
+    }
+
     async fn process_request(self: &Arc<Self>, ctx: ContextRef) {
-        let connector = match self.rules_manager.eval_rules(&ctx).await {
-            Some(connector) => connector,
-            None => {
+        let decision = match self.rules_manager.eval_rules(&ctx).await {
+            Ok(d) => d,
+            Err(e) => {
+                // Fail closed: a broken targetScript refuses the request.
+                warn!("rule evaluation failed: {:#}", e);
+                ctx.on_error(anyhow!("rule evaluation failed: {:#}", e))
+                    .await;
+                return;
+            }
+        };
+        let (connector, metric_label, detail) = match decision {
+            RuleDecision::Static {
+                connector,
+                metric_label,
+            } => (connector, metric_label, None),
+            RuleDecision::Dynamic {
+                spec,
+                bindings,
+                metric_label,
+                detail,
+                stats,
+            } => match self.resolve_dynamic_connector(&spec, &bindings).await {
+                Ok(c) => (c, metric_label, Some(detail)),
+                Err(e) => {
+                    warn!("failed to build dynamic connector {}: {:#}", detail, e);
+                    stats.record_error();
+                    ctx.write()
+                        .await
+                        .set_connector(metric_label)
+                        .set_connector_detail(detail.clone());
+                    ctx.on_error(anyhow!("failed to build connector {}: {:#}", detail, e))
+                        .await;
+                    return;
+                }
+            },
+            RuleDecision::Deny => {
                 info!("denied: {}", ctx.to_string().await);
                 ctx.on_error(anyhow!("access denied")).await;
                 return;
@@ -1096,10 +1221,15 @@ impl ProxyServer {
             return;
         }
 
-        ctx.write()
-            .await
-            .set_state(ContextState::ServerConnecting)
-            .set_connector(connector.name().to_owned());
+        {
+            let mut guard = ctx.write().await;
+            guard
+                .set_state(ContextState::ServerConnecting)
+                .set_connector(metric_label);
+            if let Some(detail) = detail {
+                guard.set_connector_detail(detail);
+            }
+        }
         let props = ctx.read().await.props().clone();
         if let Err(e) = connector.connect(ctx.clone()).await {
             warn!(
@@ -1145,7 +1275,64 @@ impl ProxyServer {
     }
 }
 
-fn setup_connector_registry_for(connectors: &ConnectorRegistry) -> Result<()> {
+/// Validates `raw` and builds the `tlsProfiles` table. With `previous` (the
+/// old configuration and its live table) a profile that did not change keeps
+/// its entry, instance id and ALPN cache, unless `force_refresh` asks for the
+/// certificate files to be read again.
+fn build_tls_profiles(
+    raw: &HashMap<String, crate::common::tls::TlsClientConfig>,
+    previous: Option<(
+        &HashMap<String, crate::common::tls::TlsClientConfig>,
+        &TlsProfileTable,
+    )>,
+    force_refresh: bool,
+) -> Result<TlsProfileTable> {
+    let same = |a: &crate::common::tls::TlsClientConfig,
+                b: &crate::common::tls::TlsClientConfig| {
+        match (serde_yaml_ng::to_value(a), serde_yaml_ng::to_value(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    };
+    let mut table = TlsProfileTable::with_capacity(raw.len());
+    for (name, cfg) in raw {
+        if !force_refresh
+            && let Some((old_cfg, live)) = previous
+            && let (Some(old), Some(entry)) = (old_cfg.get(name), live.get(name))
+            && same(old, cfg)
+        {
+            table.insert(name.clone(), entry.clone());
+            continue;
+        }
+        let entry = TlsProfileEntry::new(name.clone(), cfg.clone())
+            .with_context(|| format!("Failed to initialize tlsProfile {name}"))?;
+        table.insert(name.clone(), Arc::new(entry));
+    }
+    Ok(table)
+}
+
+/// Names of the connectors configured with `template: true`.
+fn template_names(cfg: &[serde_yaml_ng::Value]) -> HashSet<String> {
+    cfg.iter()
+        .filter(|v| dynamic::is_template(v))
+        .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned))
+        .collect()
+}
+
+fn connector_raw_map(cfg: &[serde_yaml_ng::Value]) -> HashMap<String, serde_yaml_ng::Value> {
+    cfg.iter()
+        .filter_map(|v| {
+            v.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| (n.to_owned(), v.clone()))
+        })
+        .collect()
+}
+
+fn setup_connector_registry_for(
+    connectors: &ConnectorRegistry,
+    templates: &HashSet<String>,
+) -> Result<()> {
     // Exclude LoadBalanceConnector instances from the stored registry so no Arc reference
     // cycle (`Arc<LoadBalanceConnector> -> OnceLock -> ConnectorRegistry -> Arc<LoadBalanceConnector>`)
     // is ever created. Validate LB->LB recursion explicitly first.
@@ -1164,6 +1351,13 @@ fn setup_connector_registry_for(connectors: &ConnectorRegistry) -> Result<()> {
             .downcast_ref::<crate::connectors::loadbalance::LoadBalanceConnector>(
         ) {
             for target_name in lb_connector.target_connectors() {
+                if templates.contains(target_name) {
+                    return Err(anyhow!(
+                        "LoadBalance connector '{}' cannot use template connector '{}' as target",
+                        connector.name(),
+                        target_name
+                    ));
+                }
                 if let Some(target_connector) = connectors.get(target_name)
                     && (target_connector.as_ref() as &dyn std::any::Any)
                         .downcast_ref::<crate::connectors::loadbalance::LoadBalanceConnector>()
@@ -1190,16 +1384,30 @@ fn rules_to_sequence(rules: &[Arc<Rule>]) -> serde_yaml_ng::Sequence {
         .iter()
         .map(|r| {
             let mut map = serde_yaml_ng::Mapping::new();
+            if let Some(name) = r.name() {
+                map.insert(
+                    serde_yaml_ng::Value::String("name".to_string()),
+                    serde_yaml_ng::Value::String(name.to_string()),
+                );
+            }
             if let Some(filter) = r.filter_str() {
                 map.insert(
                     serde_yaml_ng::Value::String("filter".to_string()),
                     serde_yaml_ng::Value::String(filter.to_string()),
                 );
             }
-            map.insert(
-                serde_yaml_ng::Value::String("target".to_string()),
-                serde_yaml_ng::Value::String(r.target_name().to_string()),
-            );
+            if let Some(target) = r.target_name() {
+                map.insert(
+                    serde_yaml_ng::Value::String("target".to_string()),
+                    serde_yaml_ng::Value::String(target.to_string()),
+                );
+            }
+            if let Some(script) = r.target_script() {
+                map.insert(
+                    serde_yaml_ng::Value::String("targetScript".to_string()),
+                    serde_yaml_ng::Value::String(script.to_string()),
+                );
+            }
             serde_yaml_ng::Value::Mapping(map)
         })
         .collect()
@@ -1313,6 +1521,668 @@ ioParams:
   useSplice: false
 "#
         .to_string()
+    }
+
+    async fn server_from_yaml(yaml: &str) -> ProxyServer {
+        let cfg: Config = serde_yaml_ng::from_str(yaml).unwrap();
+        ProxyServer::from_config(cfg, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn validate_config_rejects_bad_filter_and_missing_target() {
+        let base = create_test_config();
+        let server = server_from_yaml(&base).await;
+        let bad_filter = base.replace("filter: \"true\"", "filter: \"request.target.host ==\"");
+        let cfg: Config = serde_yaml_ng::from_str(&bad_filter).unwrap();
+        assert!(server.validate_config(&cfg).await.is_err());
+        let bad_target = base.replace("target: \"test_direct\"", "target: \"missing\"");
+        let cfg: Config = serde_yaml_ng::from_str(&bad_target).unwrap();
+        assert!(server.validate_config(&cfg).await.is_err());
+        let ok: Config = serde_yaml_ng::from_str(&base).unwrap();
+        assert!(server.validate_config(&ok).await.is_ok());
+    }
+
+    #[test]
+    fn rules_to_sequence_preserves_name() {
+        let v: Vec<serde_yaml_ng::Value> = serde_yaml_ng::from_str(
+            "- name: first\n  filter: \"true\"\n  target: deny\n- target: deny\n",
+        )
+        .unwrap();
+        let seq = rules_to_sequence(&rules::from_config(&v).unwrap());
+        assert_eq!(seq[0].get("name").and_then(|n| n.as_str()), Some("first"));
+        assert!(seq[1].get("name").is_none());
+    }
+
+    #[tokio::test]
+    async fn hot_reload_binds_new_rules_without_recompiling() -> Result<()> {
+        let base = create_test_config();
+        let server = server_from_yaml(&base).await;
+        let new_yaml = base.replace(
+            "  - filter: \"true\"\n    target: \"test_direct\"",
+            "  - name: r1\n    filter: \"true\"\n    target: \"test_direct\"\n  - name: r2\n    target: deny",
+        );
+        let new_cfg: Config = serde_yaml_ng::from_str(&new_yaml)?;
+        server.apply_config(new_cfg, false, true).await?;
+        let rules = server.rules_manager.rules().await;
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].name(), Some("r1"));
+        assert!(rules[0].target.is_some());
+        assert!(rules[1].target.is_none());
+        Ok(())
+    }
+
+    fn dynamic_config(extra_connectors: &str, rules: &str, extra_top: &str) -> String {
+        format!(
+            r#"
+listeners:
+  - name: "test_http"
+    type: "http"
+    bind: "127.0.0.1:0"
+
+connectors:
+  - name: "test_direct"
+    type: "direct"
+  - name: tpl_socks
+    type: socks
+    template: true
+    server: 127.0.0.1
+    port: 1
+  - name: tpl_direct
+    type: direct
+    template: true
+{extra_connectors}
+rules:
+{rules}
+{extra_top}
+"#
+        )
+    }
+
+    const DERIVE_RULE: &str = r#"  - name: dyn
+    targetScript: |
+      Connector::Derive({ base: "tpl_socks", server: "10.0.0.1", port: 1080 })
+"#;
+
+    async fn validate(yaml: &str) -> Result<ValidationReport> {
+        let base = server_from_yaml(&create_test_config()).await;
+        let cfg: Config = serde_yaml_ng::from_str(yaml)?;
+        base.validate_config(&cfg).await
+    }
+
+    #[tokio::test]
+    async fn dry_run_accepts_templates_and_target_scripts() {
+        validate(&dynamic_config("", DERIVE_RULE, ""))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dry_run_rejects_static_rules_and_lb_targets_that_name_templates() {
+        let e = validate(&dynamic_config("", "  - target: tpl_socks\n", ""))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("template"), "{e:#}");
+        let lb = "  - name: lb\n    type: loadbalance\n    connectors: [test_direct, tpl_socks]\n    algo:\n      hashBy: request.source\n";
+        let e = validate(&dynamic_config(lb, "  - target: lb\n", ""))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("cannot use template connector 'tpl_socks'"),
+            "{e:#}"
+        );
+        // a LB over plain connectors is fine
+        let lb = "  - name: lb\n    type: loadbalance\n    connectors: [test_direct]\n    algo:\n      hashBy: request.source\n";
+        validate(&dynamic_config(lb, "  - target: lb\n", ""))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dry_run_validates_templates_as_complete_configs() {
+        // a template with a bad certificate path is rejected at load
+        let bad = "  - name: bad_tpl\n    type: socks\n    template: true\n    server: h\n    port: 1\n    tls:\n      ca: /nonexistent/ca.pem\n";
+        let e = validate(&dynamic_config(bad, DERIVE_RULE, ""))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("bad_tpl"), "{e:#}");
+        // a template that is not a valid connector at all
+        let bad = "  - name: bad_tpl\n    type: socks\n    template: true\n";
+        assert!(
+            validate(&dynamic_config(bad, DERIVE_RULE, ""))
+                .await
+                .is_err()
+        );
+        let bad = "  - name: bad_tpl\n    type: direct\n    template: maybe\n";
+        assert!(
+            validate(&dynamic_config(bad, DERIVE_RULE, ""))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_checks_derive_keys_and_bases_at_load() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let r = |script: &str| format!("  - targetScript: |\n      {script}\n");
+        let e = validate(&dynamic_config(
+            "",
+            &r(r#"Connector::Derive({ base: "tpl_socks", fingerprint: "x" })"#),
+            "",
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("'fingerprint' does not apply"),
+            "{e:#}"
+        );
+        let e = validate(&dynamic_config(
+            "",
+            &r(r#"Connector::Derive({ base: "tpl_direct", server: "x" })"#),
+            "",
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("'server' does not apply"),
+            "{e:#}"
+        );
+        let e = validate(&dynamic_config(
+            "",
+            &r(r#"Connector::Derive({ base: "missing" })"#),
+            "",
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("base connector not found"),
+            "{e:#}"
+        );
+        let hx = "  - name: hx\n    type: httpx\n    server: 127.0.0.1\n    port: 1\n    protocol:\n      type: http/1.1\n    tls:\n      insecure: true\n";
+        // an httpx connector is a valid base, with its own key set
+        validate(&dynamic_config(
+            hx,
+            &r(r#"Connector::Derive({ base: "hx", server: "10.0.0.1", port: 2 })"#),
+            "",
+        ))
+        .await
+        .unwrap();
+        let e = validate(&dynamic_config(
+            hx,
+            &r(r#"Connector::Derive({ base: "hx", fwmark: 1 })"#),
+            "",
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("'fwmark' does not apply to a httpx base"),
+            "{e:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_connectors_disabled_rejects_derive_but_not_static() {
+        let off = "dynamicConnectors:\n  enabled: false\n";
+        let e = validate(&dynamic_config("", DERIVE_RULE, off))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("dynamicConnectors.enabled is false"),
+            "{e:#}"
+        );
+        let ok = "  - targetScript: |\n      if request.target.port == 1 then Connector::Deny else Connector::Static(\"test_direct\")\n";
+        validate(&dynamic_config("", ok, off)).await.unwrap();
+    }
+
+    #[test]
+    fn dynamic_connectors_config_defaults() {
+        let cfg: Config = serde_yaml_ng::from_str("{}").unwrap();
+        let d = &cfg.dynamic_connectors;
+        assert!(d.enabled);
+        assert_eq!(
+            (d.max_entries, d.idle_timeout_secs, d.init_timeout_secs),
+            (256, 300, 10)
+        );
+        // defaults are not written back
+        assert!(!cfg.to_yaml_string().unwrap().contains("dynamicConnectors"));
+        let cfg: Config = serde_yaml_ng::from_str(
+            "dynamicConnectors:\n  enabled: false\n  maxEntries: 8\n  idleTimeoutSecs: 5\n  initTimeoutSecs: 2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.dynamic_connectors,
+            config::DynamicConnectorsConfig {
+                enabled: false,
+                max_entries: 8,
+                idle_timeout_secs: 5,
+                init_timeout_secs: 2
+            }
+        );
+        let again: Config = serde_yaml_ng::from_str(&cfg.to_yaml_string().unwrap()).unwrap();
+        assert_eq!(again.dynamic_connectors, cfg.dynamic_connectors);
+    }
+
+    #[test]
+    fn rules_to_sequence_round_trips_target_scripts() {
+        let yaml = "- name: a\n  filter: \"true\"\n  target: deny\n- name: b\n  targetScript: |\n    Connector::Deny\n- targetScript: Connector::Deny\n  filter: request.listener == \"x\"\n";
+        let v: Vec<serde_yaml_ng::Value> = serde_yaml_ng::from_str(yaml).unwrap();
+        let first = rules::from_config(&v).unwrap();
+        let seq = rules_to_sequence(&first);
+        assert_eq!(seq[0].get("target").and_then(|t| t.as_str()), Some("deny"));
+        assert!(seq[0].get("targetScript").is_none());
+        assert!(seq[1].get("target").is_none());
+        assert_eq!(
+            seq[1].get("targetScript").and_then(|t| t.as_str()),
+            Some("Connector::Deny\n")
+        );
+        assert_eq!(seq[1].get("name").and_then(|n| n.as_str()), Some("b"));
+        assert_eq!(
+            seq[2].get("filter").and_then(|n| n.as_str()),
+            Some("request.listener == \"x\"")
+        );
+        // and back
+        let second = rules::from_config(&seq).unwrap();
+        assert_eq!(rules_to_sequence(&second), seq);
+        assert_eq!(second[1].target_script(), first[1].target_script());
+        // the API form (JSON) too
+        let json = serde_json::to_value(&first).unwrap();
+        assert_eq!(json[1]["targetScript"], "Connector::Deny\n");
+        assert!(json[1].get("target").is_none());
+        let back: Vec<Rule> = serde_json::from_value(json).unwrap();
+        assert_eq!(back[1].target_script(), Some("Connector::Deny\n"));
+    }
+
+    #[tokio::test]
+    async fn init_and_hot_reload_bind_target_scripts_and_track_instances() -> Result<()> {
+        let yaml = dynamic_config("", DERIVE_RULE, "");
+        let mut server = server_from_yaml(&yaml).await;
+        server.init().await?;
+        {
+            let rules = server.rules_manager.rules().await;
+            assert_eq!(rules.len(), 1);
+            let b = &rules[0].script().unwrap().bindings;
+            assert!(b.templates.contains_key("tpl_socks"));
+        }
+        let (id_tpl, id_direct) = {
+            let e = server.entries.read().await;
+            assert!(e["tpl_socks"].is_template && !e["test_direct"].is_template);
+            (e["tpl_socks"].instance_id, e["test_direct"].instance_id)
+        };
+        assert_ne!(id_tpl, id_direct);
+
+        // reload with an unchanged template: same instance, same id; the
+        // changed template gets a new one
+        let new_yaml = yaml.replace(
+            "    type: direct\n    template: true\n",
+            "    type: direct\n    template: true\n    keepalive: false\n",
+        );
+        let cfg: Config = serde_yaml_ng::from_str(&new_yaml)?;
+        let old_conn = server.entries.read().await["tpl_socks"].connector.clone();
+        let old_direct_id = server.entries.read().await["tpl_direct"].instance_id;
+        server.apply_config(cfg, false, true).await?;
+        let e = server.entries.read().await;
+        assert_eq!(e["tpl_socks"].instance_id, id_tpl);
+        assert!(Arc::ptr_eq(&e["tpl_socks"].connector, &old_conn));
+        assert_ne!(e["tpl_direct"].instance_id, old_direct_id);
+        // the live rule was bound against the new snapshot
+        let rules = server.rules_manager.rules().await;
+        let b = &rules[0].script().unwrap().bindings;
+        assert_eq!(b.templates["tpl_socks"].instance_id, id_tpl);
+        assert!(Arc::ptr_eq(&b.templates["tpl_socks"].connector, &old_conn));
+        Ok(())
+    }
+
+    const PROFILES: &str = "tlsProfiles:\n  corp:\n    insecure: true\n";
+
+    const TLS_RULE: &str = r#"  - name: edge
+    targetScript: |
+      Connector::Httpx({ server: "127.0.0.1", port: 1, protocol: HttpProtocol::H2({}), tlsProfile: "corp" })
+"#;
+
+    async fn server_from_file(yaml: &str) -> (ProxyServer, tempfile::NamedTempFile) {
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(yaml.as_bytes()).unwrap();
+        let server = ProxyServer::from_config_file(f.path().to_str().unwrap())
+            .await
+            .unwrap();
+        (server, f)
+    }
+
+    async fn profile_ids(server: &ProxyServer) -> (u64, u64) {
+        let live = server.tls_profiles.read().await["corp"].instance_id;
+        let rules = server.rules_manager.rules().await;
+        let bound = rules[0].script().unwrap().bindings.tls_profiles["corp"].instance_id;
+        (live, bound)
+    }
+
+    #[test]
+    fn tls_profiles_round_trip_through_the_config() {
+        let cfg: Config = serde_yaml_ng::from_str(&dynamic_config("", TLS_RULE, PROFILES)).unwrap();
+        assert!(cfg.tls_profiles["corp"].insecure);
+        let again: Config = serde_yaml_ng::from_str(&cfg.to_yaml_string().unwrap()).unwrap();
+        assert!(again.tls_profiles["corp"].insecure);
+        // not written when there are none
+        let none: Config = serde_yaml_ng::from_str("{}").unwrap();
+        assert!(none.tls_profiles.is_empty());
+        assert!(!none.to_yaml_string().unwrap().contains("tlsProfiles"));
+        // a misspelled key is an error
+        assert!(serde_yaml_ng::from_str::<Config>("tlsProfiles:\n  a:\n    caa: x\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn dry_run_validates_tls_profiles_and_their_references() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        validate(&dynamic_config("", TLS_RULE, PROFILES))
+            .await
+            .unwrap();
+
+        // a certificate that is not there
+        let bad = "tlsProfiles:\n  corp:\n    ca: /nonexistent/ca.pem\n";
+        let e = validate(&dynamic_config("", TLS_RULE, bad))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("corp"), "{e:#}");
+
+        // a certificate that is not PEM
+        let dir = tempfile::tempdir().unwrap();
+        let garbage = dir.path().join("bad.pem");
+        std::fs::write(
+            &garbage,
+            "-----BEGIN CERTIFICATE-----\n???\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let bad = format!("tlsProfiles:\n  corp:\n    ca: {}\n", garbage.display());
+        let e = validate(&dynamic_config("", TLS_RULE, &bad))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("tlsProfile"), "{e:#}");
+
+        // a profile no rule uses is validated too
+        let bad = "tlsProfiles:\n  unused:\n    ca: /nonexistent/ca.pem\n";
+        let e = validate(&dynamic_config("", DERIVE_RULE, bad))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("unused"), "{e:#}");
+
+        // a rule names a profile that does not exist
+        let e = validate(&dynamic_config("", TLS_RULE, ""))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("tlsProfile not found: corp"),
+            "{e:#}"
+        );
+        let other = "tlsProfiles:\n  other:\n    insecure: true\n";
+        let e = validate(&dynamic_config("", TLS_RULE, other))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("tlsProfile not found: corp"),
+            "{e:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn init_loads_tls_profiles_and_rejects_bad_ones() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut server = server_from_yaml(&dynamic_config("", TLS_RULE, PROFILES)).await;
+        server.init().await?;
+        assert_eq!(server.tls_profiles.read().await.len(), 1);
+        let (live, bound) = profile_ids(&server).await;
+        assert_eq!(live, bound, "rules are bound to the live profile");
+
+        let bad = "tlsProfiles:\n  corp:\n    ca: /nonexistent/ca.pem\n";
+        let mut server = server_from_yaml(&dynamic_config("", TLS_RULE, bad)).await;
+        let e = server.init().await.unwrap_err();
+        assert!(format!("{e:#}").contains("corp"), "{e:#}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hot_reload_keeps_unchanged_profiles_and_force_refresh_rebuilds_them() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let yaml = dynamic_config("", TLS_RULE, PROFILES);
+        let (mut server, _file) = server_from_file(&yaml).await;
+        server.init().await?;
+        let (id0, bound0) = profile_ids(&server).await;
+        assert_eq!(id0, bound0);
+        let entry0 = server.tls_profiles.read().await["corp"].clone();
+        // warm the ALPN cache: a reused profile keeps it
+        entry0.for_alpn(&[b"h2"])?;
+
+        // the same configuration: the entry, its id and its cache stay
+        let cfg: Config = serde_yaml_ng::from_str(&yaml)?;
+        server.apply_config(cfg, false, true).await?;
+        let (id1, bound1) = profile_ids(&server).await;
+        assert_eq!((id1, bound1), (id0, id0));
+        assert!(Arc::ptr_eq(
+            &entry0,
+            &server.tls_profiles.read().await["corp"]
+        ));
+        assert_eq!(entry0.cached_alpn_lists(), 2);
+
+        // a changed profile is rebuilt
+        let changed = yaml.replace(
+            "insecure: true",
+            "insecure: true\n    disableEarlyData: true",
+        );
+        let cfg: Config = serde_yaml_ng::from_str(&changed)?;
+        server.apply_config(cfg, false, true).await?;
+        let (id2, bound2) = profile_ids(&server).await;
+        assert_ne!(id2, id0);
+        assert_eq!(bound2, id2, "the rule is bound to the new profile");
+
+        // a dry run (as `-t` or /config/validate) touches nothing live
+        let cfg: Config = serde_yaml_ng::from_str(&yaml)?;
+        server.validate_config(&cfg).await?;
+        assert_eq!(profile_ids(&server).await, (id2, id2));
+
+        // `reload_from_disk` reads the certificate files again, even when the
+        // configuration did not change: a new instance id retires pool entries
+        // built from the old profile
+        let (_, _summary) = server.reload_from_disk().await?;
+        let (id3, bound3) = profile_ids(&server).await;
+        assert_ne!(id3, id2);
+        assert_eq!(bound3, id3);
+        let (_, _) = server.reload_from_disk().await?;
+        let (id4, _) = profile_ids(&server).await;
+        assert_ne!(id4, id3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reload_that_drops_a_used_profile_fails_and_keeps_the_live_one() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut server = server_from_yaml(&dynamic_config("", TLS_RULE, PROFILES)).await;
+        server.init().await?;
+        let (id, _) = profile_ids(&server).await;
+        let cfg: Config = serde_yaml_ng::from_str(&dynamic_config("", TLS_RULE, ""))?;
+        assert!(server.apply_config(cfg, false, true).await.is_err());
+        assert_eq!(profile_ids(&server).await, (id, id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_rules_live_checks_tls_profiles() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut server =
+            server_from_yaml(&dynamic_config("", "  - target: test_direct\n", PROFILES)).await;
+        server.init().await?;
+        let ok: Vec<Rule> = serde_json::from_value(serde_json::json!([{
+            "name": "api",
+            "targetScript": "Connector::Socks({ server: \"h\", port: 1, tlsProfile: \"corp\" })"
+        }]))?;
+        server
+            .set_rules_live(ok.into_iter().map(Arc::new).collect(), false)
+            .await?;
+        let bad: Vec<Rule> = serde_json::from_value(serde_json::json!([{
+            "targetScript": "Connector::Socks({ server: \"h\", port: 1, tlsProfile: \"nope\" })"
+        }]))?;
+        let e = server
+            .set_rules_live(bad.into_iter().map(Arc::new).collect(), false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("tlsProfile not found: nope"),
+            "{e:#}"
+        );
+        assert_eq!(server.rules_manager.rules().await[0].name(), Some("api"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reload_applies_new_pool_limits() -> Result<()> {
+        let mut server = server_from_yaml(&dynamic_config("", DERIVE_RULE, "")).await;
+        server.init().await?;
+        assert_eq!(server.dynamic_pool.config().max_entries, 256);
+        let limits =
+            "dynamicConnectors:\n  maxEntries: 3\n  idleTimeoutSecs: 7\n  initTimeoutSecs: 2\n";
+        let cfg: Config = serde_yaml_ng::from_str(&dynamic_config("", DERIVE_RULE, limits))?;
+        server.apply_config(cfg, false, true).await?;
+        let c = server.dynamic_pool.config();
+        assert_eq!(
+            (c.max_entries, c.idle_timeout_secs, c.init_timeout_secs),
+            (3, 7, 2)
+        );
+        // a dry run does not change them
+        let cfg: Config = serde_yaml_ng::from_str(&dynamic_config(
+            "",
+            DERIVE_RULE,
+            "dynamicConnectors:\n  maxEntries: 99\n",
+        ))?;
+        server.validate_config(&cfg).await?;
+        assert_eq!(server.dynamic_pool.config().max_entries, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn previews_build_nothing_and_leave_the_pool_empty() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut server =
+            server_from_yaml(&dynamic_config("", "  - target: test_direct\n", PROFILES)).await;
+        server.init().await?;
+        let props = Arc::new(crate::context::ContextProps::default());
+        let d = server
+            .preview_target_script(
+                r#"Connector::Httpx({ server: "127.0.0.1", port: 1, tlsProfile: "corp" })"#,
+                props.clone(),
+            )
+            .await?;
+        match d {
+            RuleDecision::Dynamic { spec, detail, .. } => {
+                assert!(spec.is_pooled());
+                assert_eq!(detail, "httpx+h1://127.0.0.1:1");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(server.dynamic_pool_len(), 0);
+        let e = server
+            .preview_target_script(r#"Connector::Static("nope")"#, props.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("connector not found: nope"),
+            "{e:#}"
+        );
+        let e = server
+            .preview_target_script(
+                r#"Connector::Http({ server: "h", port: 1, tlsProfile: "nope" })"#,
+                props.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("tlsProfile not found: nope"),
+            "{e:#}"
+        );
+        assert_eq!(server.dynamic_pool_len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_dynamic_build_counts_as_a_rule_error_and_records_the_target() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let rule = "  - name: bad\n    targetScript: |\n      Connector::Httpx({ server: \"127.0.0.1\", port: 1, tag: \"edge\" })\n";
+        let mut server = server_from_yaml(&dynamic_config("", rule, PROFILES)).await;
+        server.init().await?;
+        let server = Arc::new(server);
+        // a pooled connector cannot be built once the pool is shut down
+        server.dynamic_pool.shutdown_all().await;
+        let mgr = Arc::new(crate::context::ContextManager::default());
+        let ctx = mgr
+            .create_context("l".to_string(), ([127, 0, 0, 1], 5000).into())
+            .await;
+        ctx.write()
+            .await
+            .set_target(crate::context::TargetAddress::DomainPort(
+                "example.com".to_string(),
+                80,
+            ));
+        assert_eq!(server.rules_manager.rules().await[0].error_count(), 0);
+        server.process_request(ctx.clone()).await;
+        assert_eq!(server.rules_manager.rules().await[0].error_count(), 1);
+        let props = ctx.read().await.props().clone();
+        assert_eq!(props.connector.as_deref(), Some("edge"));
+        assert_eq!(
+            props.connector_detail.as_deref(),
+            Some("httpx+h1://127.0.0.1:1")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_keeps_the_live_rules() -> Result<()> {
+        let mut server = server_from_yaml(&dynamic_config("", DERIVE_RULE, "")).await;
+        server.init().await?;
+        let bad = dynamic_config(
+            "",
+            "  - targetScript: |\n      Connector::Derive({ base: \"tpl_direct\", port: 1 })\n",
+            "",
+        );
+        let cfg: Config = serde_yaml_ng::from_str(&bad)?;
+        assert!(server.apply_config(cfg, false, true).await.is_err());
+        let rules = server.rules_manager.rules().await;
+        assert_eq!(rules[0].name(), Some("dyn"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_rules_live_accepts_target_scripts_and_rejects_bad_ones() -> Result<()> {
+        let mut server =
+            server_from_yaml(&dynamic_config("", "  - target: test_direct\n", "")).await;
+        server.init().await?;
+        let ok: Vec<Rule> = serde_json::from_value(serde_json::json!([
+            { "name": "api", "targetScript": "Connector::Derive({ base: \"tpl_socks\", port: 5 })" }
+        ]))?;
+        server
+            .set_rules_live(ok.into_iter().map(Arc::new).collect(), false)
+            .await?;
+        assert!(
+            server.rules_manager.rules().await[0]
+                .target_script()
+                .is_some()
+        );
+        let seq = server.current_config().await.rules;
+        assert!(seq[0].get("targetScript").is_some());
+        for bad in [
+            serde_json::json!([{ "target": "deny", "targetScript": "Connector::Deny" }]),
+            serde_json::json!([{ "filter": "true" }]),
+            serde_json::json!([{ "target": "tpl_socks" }]),
+            serde_json::json!([{ "targetScript": "Connector::Static(\"tpl_socks\")" }]),
+            serde_json::json!([{ "targetScript": "Connector::Derive({ base: \"tpl_socks\", fwmark: 1 })" }]),
+        ] {
+            let rules: Vec<Rule> = serde_json::from_value(bad.clone())?;
+            assert!(
+                server
+                    .set_rules_live(rules.into_iter().map(Arc::new).collect(), false)
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        // the live rules are untouched
+        assert_eq!(server.rules_manager.rules().await[0].name(), Some("api"));
+        Ok(())
     }
 
     #[tokio::test]

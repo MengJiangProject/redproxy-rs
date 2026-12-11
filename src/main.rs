@@ -12,6 +12,11 @@ async fn main() -> Result<()> {
     let server = ProxyServer::from_config_file(&args.config_file).await?;
 
     if args.config_test {
+        let cfg = server.current_config().await;
+        let report = server.validate_config(&cfg).await?;
+        for w in &report.warnings {
+            eprintln!("redproxy: warning: {}", w);
+        }
         println!(
             "redproxy: the configuration file {} is ok",
             args.config_file

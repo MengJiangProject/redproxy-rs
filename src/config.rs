@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
+
+use crate::common::tls::TlsClientConfig;
 
 use crate::access_log::AccessLog;
 use serde_yaml_ng::Sequence;
@@ -26,6 +28,59 @@ pub struct Config {
     pub timeouts: Timeouts,
     #[serde(default)]
     pub io_params: IoParams,
+    #[serde(default, skip_serializing_if = "DynamicConnectorsConfig::is_default")]
+    pub dynamic_connectors: DynamicConnectorsConfig,
+    /// Named client TLS configurations scripts can use (`tlsProfile`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tls_profiles: HashMap<String, TlsClientConfig>,
+}
+
+/// Settings of scripted (dynamic) connectors.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DynamicConnectorsConfig {
+    /// When false, rules may only use `Connector::Deny` and `Connector::Static`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_max_entries")]
+    pub max_entries: usize,
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "default_init_timeout_secs")]
+    pub init_timeout_secs: u64,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_max_entries() -> usize {
+    256
+}
+
+const fn default_idle_timeout_secs() -> u64 {
+    300
+}
+
+const fn default_init_timeout_secs() -> u64 {
+    10
+}
+
+impl DynamicConnectorsConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for DynamicConnectorsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            max_entries: default_max_entries(),
+            idle_timeout_secs: default_idle_timeout_secs(),
+            init_timeout_secs: default_init_timeout_secs(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

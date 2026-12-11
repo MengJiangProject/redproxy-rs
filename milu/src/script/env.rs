@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::types::Type;
+use super::types::{EnumDef, Type};
 use super::value::{HostFn, HostFunction};
 
 /// What the host provides to programs: global values (supplied on every
@@ -23,6 +23,7 @@ use super::value::{HostFn, HostFunction};
 pub struct Env {
     pub(crate) globals: Vec<(String, Type)>,
     pub(crate) functions: Vec<HostFnDecl>,
+    pub(crate) enums: Vec<Arc<EnumDef>>,
 }
 
 #[derive(Clone)]
@@ -42,6 +43,16 @@ impl Env {
     /// `n` counts the globals declared before it.
     pub fn with_global(mut self, name: impl Into<String>, ty: Type) -> Self {
         self.globals.push((name.into(), ty));
+        self
+    }
+
+    /// Registers an enum whose variants programs build with
+    /// `Name::Variant` / `Name::Variant(payload)`. Constructor names live in
+    /// their own namespace: `let Name = 1 in Name::Variant` still works. A
+    /// later registration of the same name replaces an earlier one; the
+    /// built-in `Option` cannot be replaced.
+    pub fn with_enum(mut self, def: impl Into<Arc<EnumDef>>) -> Self {
+        self.enums.push(def.into());
         self
     }
 
@@ -85,6 +96,15 @@ impl Env {
 
     pub(crate) fn global(&self, name: &str) -> Option<usize> {
         self.globals.iter().rposition(|(n, _)| n == name)
+    }
+
+    pub(crate) fn enum_def(&self, name: &str) -> Option<&Arc<EnumDef>> {
+        self.enums.iter().rev().find(|e| &*e.name == name)
+    }
+
+    /// The registered enums, in registration order.
+    pub fn enums(&self) -> impl Iterator<Item = &Arc<EnumDef>> {
+        self.enums.iter()
     }
 
     pub(crate) fn function(&self, name: &str) -> Option<usize> {

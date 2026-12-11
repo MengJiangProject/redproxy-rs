@@ -12,13 +12,22 @@ pub mod ast;
 mod lexer;
 mod pratt;
 
-pub use ast::{AccessKey, BinOp, Binding, Expr, ExprKind, Span, UnOp};
+pub use ast::{
+    AccessKey, BinOp, Binding, Expr, ExprKind, MatchArm, MatchPat, MatchPatKind, RecordItem,
+    Script, Span, TypeDecl, TypeDeclKind, TypeExpr, TypeExprKind, TypeField, UnOp, VariantDecl,
+};
 pub use lexer::{is_reserved_word, line_col};
 pub use pratt::{MAX_AST_DEPTH, MAX_DEPTH};
 
 /// Parses a Milu expression into its syntax tree.
 pub fn parse(input: &str) -> Result<Expr, SyntaxError> {
     pratt::parse(input)
+}
+
+/// Parses a whole Milu program: top-level `type` declarations followed by
+/// the expression (`type_decl* expr`).
+pub fn parse_script(input: &str) -> Result<Script, SyntaxError> {
+    pratt::parse_script(input)
 }
 
 /// A parse error with its 1-based line and column (in characters).

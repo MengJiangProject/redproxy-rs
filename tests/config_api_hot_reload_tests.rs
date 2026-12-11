@@ -296,6 +296,222 @@ metrics:
 }
 
 #[tokio::test]
+async fn test_scripts_test_previews_target_scripts_without_building_anything() -> Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = TempDir::new()?;
+    let cfg_path = dir.path().join("config.yaml");
+    let yaml = r#"
+listeners:
+  - name: http1
+    type: http
+    bind: "127.0.0.1:0"
+connectors:
+  - name: direct
+    type: direct
+  - name: tpl_socks
+    type: socks
+    template: true
+    server: 127.0.0.1
+    port: 1
+  - name: tpl_hx
+    type: httpx
+    template: true
+    server: 127.0.0.1
+    port: 1
+    protocol: { type: h2 }
+    tls: { insecure: true }
+tlsProfiles:
+  corp:
+    insecure: true
+rules:
+  - target: direct
+metrics:
+  bind: "127.0.0.1:0"
+"#;
+    tokio::fs::write(&cfg_path, yaml).await?;
+    let mut server = ProxyServer::from_config_file(cfg_path.to_str().unwrap()).await?;
+    server.init().await?;
+    let server = Arc::new(server);
+    let app = MetricsServer::api_router(server.clone());
+
+    let preview = |script: &str, sample: Value| {
+        let app = app.clone();
+        let body = json!({ "kind": "targetScript", "script": script, "sample": sample });
+        async move { json_request(&app, Method::POST, "/scripts/test", Some(body)).await }
+    };
+
+    let router = r#"match extra(request, "user") with
+| Some(u) -> if u == "alice" then Connector::Derive({
+               base: "tpl_socks", server: `egress-${u}.internal`, port: 1080 })
+             else if u == "bob" then Connector::Static("direct")
+             else if u == "carol" then Connector::Httpx({
+               server: "edge.example", port: 443, protocol: HttpProtocol::H2({}),
+               tlsProfile: "corp", tag: "edge" })
+             else if u == "dave" then Connector::Derive({ base: "tpl_hx", server: "other.example" })
+             else Connector::Socks({ server: "s.example", port: 1080 })
+| None -> Connector::Deny
+end"#;
+
+    // Deny
+    let (status, r) = preview(router, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["decision"], "deny");
+    assert_eq!(r["kind"], "Deny");
+    assert_eq!(r["outputType"], "Connector");
+
+    // Derive from a template
+    let (_, r) = preview(router, json!({ "extra": { "user": "alice" } })).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["decision"], "dynamic");
+    assert_eq!(r["kind"], "socks");
+    assert_eq!(r["metricLabel"], "dynamic:derive:tpl_socks");
+    assert_eq!(r["detail"], "socks://egress-alice.internal:1080");
+    assert_eq!(r["connector"], "tpl_socks");
+    assert_eq!(r["pooled"], false);
+
+    // Static
+    let (_, r) = preview(router, json!({ "extra": { "user": "bob" } })).await;
+    assert_eq!(r["decision"], "static");
+    assert_eq!(r["kind"], "Static");
+    assert_eq!(r["connector"], "direct");
+    assert_eq!(r["metricLabel"], "direct");
+
+    // a direct construction with a tag, which would go to the pool
+    let (_, r) = preview(router, json!({ "extra": { "user": "carol" } })).await;
+    assert_eq!(r["decision"], "dynamic");
+    assert_eq!(r["kind"], "httpx");
+    assert_eq!(r["metricLabel"], "edge");
+    assert_eq!(r["detail"], "httpx+h2://edge.example:443");
+    assert_eq!(r["pooled"], true);
+
+    // derive from an httpx template
+    let (_, r) = preview(router, json!({ "extra": { "user": "dave" } })).await;
+    assert_eq!(r["kind"], "httpx");
+    assert_eq!(r["connector"], "tpl_hx");
+    assert_eq!(r["pooled"], true);
+    assert_eq!(r["detail"], "httpx+h2://other.example:1");
+
+    let (_, r) = preview(router, json!({ "extra": { "user": "zed" } })).await;
+    assert_eq!(r["kind"], "socks");
+    assert_eq!(r["metricLabel"], "dynamic:socks");
+
+    // the sample request feeds the script
+    let (_, r) = preview(
+        r#"if request.target.port == 8443 then Connector::Http({ server: request.target.host, port: 3128 })
+           else Connector::Deny"#,
+        json!({ "target": "proxy.example:8443" }),
+    )
+    .await;
+    assert_eq!(r["detail"], "http://proxy.example:3128");
+
+    // none of the above built or pooled anything
+    assert_eq!(server.dynamic_pool_len(), 0);
+
+    // mistakes are reported, not applied
+    let (status, r) = preview(r#"Connector::Static("missing")"#, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(r["ok"], false);
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("connector not found: missing"),
+        "{r}"
+    );
+    let (_, r) = preview(
+        r#"Connector::Derive({ base: "tpl_socks", fwmark: 1 })"#,
+        json!({}),
+    )
+    .await;
+    assert_eq!(r["ok"], false);
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("'fwmark' does not apply"),
+        "{r}"
+    );
+    let (_, r) = preview(
+        r#"Connector::Socks({ server: "h", port: 1, tlsProfile: "nope" })"#,
+        json!({}),
+    )
+    .await;
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("tlsProfile not found: nope"),
+        "{r}"
+    );
+    let (_, r) = preview(r#""not a connector""#, json!({})).await;
+    assert_eq!(r["ok"], false);
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains("must return a Connector"),
+        "{r}"
+    );
+    let (_, r) = preview("Connector::Deny +", json!({})).await;
+    assert_eq!(r["ok"], false);
+    assert!(r.get("decision").is_none());
+    // evaluation errors too
+    let (_, r) = preview(
+        "Connector::Socks({ server: \"h\", port: 1 / (request.target.port - request.target.port) })",
+        json!({}),
+    )
+    .await;
+    assert_eq!(r["ok"], false);
+    assert!(
+        r["error"].as_str().unwrap().contains("division by zero"),
+        "{r}"
+    );
+    assert_eq!(server.dynamic_pool_len(), 0);
+
+    // an unknown kind
+    let (_, r) = json_request(
+        &app,
+        Method::POST,
+        "/scripts/test",
+        Some(json!({ "kind": "nope", "script": "true" })),
+    )
+    .await;
+    assert_eq!(r["ok"], false);
+    assert!(
+        r["error"].as_str().unwrap().contains("unknown script kind"),
+        "{r}"
+    );
+
+    // the other kinds, and no kind at all, behave as before: the routing
+    // enums are not visible to them
+    for kind in [
+        json!("filter"),
+        json!("accessLog"),
+        json!("hashBy"),
+        Value::Null,
+    ] {
+        let mut body = json!({ "mode": "filter", "script": "request.target.port == 443" });
+        if !kind.is_null() {
+            body["kind"] = kind.clone();
+        }
+        let (_, r) = json_request(&app, Method::POST, "/scripts/test", Some(body)).await;
+        assert_eq!(r["ok"], true, "{kind}: {r}");
+        assert_eq!(r["result"], "true");
+        assert!(r.get("decision").is_none());
+    }
+    let (_, r) = json_request(
+        &app,
+        Method::POST,
+        "/scripts/test",
+        Some(json!({ "kind": "filter", "mode": "filter", "script": "Connector::Deny" })),
+    )
+    .await;
+    assert_eq!(r["ok"], false, "{r}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_live_listener_hot_reload_and_port_switch() -> Result<()> {
     let dir = TempDir::new()?;
     let cfg_path = dir.path().join("config.yaml");

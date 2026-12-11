@@ -773,6 +773,19 @@ table.data-table tbody tr:hover {
   white-space: nowrap;
 }
 
+.connector-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: flex-start;
+}
+
+.cell-sub {
+  font-size: 11px;
+  color: var(--text-muted, inherit);
+  opacity: 0.8;
+}
+
 .nowrap {
   white-space: nowrap;
 }

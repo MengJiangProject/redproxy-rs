@@ -80,11 +80,17 @@ Milu supports the following fundamental data types:
     -   Literal: `(element1, element2, ...)`
     -   Examples: `(1, "hello", true)`, `(1, 2)`, `(1, "a")`, `()` (empty tuple).
 
+-   **Record**: named fields, `{host: "a", port: 1}` (§1.10).
+
+-   **Option**: `Some(x)` or `None`, type `Option<T>` (§1.11).
+
+-   **Enum**: a value that is one variant of a declared enum, `Shape::Circle(2)` (§1.12).
+
 -   **Host objects**: objects provided by the host (e.g. the `request` object in filter rules). Their fields, and the fields' types, are declared by the host, so `request.target.hots` is a compile error. Some host objects also stand for a plain value: `request.target` is usable as its `"host:port"` string (`request.target =~ "google"`, `` `dst=${request.target}` ``) and also has fields (`request.target.host`, `request.target.port`).
 
 -   **Functions**: builtins, host functions and functions defined with `let name(args) = body in ...`. Functions are values: they can be bound, passed to `map`/`filter`/..., returned and called later (closures, §1.6).
 
-*(Note: There is no explicit `Null` or `undefined` type in Milu. Fields like `request.connector` might return an empty string if not set.)*
+*(Note: There is no `Null` or `undefined` value in Milu. Absence is written with `Option<T>` (`None`); fields like `request.connector` return an empty string if not set.)*
 
 #### Identifiers and Reserved Words
 
@@ -92,10 +98,10 @@ Identifiers start with a letter or `_` and continue with letters, digits or `_` 
 
 The following words are reserved and cannot be used as variable, function or parameter names:
 
--   `if`, `then`, `else`, `let`, `in`, `true`, `false` (case-sensitive: `True` is an ordinary identifier)
+-   `if`, `then`, `else`, `let`, `in`, `match`, `with`, `end`, `true`, `false` (case-sensitive: `True` is an ordinary identifier)
 -   `and`, `or`, `xor` in **any** letter case (`AND`, `Or`, ...), because the operator words are matched case-insensitively
 
-Keywords only match as whole words, so identifiers that merely *start* with a keyword are fine: `true_flag`, `iffy`, `letter`, `index`, `order`, `android`, `inside` are all valid names. Reserved words are allowed after `.` in member access (e.g. `obj.in`).
+Keywords only match as whole words, so identifiers that merely *start* with a keyword are fine: `true_flag`, `iffy`, `letter`, `index`, `order`, `android`, `inside` are all valid names. Reserved words are allowed after `.` in member access (e.g. `obj.in`) and as explicit record keys (`{in: 1}`, §1.10). `type` is **not** reserved: it starts a type declaration only at the very start of a program, where it reads `type NAME =` (§1.14). Names such as `Some`, `None`, `Option` and the enum names registered by the host are constructors, not reserved words (§1.11, §1.12).
 
 ### 1.3. Operators
 
@@ -251,7 +257,7 @@ Milu provides conditional evaluation through `if-then-else` expressions.
 
 ### 1.8. Program Structure, Syntax Errors and Limits
 
--   A program is one expression, optionally followed by `;;`. Whitespace and comments are allowed between any two tokens, including after the final `;;` and before the `}` that closes a template `${...}`.
+-   A program is zero or more top-level `type` declarations (§1.14) followed by one expression, optionally followed by `;;`. Whitespace and comments are allowed between any two tokens, including after the final `;;` and before the `}` that closes a template `${...}`.
 -   `(a)` is grouping, `()` is the empty tuple and a one-element tuple needs a trailing comma: `(a,)`. Arrays allow a trailing comma (`[1, 2,]`); function call arguments and parameter lists do not.
 -   Syntax errors report the 1-based line and column, what was expected and what was found:
     ```text
@@ -265,7 +271,7 @@ Milu provides conditional evaluation through `if-then-else` expressions.
     SyntaxError at 1:1: unterminated template literal
     SyntaxError at 1:2: unclosed '(': expected ',' or ')', found end of input
     ```
--   Parsing takes time linear in the input size. Nesting (brackets, template `${}`, `if`/`let`/`?:` operands, binding values and unary operators) is limited to 256 levels (`parser::MAX_DEPTH`); deeper input is the error `expression nested too deeply (limit 256)`.
+-   Parsing takes time linear in the input size. Nesting (brackets, record literals, `match` arms and patterns, template `${}`, `if`/`let`/`?:` operands, binding values and unary operators) is limited to 256 levels (`parser::MAX_DEPTH`); deeper input is the error `expression nested too deeply (limit 256)`.
 -   Chains of the associative operators `&&`, `||`, `^^`, `+`, `*`, `&`, `|` and `^` are flattened into one n-ary node and evaluated iteratively, left to right, so they can be arbitrarily long: a filter of 1000 `... || ...` alternatives is fine and `&&`/`||` stop at the first operand that decides the result. Other operators (`-`, `/`, `==`, `<`, ...) nest one level per operator; the expression tree is limited to 320 levels (`parser::MAX_AST_DEPTH`), so a chain like `a - b - c - ...` with more than ~320 operators is rejected with `expression nested too deeply (limit 320)`. For long lists of alternatives, `host _: ["a", "b", ...]` is still the most readable.
 
 ### 1.9. Compile-Time Checks
@@ -275,13 +281,160 @@ Before a program runs it is compiled against the names its host provides (for re
 -   **Unknown names**: `CompileError at 2:3: "foo" is undefined`; unknown fields of host objects, e.g. ``address has no field `hots` `` for `request.target.hots`.
 -   **Type errors**, e.g. `if 1 then 2 else 3` (`Condition type integer is not a Boolean`), `[1, "a"]`, `1 + "a"` (``operand of `+`: expected integer, got string``), `1 < "a"` (`Comparison not implemented for these types: ...`), calling a non-function (`integer is not callable`) or a function with the wrong number of arguments (`expected 1 arguments, got 2`; for builtins `missing argument: ...` and ``too many arguments for `split` ``), passing a non-array to `map`, a callback to `filter`/`find`/`find_index` that does not return a boolean.
 -   **Cyclic value bindings**: `cyclic binding: a -> b -> a` (§1.4).
+-   **Records, enums and `match`**: duplicate record keys, unknown fields and variants, spreading a non-record, non-exhaustive and unreachable `match` arms, patterns that do not fit the scrutinee's type, and invalid `type` declarations (§1.10 to §1.14).
 -   **Invalid literal regexes** in `=~`, `!~`, `like`, `not_like`, `match_str` and `replace_regex`: `invalid regex: ...`. Literal patterns are compiled once; patterns computed at run time are compiled when used (with a small cache) and an invalid one is a runtime error.
 
 Syntax errors keep their own prefix: `SyntaxError at 1:6: ...`.
 
-The types are `integer`, `boolean`, `string`, arrays `[T]`, tuples `(T, U, ...)`, host object types, function types and `any` (a value whose type is only known at run time, such as the result of `find` on a non-boolean array, which is the found element or `false`). The host can ask for the result type of a program: rule filters must be `boolean` (an `any` result is rejected), access-log formats and load-balancer `hashBy` scripts must be `string`.
+The types are `integer`, `boolean`, `string`, arrays `[T]`, tuples `(T, U, ...)`, records `{a: T, ...}`, options `Option<T>`, enums, host object types, function types and `any` (a value whose type is only known at run time, such as the result of `find` on a non-boolean array, which is the found element or `false`). The host can ask for the result type of a program: rule filters must be `boolean` (an `any` result is rejected), access-log formats and load-balancer `hashBy` scripts must be `string`, and a rule's `targetScript` must be a `Connector`.
 
 Runtime errors that remain are those that depend on values: division by zero, integer overflow, index out of bounds, `to_integer` of a non-number, invalid computed regexes, and the limits in §1.6.
+
+### 1.10. Records
+
+A record is a set of named fields written `{ key: value, ... }`. It is a plain value, like a tuple with names.
+
+-   **Literal**: `{a: 1, b: "x"}`, `{}` (the empty record) and a trailing comma (`{a: 1,}`) are valid. A record is an expression, so it can be nested, put in arrays and passed to functions.
+-   **Field access** uses `.`: `{a: 1, b: "x"}.b` evaluates to `"x"`, and `{a: {b: 5}}.a.b` evaluates to `5`. A field the type does not have is a compile error: `{a: 1}.b` fails with `has no field`. Records cannot be indexed (`{a: 1}[0]` fails with `does not implement Indexable`).
+-   **Field shorthand**: `{a}` stands for `{a: a}`. `let a = 1; b = true in {a, b} == {a: 1, b: true}` evaluates to `true`. The name must be a plain identifier: a reserved word (`{ if }`) is a syntax error.
+-   **Keys** may be reserved words when written with an explicit value, as with `.field`: `{in: 1, if: 2}.if` evaluates to `2`.
+-   **Spread** `..expr` copies the fields of another record. Later entries override earlier ones, whether they come from a spread or are written out: `{..{a: 1, b: 2}, a: 9}.a` evaluates to `9`, `{..{a: 1, b: 2}, a: 9}.b` evaluates to `2`, and `{a: 0, ..{a: 1}}.a` evaluates to `1`. An override may change the type of the field. The source must be an anonymous record (a record literal, or a value whose type is the type of such a literal) without optional fields: `{..1}` fails with `cannot spread integer`. A record of a named type cannot be spread, whether the host declared it with a schema or a script declared it with `type` (see §1.14 and §1.15); copy its fields one by one instead. A named record and an anonymous record are different types even when their fields are the same, so the two branches of an `if` that mix them only type check where the expected type is known and is pushed down to both branches (for example as the argument of a variant or a host function, or as a field of such a record literal).
+-   **Duplicate keys** written in the same literal are a compile error, even beside a spread: `{a: 1, a: 2}` fails with `duplicate field`, and so does `{a, a}`.
+-   **Equality**: `==` and `!=` compare records field by field and ignore the order the fields were written in: `{b: 2, a: 1} == {a: 1, b: 2}` evaluates to `true`, `{a: 1} == {a: 2}` evaluates to `false`, and `{} == {}` evaluates to `true`. Records have no ordering (`<`) and no arithmetic.
+-   **Types**: `{a: 1, b: "x"}` has the type `{a: integer, b: string}`. The two branches of an `if` (or the elements of an array) need records with the same keys and field types: `[{a: 1}, {b: 1}]` fails with `array member must have same type`.
+-   **Text**: a record cannot be interpolated into a template (`` `${ {a: 1} }` `` fails with `cannot interpolate`); `to_string({a: 1})` evaluates to `"{a: 1}"`.
+
+```milu
+let user = {name: "alice", port: 8080}
+in {..user, port: 9090, tls: true}.port
+# Evaluates to 9090
+```
+
+### 1.11. Optional values: `Option<T>`
+
+`Option<T>` is a built-in type for a value that may be absent. It has two constructors:
+
+| Value          | Meaning                    | Type              |
+| :------------- | :------------------------- | :---------------- |
+| `Some(x)`      | a value `x` is present     | `Option<T>`       |
+| `None`         | no value                   | `Option<never>`, which fits every `Option<T>` |
+
+-   `Option::Some(x)` and `Option::None` are the same constructors written with their qualified names. The qualified names cannot be hidden by a `let`; the bare `Some` and `None` can (`let None = 5 in None + 1` evaluates to `6`), but a pattern `None` always means the constructor (§1.13).
+-   `Some` takes exactly one argument and `None` none: `Some(1, 2)` fails with `exactly one argument`, and `None(1)` fails with `not callable`.
+-   Options compare by value: `Some(1) == Option::Some(1)` evaluates to `true`, `None == Option::None` evaluates to `true`, `Some(1) == Some(2)` evaluates to `false` and `Some(1) == None` evaluates to `false`. There is no ordering: `Some(1) > Some(2)` fails with `Comparison not implemented`.
+-   Options nest: `Some(None)` and `Some(Some(1))` are different from `None` and from each other.
+-   An option is not text: `` `${Some(1)}` `` fails with `use to_string`, while `to_string(Some(1))` evaluates to `"Some(1)"`.
+-   The two branches of an `if` may be `Some(...)` and `None`: `if true then Some(1) else None` has type `Option<integer>`. Mixing an option and a plain value (`if true then Some(1) else 1`) is an error.
+-   You take an option apart with `match` (§1.13). Host functions use options for lookups that may find nothing, such as `extra(request, key)` and `env(key)` (§2.9, host-provided functions).
+
+### 1.12. Enums
+
+An enum (algebraic data type) is a value that is exactly one of several named variants, each with an optional payload. Hosts register enums (redproxy registers `Connector` and `HttpProtocol` for `targetScript`), and a script declares its own with a `type` declaration (§1.14).
+
+-   A variant is built with its **qualified name**: `Shape::Dot` for a variant without payload and `Shape::Circle(3)` for one with a payload. The payload is exactly one expression; use a tuple (`Shape::Rect((3, 4))`) or a record for several values. Enum names live in their own namespace, so `let Shape = 1 in Shape::Dot` still works.
+-   Errors are reported when the program is compiled: an unknown variant (``enum `Shape` has no variant `Nope` `` with the list of variants), a missing payload (`needs an argument of type integer`), an extra payload (`takes no argument`) and a payload of the wrong type (`argument of Shape::Circle: expected integer, got string`).
+-   Variants compare by value: `type Shape = | Dot | Circle(integer); Shape::Circle(1) == Shape::Circle(1)` evaluates to `true`, `type Shape = | Dot | Circle(integer); Shape::Circle(1) == Shape::Circle(2)` evaluates to `false` and `type Shape = | Dot | Circle(integer); Shape::Dot != Shape::Circle(1)` evaluates to `true`. They have no ordering, and cannot be interpolated into a template (`to_string` prints `Shape::Circle(1)`).
+-   Two enums are different types even when they have the same name and variants; values of different enums are never compared or mixed in an `if` or array.
+-   The only ways to look inside a variant are `match` (§1.13) and, for a record payload, passing it on. Builtin enums: `Option` (§1.11).
+
+### 1.13. Pattern matching: `match`
+
+```text
+match scrutinee with
+| pattern -> expression
+| pattern if guard -> expression
+...
+end
+```
+
+`match` evaluates the scrutinee, takes the first arm whose pattern fits (and whose optional guard is true) and evaluates its expression. Like `if` and `let`, `match` is an expression of its own: as an operand it needs parentheses (it can also stand inside brackets, call arguments and templates), e.g. `1 + (match 2 with | x -> x end) * 3` evaluates to `7`. Arms are separated by `|` (a leading `|` before the first arm is optional, just like in `type` declarations) and closed by `end`, so nested `match` expressions need no extra parentheses. Inside an arm body, a bare top-level `|` starts the next arm (`||` is still logical OR); wrap a bitwise OR in parentheses, e.g. `(a | b)`. `match`, `with` and `end` are reserved words (still allowed as explicit record keys and after `.`).
+
+**Patterns**
+
+| Pattern | Matches | Example |
+| :------ | :------ | :------ |
+| `_` | anything, binds nothing | `\| _ -> 0` |
+| literal | an equal integer (negative numbers included), boolean or string | `\| -1 -> "minus one"`, `\| true -> 1`, `\| "a" -> 2` |
+| name | anything, and binds the value to the name in the arm | `\| x -> x + 1` |
+| `None`, `Some(p)` | an option; `p` matches the value inside (`Option::None` and `Option::Some(p)` also work) | `\| Some(n) -> n`, `\| None -> 0` |
+| `Enum::Variant`, `Enum::Variant(p)` | that variant of the enum; `p` matches the payload | `\| Shape::Circle(r) -> r` |
+| `{ key: p, key, .. }` | a record; each listed key must match its pattern; `key` alone binds a variable of that name; `..` allows other keys | `\| {a, ..} -> a`, `\| {b: Some(y), ..} -> y` |
+| `(p1, p2, ...)` | a tuple of the same length | `\| (a, _) -> a`, `\| (x,) -> x` |
+
+-   A bare `None` is always the constructor, never a variable; any other bare name is a binding. A name may be bound only once per arm (a pattern such as `(a, a)` is a compile error, ``variable `a` is bound more than once``), different arms may reuse names, and bindings are visible in the guard and the arm's expression only. Binding shorthand in a record pattern (`{a}`) cannot be a reserved word; explicit keys (`{in: x}`) can.
+-   A record pattern without `..` has to list every field of the record type.
+-   **Guards**: `pattern if cond -> body` takes the arm only when `cond` (a boolean that may use the bound names) is true; it is evaluated only after the pattern matched. A guarded arm does not count for exhaustiveness.
+-   All arms must produce the same type, like the branches of an `if`.
+
+```milu
+let describe(o) = match o with
+| Some(n) if n > 100 -> "big"
+| Some(0) -> "zero"
+| Some(-1) -> "minus one"
+| Some(_) -> "some"
+| None -> "none"
+end in describe(Some(500))
+# Evaluates to "big"
+```
+
+Examples: `match 5 with | x -> x + 1 end` evaluates to `6`, `match Some(4) with Some(x) -> x | None -> 0 end` evaluates to `4`, `match (1, 2) with | (a, b) -> a * 10 + b end` evaluates to `12`, `match {a: 1, b: "x"} with | {a: 1, b} -> b | _ -> "other" end` evaluates to `"x"`, `match -1 with | -1 -> "neg" | _ -> "other" end` evaluates to `"neg"`, `match Some(5) with | Some(x) if x > 9 -> 1 | Some(x) if x > 3 -> 2 | Some(_) -> 3 | None -> 4 end` evaluates to `2`, and `match Some(Some(1)) with | Some(Some(x)) -> x | Some(None) -> -1 | None -> -2 end` evaluates to `1`.
+
+**Exhaustiveness and unreachable arms** are checked when the program is compiled (a Maranget-style usefulness analysis over enums, options, booleans, tuples and records):
+
+-   A match that can miss a value is rejected with a witness of what is missing: `match Some(1) with | Some(_) -> 1 end` fails with `non-exhaustive match, missing: None`, `match true with | true -> 1 end` fails with `missing: false`, `match 1 with | 1 -> 1 end` fails with `missing: _` (an integer or string match needs a catch-all arm), and `match (true, Some(1)) with | (true, Some(_)) -> 1 | (false, _) -> 2 end` fails with `missing: (true, None)`.
+-   An arm that can never be reached is rejected: `match 1 with | _ -> 1 | 2 -> 3 end` fails with `unreachable match arm`, and so does a repeated pattern. An arm after a guarded arm is reachable. `match 1 with | x if x > 0 -> 1 end` fails with `non-exhaustive match`.
+-   When the scrutinee's type is only known at run time (`any`), the patterns decide the type to check: a value of another type is a runtime error (`match scrutinee is ..., but its patterns need a value of type ...`), and patterns of different families (`Some(1) -> ... | "x" -> ...`) are a compile error (`match patterns have incompatible types`). An arm list that cannot match at run time ends with the error `no arm matched`.
+-   Analysis of very wide patterns is bounded: a too complex match is rejected rather than slowing compilation.
+
+### 1.14. Type declarations: `type`
+
+A program may start with `type` declarations, each ending with `;`, followed by the expression:
+
+```text
+type_decl := "type" NAME "=" type_rhs ";"
+type_rhs  := "|"? variant ("|" variant)*      # enum
+           | type_expr                         # alias
+variant   := NAME | NAME "(" type_expr ")"
+type_expr := "string" | "integer" | "boolean"
+           | "Option" "<" type_expr ">"
+           | "[" type_expr "]"                 # array
+           | "(" ")" | "(" type_expr ")" | "(" type_expr "," ... ")"   # tuple / grouping
+           | "{" (key "?"? ":" type_expr),* "}"                       # record
+           | NAME                                                      # a host or earlier user type
+```
+
+`type` is not a reserved word: a declaration is recognized only at the start of the program (and not inside `${...}`) when it reads `type NAME =`, so `type` is still a valid variable name and record key.
+
+-   **Enums**: `type Route = | Direct | Via(string) | Both((string, string));`. Each variant has at most one payload type; a variant with several values takes a tuple (`V((string, integer))`; `V(string, integer)` is rejected). A leading `|` is optional with two or more variants and required for one: `type W = | Wrap(integer);`, while `type W = Wrap(integer);` fails with `single-variant enum needs a leading '|'`. Variant names cannot be `string`, `integer`, `boolean` or `Option`, so `type T = string | integer;` is an error rather than a union.
+-   **Record aliases**: `type Proxy = { host: string, port?: integer };`. A field written `key?: T` may be left out when building a value; it has type `Option<T>` inside (§1.15). `key: Option<T>` is different: the field is required but may hold `None`. `key?: Option<T>` is an error (`field is already optional`). Inside a type, `Option<Option<T>>` is allowed and stays two levels deep.
+-   **Other aliases** name a scalar, array or tuple type: `type Port = integer;`.
+-   **Order and scope**: a declaration can refer to host types and to the types declared **before** it. Recursion and forward references are errors (``type `L` refers to itself``, ``type `B` is declared later``), and so are unknown names (``unknown type `Nope` ``) and declaring the same name twice, or the name of a host type or of `string`, `integer`, `boolean`, `Option`.
+-   **No enum aliases**: `type C = Connector;` and `type B = A;` (with `A` an enum) fail with `alias an enum`; use the enum inside another type instead (`type W = | Hold(Connector);`).
+-   **No generics** and no local `let type`. Declaring a type does not change what the program computes: `type A = integer; 1 + 2` evaluates to `3`.
+-   Size is bounded: a declaration whose type has more than 1024 parts is rejected (``type `T10` too large``).
+-   A user type may be the type of the program's result inside the script, but hosts may require a specific result type (rule filters need `boolean`, `targetScript` needs `Connector`), and a user type is not accepted there.
+
+Example with a user enum and a record whose optional field is left out:
+
+```milu
+type Proxy = { host: string, port?: integer };
+type Route = | Direct | Via(Proxy);
+match Route::Via({host: "a.example"}) with
+| Route::Direct -> 0
+| Route::Via({port: Some(p), ..}) -> p
+| Route::Via({port: None, ..}) -> 3128
+end
+# Evaluates to 3128
+```
+
+### 1.15. Host schemas and optional fields
+
+A host can declare records and enums with a schema: named record types with required fields, optional fields (`k?: T`) and constraints. redproxy declares `Connector` and `HttpProtocol` this way (see the CONFIG_GUIDE.md). User `type` declarations follow the same rules.
+
+-   **Normalization of optional fields**: a record that is passed to a variant constructor, a host function or returned as the program result is normalized against the declared type, recursively through options, arrays, tuples and nested records. A left-out optional field becomes `None`; a plain value `x` for an optional field of type `T` becomes `Some(x)`; an explicit `Option<T>` is kept. So the host (and `match` patterns over the value) always see every declared field, and reading it gives an `Option<T>`.
+-   **No unknown fields**, and every required field must be present: the errors read ``missing field 'host' `` and ``unknown field 'extra' `` with the path of the field (for example `auth.username`) for nested records.
+-   **Literal-only fields**: some fields (such as `base` or `tag` of `Connector::Derive`, `tlsProfile` or the name in `Connector::Static`) must be a string literal written in the constructor itself, because the host checks them when the configuration is loaded. A string literal, an `if`/`match` whose branches are all literals and a `let` binding of such a value (also directly in the constructor, as in `Connector::Static(let x = "a" in x)`) qualify; a function parameter, a call, a template or a value taken from a variable that is not a literal does not (``field 'base' of Connector::Derive must be a string literal written in the constructor``). The record has to be written inline in the constructor, or in the branches of an `if`/`let`/`match` that sits there, for the same reason: not bound earlier, not coming from a spread, and not taken out of another variant (``match c with | C::A(cfg) -> C::B(cfg) | _ -> ... end`` is rejected even if both variants carry the same record type).
+-   Records declared by the host cannot be spread (`..`).
 
 ## Part 2: Standard Library and Operators
 
@@ -635,11 +788,63 @@ All parameters are required. In signatures, `T` and `U` stand for any type, `[T]
 
 #### Host-provided functions (redproxy)
 
-These are not Milu builtins: the host program declares them, so they exist only where it does (in redproxy: rule filters, access-log formats and load-balancer `hashBy` scripts).
+These are not Milu builtins: the host program declares them, so they exist only where it does (in redproxy: rule filters, access-log formats, load-balancer `hashBy` scripts and rule `targetScript`s).
 
 -   **`cidr_match(ip_address: string, cidr_pattern: string) => boolean`**
     -   True if `ip_address` (IPv4 or IPv6) falls within `cidr_pattern` (e.g. `"192.168.1.0/24"`). Returns `false`, and logs a warning, if the IP address or the CIDR pattern does not parse.
     -   Examples: `cidr_match(request.source.host, "192.168.0.0/16")`; `cidr_match("192.168.1.10", "192.168.0.0/16")` evaluates to `true`, and `cidr_match("nope", "10.0.0.0/8")` evaluates to `false`.
+
+-   **`extra(request: request, key: string) => Option<string>`**
+    -   The request metadata `key`, or `None` when the request has none. The SOCKS listener sets `user` to the name the client authenticated with (an unauthenticated SOCKS connection has no `user`, not an empty one). Other metadata keys are set by listeners and connectors for their own use; use only keys you know exist.
+    -   `match extra(request, "user") with | Some(u) -> u | None -> "anonymous" end` gives the SOCKS user name, or `"anonymous"`.
+    -   The first argument has to be `request` itself.
+
+-   **`env(key: string) => Option<string>`**
+    -   The value of the environment variable `key` of the redproxy process, or `None` when it is not set (or not valid text). Meant for credentials that should not sit in the configuration file, e.g. `env("EGRESS_PASSWORD")`. The value is read when the script runs.
+    -   `match env("EGRESS_PASSWORD") with | Some(p) -> p | None -> "" end`
+
+Both functions can be used in every script kind: filters, access-log formats, `hashBy` and `targetScript`.
+
+#### The `request` object (redproxy)
+
+| Field | Type | Meaning |
+| :---- | :--- | :------ |
+| `request.listener` | string | name of the listener that accepted the request |
+| `request.source` | address | client address (`.host`, `.port`, `.type`; also usable as the `"host:port"` string) |
+| `request.target` | address | requested destination (`.host`, `.port`, `.type`; also usable as `"host:port"`) |
+| `request.feature` | string | `TcpForward`, `UdpForward`, `TcpBind` or `UdpBind` |
+| `request.connector` | string | the connector label the request uses, or `""` while rules run. For a request routed by a `targetScript` this is a **low-cardinality label** (the connector `tag`, the rule `name`, or `dynamic:<kind>` / `dynamic:derive:<base>`), the same value metrics use. Meaningful in access-log formats |
+| `request.connector_detail` | string | the real upstream of a dynamic connector, such as `socks://egress-alice.internal:1080`, without credentials. `""` for static connectors and while rules run. Meaningful in access-log formats; high cardinality, so it is never a metrics label |
+
+#### Dynamic connectors: `Connector` and `HttpProtocol` (rule `targetScript` only)
+
+A rule's `targetScript` is compiled with two more enums and must return a `Connector`. The variants and their fields are listed in CONFIG_GUIDE.md (section 6.2). The shape, for a script author:
+
+-   `Connector::Deny`, `Connector::Static("name")`, `Connector::Derive({ base: "template", ... })`, and one constructor per connector type: `Connector::Direct`, `Socks`, `Http`, `Httpx`, `Quic` and `Ssh`, each taking a record.
+-   `HttpProtocol::Http1({ keepAlive? })`, `HttpProtocol::H2({ maxConcurrentStreams? })` and `HttpProtocol::H3({})` select the protocol of `Connector::Httpx` through its `protocol` field.
+-   Fields marked optional in the table of CONFIG_GUIDE.md can be left out or given a plain value (§1.15). A few fields (`Static` name, `base`, `tag`, `tlsProfile`) must be string literals.
+
+```milu
+# the user comes from the SOCKS client; everyone else goes through "direct"
+match extra(request, "user") with
+| Some(u) -> Connector::Derive({
+    base: "corp_socks",
+    server: `egress-${u}.internal`,
+    port: 1080,
+    auth: { username: u, password: match env("EGRESS_PASSWORD") with | Some(p) -> p | None -> "" end }
+  })
+| None -> Connector::Static("direct")
+end
+```
+
+```milu
+Connector::Httpx({
+  server: "proxy.example.com",
+  port: 443,
+  protocol: HttpProtocol::H2({ maxConcurrentStreams: 50 }),
+  tlsProfile: "corp"
+})
+```
 
 ## Part 3: Practical Examples
 

@@ -1,6 +1,8 @@
 import { el, parseOptionalInt } from "../utils.js";
 import { t } from "../i18n.js";
-import { textField, numberField, selectField, checkboxField, openScriptTester } from "../components/forms.js";
+import { DEFAULT_DYNAMIC_CONNECTORS } from "../schema.js";
+import { textField, numberField, selectField, checkboxField, openScriptTester, buildTlsClientSection } from "../components/forms.js";
+import { openModal, closeModal, confirmDialog } from "../components/modal.js";
 
 function parseAccessLogFormat(al) {
   if (!al) return { kind: "json", script: "" };
@@ -346,9 +348,174 @@ export function renderSettings(container, ctx) {
     ),
   );
 
+  // 5. Dynamic connectors (rules[].targetScript) panel
+  const dyn = { ...DEFAULT_DYNAMIC_CONNECTORS, ...(draftConfig?.dynamicConnectors || {}) };
+  const setDyn = (patch) =>
+    actions.updateDraft((cfg) => {
+      cfg.dynamicConnectors = { ...dyn, ...(cfg.dynamicConnectors || {}), ...patch };
+    }, { rerender: false });
+  const dynEnableCb = checkboxField({
+    title: t("settings.dynEnabled"),
+    desc: t("settings.dynEnabledHint"),
+    checked: dyn.enabled !== false,
+    onChange: (on) => setDyn({ enabled: on }),
+  });
+  const dynMax = numberField({
+    label: t("settings.dynMaxEntries"),
+    value: dyn.maxEntries,
+    hint: t("settings.dynMaxEntriesHint"),
+    min: 1,
+    onInput: (v) => setDyn({ maxEntries: parseOptionalInt(v) ?? 256 }),
+  });
+  const dynIdle = numberField({
+    label: t("settings.dynIdle"),
+    value: dyn.idleTimeoutSecs,
+    hint: t("settings.dynIdleHint"),
+    min: 0,
+    onInput: (v) => setDyn({ idleTimeoutSecs: parseOptionalInt(v) ?? 300 }),
+  });
+  const dynInit = numberField({
+    label: t("settings.dynInit"),
+    value: dyn.initTimeoutSecs,
+    hint: t("settings.dynInitHint"),
+    min: 1,
+    onInput: (v) => setDyn({ initTimeoutSecs: parseOptionalInt(v) ?? 10 }),
+  });
+  const dynamicPanel = el(
+    "section",
+    { class: "panel" },
+    el(
+      "div",
+      { class: "panel-header" },
+      el("div", {}, el("h2", { class: "panel-title" }, t("settings.dynTitle")), el("p", { class: "panel-desc" }, t("settings.dynDesc"))),
+      el("span", { class: "badge badge-ok" }, t("settings.hotBadge")),
+    ),
+    el("div", { class: "panel-body form-stack" }, dynEnableCb.node, el("div", { class: "form-grid" }, dynMax.node, dynIdle.node, dynInit.node)),
+  );
+
+  // 6. Named client TLS profiles (tlsProfiles)
+  const profiles = draftConfig?.tlsProfiles || {};
+  const profileNames = Object.keys(profiles);
+
+  const openProfileEditor = (oldName) => {
+    const initial = oldName ? profiles[oldName] : null;
+    const errorBox = el("div", {});
+    const nameF = textField({ label: t("settings.tlsProfileName"), value: oldName || "", required: true, mono: true });
+    const tlsSec = buildTlsClientSection(initial || {}, { required: true });
+    openModal({
+      title: oldName ? `${t("settings.tlsProfileEdit")}: ${oldName}` : t("settings.tlsProfileNew"),
+      body: el("div", { class: "form-stack" }, errorBox, nameF.node, tlsSec.node),
+      footer: [
+        el("button", { type: "button", class: "btn btn-secondary", onClick: () => closeModal() }, t("actions.cancel")),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-primary",
+            onClick: () => {
+              const name = nameF.input.value.trim();
+              const value = tlsSec.getValue() || {};
+              const err = (msg) => errorBox.replaceChildren(el("div", { class: "alert alert-err" }, msg));
+              if (!name) return err(t("settings.tlsProfileNameRequired"));
+              if (name !== oldName && profileNames.includes(name)) return err(t("settings.tlsProfileDuplicate"));
+              if (value.auth && (!value.auth.cert || !value.auth.key)) {
+                return err("Client certificate and key paths (auth.cert, auth.key) are required when client mTLS is enabled.");
+              }
+              actions.updateDraft((cfg) => {
+                const next = {};
+                // Keep the existing order; a renamed profile keeps its position.
+                for (const [k, v] of Object.entries(cfg.tlsProfiles || {})) {
+                  if (k === oldName) next[name] = value;
+                  else next[k] = v;
+                }
+                if (!oldName) next[name] = value;
+                cfg.tlsProfiles = next;
+              });
+              closeModal();
+            },
+          },
+          t("actions.save"),
+        ),
+      ],
+      size: "lg",
+      lightDismiss: false,
+    });
+  };
+
+  const profileCards = profileNames.map((name) => {
+    const p = profiles[name] || {};
+    const tags = [];
+    if (p.insecure) tags.push({ label: "insecure", cls: "badge-warn" });
+    if (p.ca) tags.push({ label: "CA", cls: "badge-ok" });
+    if (p.auth) tags.push({ label: "mTLS", cls: "badge-info" });
+    if (p.security?.sni_hostname) tags.push({ label: `SNI: ${p.security.sni_hostname}`, cls: "badge-mono" });
+    if (tags.length === 0) tags.push({ label: t("settings.tlsProfileDefault"), cls: "badge-mono" });
+    return el(
+      "article",
+      { class: "entity-card" },
+      el("div", { class: "entity-card-head" }, el("h3", { class: "entity-card-title mono" }, name)),
+      el("div", { class: "tag-row" }, ...tags.map((tg) => el("span", { class: `badge ${tg.cls}` }, tg.label))),
+      el(
+        "div",
+        { class: "entity-card-actions" },
+        el("button", { type: "button", class: "btn btn-secondary btn-xs", onClick: () => openProfileEditor(name) }, t("actions.edit")),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-danger btn-xs",
+            onClick: async () => {
+              const used = (draftConfig?.rules || []).some(
+                (r) => typeof r.targetScript === "string" && r.targetScript.includes(`"${name}"`),
+              );
+              const ok = await confirmDialog({
+                title: t("actions.delete"),
+                message: t("settings.tlsProfileDeleteConfirm", { name }),
+                warning: used ? t("settings.tlsProfileInUse", { name }) : "",
+                confirmText: t("actions.delete"),
+                danger: true,
+              });
+              if (!ok) return;
+              actions.updateDraft((cfg) => {
+                delete cfg.tlsProfiles[name];
+                if (Object.keys(cfg.tlsProfiles).length === 0) delete cfg.tlsProfiles;
+              });
+            },
+          },
+          t("actions.delete"),
+        ),
+      ),
+    );
+  });
+
+  const tlsProfilesPanel = el(
+    "section",
+    { class: "panel" },
+    el(
+      "div",
+      { class: "panel-header" },
+      el("div", {}, el("h2", { class: "panel-title" }, t("settings.tlsProfilesTitle")), el("p", { class: "panel-desc" }, t("settings.tlsProfilesDesc"))),
+      el(
+        "div",
+        { class: "toolbar-group" },
+        el("span", { class: "badge badge-ok" }, t("settings.hotBadge")),
+        el("button", { type: "button", class: "btn btn-primary btn-xs", onClick: () => openProfileEditor(null) }, `+ ${t("settings.tlsProfileAdd")}`),
+      ),
+    ),
+    el(
+      "div",
+      { class: "panel-body" },
+      profileCards.length > 0
+        ? el("div", { class: "card-grid" }, ...profileCards)
+        : el("div", { class: "empty-state" }, el("p", {}, t("settings.tlsProfilesEmpty"))),
+    ),
+  );
+
   container.replaceChildren(
     el("div", { class: "two-col-grid" }, timeoutsPanel, ioPanel),
     accessLogPanel,
     metricsPanel,
+    dynamicPanel,
+    tlsProfilesPanel,
   );
 }
